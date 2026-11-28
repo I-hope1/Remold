@@ -157,6 +157,62 @@ class ValueTypeReplayTest {
 	}
 
 	@Test
+	void nullToNonNullStringArgumentIsPlanned() {
+		String tagged = "package fx;\npublic record Tagged(int n, String s) {}\n";
+		String hostV1 = "package fx;\npublic class Host { final Tagged v = new Tagged(1, null); }\n";
+		String hostV2 = "package fx;\npublic class Host { final Tagged v = new Tagged(2, \"ok\"); }\n";
+		Map<String, byte[]> v1 = compile(Map.of("fx/Tagged.java", tagged, "fx/Host.java", hostV1));
+		Map<String, byte[]> v2 = compile(Map.of("fx/Tagged.java", tagged, "fx/Host.java", hostV2));
+
+		ValueTypeReplay.Plan plan = plan(v1, v2, name -> false, false);
+
+		assertNotNull(plan.fields().get("v"), "rejected=" + plan.rejected() + " details=" + plan.details());
+		assertTrue(plan.rejected().isEmpty(), plan.rejected().toString());
+	}
+
+	@Test
+	void nonNullToNullStringArgumentIsPlanned() {
+		String tagged = "package fx;\npublic record Tagged(int n, String s) {}\n";
+		String hostV1 = "package fx;\npublic class Host { final Tagged v = new Tagged(1, \"ok\"); }\n";
+		String hostV2 = "package fx;\npublic class Host { final Tagged v = new Tagged(2, null); }\n";
+		Map<String, byte[]> v1 = compile(Map.of("fx/Tagged.java", tagged, "fx/Host.java", hostV1));
+		Map<String, byte[]> v2 = compile(Map.of("fx/Tagged.java", tagged, "fx/Host.java", hostV2));
+
+		ValueTypeReplay.Plan plan = plan(v1, v2, name -> false, false);
+
+		assertNotNull(plan.fields().get("v"), "rejected=" + plan.rejected() + " details=" + plan.details());
+		assertTrue(plan.rejected().isEmpty(), plan.rejected().toString());
+	}
+
+	@Test
+	void nullToNonNullBoxedIntegerArgumentIsPlanned() {
+		String tagged = "package fx;\npublic record TaggedI(Integer n, String s) {}\n";
+		String hostV1 = "package fx;\npublic class Host { final TaggedI v = new TaggedI(null, null); }\n";
+		String hostV2 = "package fx;\npublic class Host { final TaggedI v = new TaggedI(2, \"ok\"); }\n";
+		Map<String, byte[]> v1 = compile(Map.of("fx/TaggedI.java", tagged, "fx/Host.java", hostV1));
+		Map<String, byte[]> v2 = compile(Map.of("fx/TaggedI.java", tagged, "fx/Host.java", hostV2));
+
+		ValueTypeReplay.Plan plan = plan(v1, v2, name -> false, false);
+
+		assertNotNull(plan.fields().get("v"), "rejected=" + plan.rejected() + " details=" + plan.details());
+		assertTrue(plan.rejected().isEmpty(), plan.rejected().toString());
+	}
+
+	@Test
+	void nonNullToNullBoxedIntegerArgumentIsPlanned() {
+		String tagged = "package fx;\npublic record TaggedI(Integer n, String s) {}\n";
+		String hostV1 = "package fx;\npublic class Host { final TaggedI v = new TaggedI(1, \"ok\"); }\n";
+		String hostV2 = "package fx;\npublic class Host { final TaggedI v = new TaggedI(null, null); }\n";
+		Map<String, byte[]> v1 = compile(Map.of("fx/TaggedI.java", tagged, "fx/Host.java", hostV1));
+		Map<String, byte[]> v2 = compile(Map.of("fx/TaggedI.java", tagged, "fx/Host.java", hostV2));
+
+		ValueTypeReplay.Plan plan = plan(v1, v2, name -> false, false);
+
+		assertNotNull(plan.fields().get("v"), "rejected=" + plan.rejected() + " details=" + plan.details());
+		assertTrue(plan.rejected().isEmpty(), plan.rejected().toString());
+	}
+
+	@Test
 	void kotlinDefaultConstructorCallIsRejected() {
 		// Synthetic: kotlinc emits `Vec.$default(...)` when a constructor argument uses a default value.
 		byte[] v1 = syntheticDefaultHost(4);

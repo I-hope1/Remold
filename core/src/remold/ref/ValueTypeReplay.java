@@ -738,6 +738,8 @@ public final class ValueTypeReplay {
 				case 'F' -> desc.equals("F");
 				case 'D' -> desc.equals("D");
 				case 'S' -> desc.equals("Ljava/lang/String;");
+				// A null literal is only valid for a reference parameter (L...;), never a primitive/array.
+				case 'N' -> expected.getSort() == Type.OBJECT;
 				default -> false;
 			};
 		}
@@ -745,6 +747,7 @@ public final class ValueTypeReplay {
 
 	private static ArgConst constantArgument(AbstractInsnNode insn) {
 		int opcode = insn.getOpcode();
+		if (opcode == Opcodes.ACONST_NULL) return new ArgConst('N', null);
 		if (opcode >= Opcodes.ICONST_M1 && opcode <= Opcodes.ICONST_5) return new ArgConst('I', null);
 		if (opcode == Opcodes.BIPUSH || opcode == Opcodes.SIPUSH) return new ArgConst('I', null);
 		if (opcode == Opcodes.LCONST_0 || opcode == Opcodes.LCONST_1) return new ArgConst('J', null);
@@ -1068,7 +1071,7 @@ public final class ValueTypeReplay {
 			return "type " + type.name + " declares a custom equals/hashCode (compiler-generated shape expected)";
 		}
 		return "type " + type.name
-		       + " is not an accepted Java record / Kotlin data class shape (primitive or String components only, "
+		       + " is not an accepted Java record / Kotlin data class shape (primitive, String or boxed primitive components only, "
 		       + "no extra instance fields, no stateful super class)";
 	}
 
@@ -1336,7 +1339,13 @@ public final class ValueTypeReplay {
 
 	private static boolean isPrimitiveOrString(String desc) {
 		if ("Ljava/lang/String;".equals(desc)) return true;
-		return desc.length() == 1 && "ZBCSIJFD".indexOf(desc.charAt(0)) >= 0;
+		if (desc.length() == 1) return "ZBCSIJFD".indexOf(desc.charAt(0)) >= 0;
+		// Immutable boxed primitives are safe reference components (nullable data classes / boxed records).
+		// Their generated equals/hashCode shapes are already whitelisted by the Kotlin checks below.
+		if (desc.length() > 2 && desc.charAt(0) == 'L' && desc.charAt(desc.length() - 1) == ';') {
+			return BOX_OWNERS.contains(desc.substring(1, desc.length() - 1));
+		}
+		return false;
 	}
 
 	// ==================== A3 purity gate ====================

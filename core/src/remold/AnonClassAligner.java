@@ -1657,14 +1657,14 @@ public final class AnonClassAligner {
 			&& Objects.equals(n.contentHash, o.contentHash)
 			&& Objects.equals(n.outerMethod, o.outerMethod)
 			&& Objects.equals(n.outerMethodDesc, o.outerMethodDesc),
-		 true, false, hostSlash, startNanos
+		 null, true, false, hostSlash, startNanos
 		);
 
 		// Tier 2: 内容哈希全局精确相同 (禁止跨方法 minDiff，仅全类唯一孤本采纳，且强制要求 contentHash != null)
 		matchTier(2, remainingNew, remainingOld, matchedNewToOld, stats, (n, o) ->
 			n.contentHash != null
 			&& Objects.equals(n.contentHash, o.contentHash),
-		 false, false, hostSlash, startNanos
+		 null, false, false, hostSlash, startNanos
 		);
 
 		// Tier 3: 结构签名相同（应对修改方法体导致的哈希变化，允许 minDiff 仲裁）
@@ -1676,7 +1676,7 @@ public final class AnonClassAligner {
 			&& Objects.equals(n.interfaces, o.interfaces)
 			&& Objects.equals(n.fields, o.fields)
 			&& Objects.equals(n.methods, o.methods),
-		 true, true, hostSlash, startNanos
+		 null, true, true, hostSlash, startNanos
 		);
 
 		// Tier 4: 松散结构（同宿主方法 + 同基类与接口，禁止多候选 minDiff 盲猜，直接拒绝）
@@ -1697,47 +1697,22 @@ public final class AnonClassAligner {
 		// 为什么必须在这一层挡：布局变化后**存活实例**读新字段得零值，而这类字段
 		// （val$*/this$0，合成）被 ClassDiffUtil 过滤，InitFix 永远补不到。
 		MatchPredicate gateWrapped = tier4Predicate;
+		MatchPredicate gateSilent = tier4Predicate;
 		if (!LayoutGate.MODE_OFF.equals(RemoldAgent.ANON_LAYOUT_GATE)) {
-			gateWrapped = (n, o) -> {
-				if (!tier4Predicate.test(n, o)) return false;
-				LayoutGate.Result res = LayoutGate.check(o.fieldInfos, n.fieldInfos);
-				if (res.compatible()) return true;
-
-				// 布局不兼容。下一步取决于"有没有存活实例需要保护"：
-				//   • 无存活实例 → 放行（新建实例会走新构造器，初始化正常；真机实验结论）
-				//   • 有存活实例 → reject 模式拒绝配对；warn 模式放行但强告警
-				boolean hasLive = hotswapAlignerHasLiveInstances.test(o.name.replace('/', '.'));
-				if (!hasLive) {
-					stats.layoutGateWaived++;
-					// 同一条 liveness 判据：只能表述为“扫描可见的活实例为 0”，不得表述成“实例已死”。
-					RemoldAgent.warn("[ANON-LAYOUT] " + n.name + " -> " + o.name
-					                  + ": incompatible layout but no scan-visible live instances; pairing anyway"
-					                  + " (new instances initialize correctly). This is what the heap scan saw, not"
-					                  + " proof that no instance exists. Reason: " + res.detail());
-					return true;
-				}
-				if (LayoutGate.MODE_WARN.equals(RemoldAgent.ANON_LAYOUT_GATE)) {
-					stats.layoutGateWaived++;
-					RemoldAgent.warn("[ANON-LAYOUT] " + n.name + " -> " + o.name
-					                  + ": incompatible layout with LIVE instances, pairing anyway because"
-					                  + " remold.agent.anon_layout_gate=warn. Surviving instances will read 0 for"
-					                  + " the affected field until they are recreated. Reason: " + res.detail());
-					return true;
-				}
-				// reject：不配对。新类随后分配未占用编号，旧类成为孤儿并保留（docs/topology/01-invariants-and-remapping.md §2），
-				// 存活实例继续跑旧逻辑 —— 安全但不再更新，所以必须让用户看得见。
-				stats.layoutGateRejected++;
-				RemoldAgent.warn("[ANON-LAYOUT] " + n.name + " -> " + o.name
-				                  + ": REFUSED to pair (incompatible layout with live instances)."
-				                  + " The old class is kept as an orphan; its LIVE instances keep running the OLD"
-				                  + " code, so this edit will NOT take effect for them until they are recreated."
-				                  + " Reason: " + res.detail());
-				return false;
-			};
+			gateWrapped = (n, o) -> tier4Predicate.test(n, o) && layoutGateAllows(n, o, true, stats);
+			gateSilent = (n, o) -> tier4Predicate.test(n, o) && layoutGateAllows(n, o, false, stats);
 		}
-		matchTier(4, remainingNew, remainingOld, matchedNewToOld, stats, gateWrapped,
-		 false, false, hostSlash, startNanos
+		// Structural adjacency is computed on the raw Tier 4 predicate; the layout gate is only asked
+		// about pairs that are already bi-unique. Filtering the gate first would shrink a 2-to-1
+		// ambiguity into a fake 1-to-1 match (a prepended anon then steals the surviving old identity).
+		// Ambiguous old classes with any layout-incompatible structural candidate are vetoed silently,
+		// so Tier 3.5/4.5 cannot re-pair them with a different candidate after the fact.
+		Set<AnonInfo> layoutVetoedOld = new LinkedHashSet<>();
+		matchTier(4, remainingNew, remainingOld, matchedNewToOld, stats, tier4Predicate,
+		 gateWrapped, gateSilent, false, false, hostSlash, startNanos, layoutVetoedOld
 		);
+		// A pair refused by the layout gate must never be re-paired by a later pass.
+		remainingOld.removeAll(layoutVetoedOld);
 
 		// 注意：坚决移除旧版 Tier 5（按物理类名盲配）。若前 4 层均未匹配，
 		// 表明该类为新增类或旧类已删除，严格作为孤儿类保留或新类生成新编号，杜绝内存篡夺。
@@ -1850,6 +1825,53 @@ public final class AnonClassAligner {
 		return p1.o.name.compareTo(p2.o.name);
 	};
 
+	/**
+	 * Layout-gate decision for one structural pair. {@code report == false} evaluates the same
+	 * decision without mutating the counters or emitting warnings; used to veto ambiguous old
+	 * classes before a later tier can pair them.
+	 */
+	private static boolean layoutGateAllows(AnonInfo n, AnonInfo o, boolean report, AlignmentStats stats) {
+		LayoutGate.Result res = LayoutGate.check(o.fieldInfos, n.fieldInfos);
+		if (res.compatible()) return true;
+
+		// 布局不兼容。下一步取决于"有没有存活实例需要保护"：
+		//   • 无存活实例 → 放行（新建实例会走新构造器，初始化正常；真机实验结论）
+		//   • 有存活实例 → reject 模式拒绝配对；warn 模式放行但强告警
+		boolean hasLive = hotswapAlignerHasLiveInstances.test(o.name.replace('/', '.'));
+		if (!hasLive) {
+			if (report) {
+				stats.layoutGateWaived++;
+				// 同一条 liveness 判据：只能表述为“扫描可见的活实例为 0”，不得表述成“实例已死”。
+				RemoldAgent.warn("[ANON-LAYOUT] " + n.name + " -> " + o.name
+				                  + ": incompatible layout but no scan-visible live instances; pairing anyway"
+				                  + " (new instances initialize correctly). This is what the heap scan saw, not"
+				                  + " proof that no instance exists. Reason: " + res.detail());
+			}
+			return true;
+		}
+		if (LayoutGate.MODE_WARN.equals(RemoldAgent.ANON_LAYOUT_GATE)) {
+			if (report) {
+				stats.layoutGateWaived++;
+				RemoldAgent.warn("[ANON-LAYOUT] " + n.name + " -> " + o.name
+				                  + ": incompatible layout with LIVE instances, pairing anyway because"
+				                  + " remold.agent.anon_layout_gate=warn. Surviving instances will read 0 for"
+				                  + " the affected field until they are recreated. Reason: " + res.detail());
+			}
+			return true;
+		}
+		// reject：不配对。新类随后分配未占用编号，旧类成为孤儿并保留（docs/topology/01-invariants-and-remapping.md §2），
+		// 存活实例继续跑旧逻辑 —— 安全但不再更新，所以必须让用户看得见。
+		if (report) {
+			stats.layoutGateRejected++;
+			RemoldAgent.warn("[ANON-LAYOUT] " + n.name + " -> " + o.name
+			                  + ": REFUSED to pair (incompatible layout with live instances)."
+			                  + " The old class is kept as an orphan; its LIVE instances keep running the OLD"
+			                  + " code, so this edit will NOT take effect for them until they are recreated."
+			                  + " Reason: " + res.detail());
+		}
+		return false;
+	}
+
 	private static void matchTier(
 	 int tier,
 	 Set<AnonInfo> remainingNew,
@@ -1857,10 +1879,29 @@ public final class AnonClassAligner {
 	 Map<AnonInfo, AnonInfo> matchedNewToOld,
 	 AlignmentStats stats,
 	 MatchPredicate predicate,
+	 MatchPredicate gate,
 	 boolean allowMinDiff,
 	 boolean topologyFilter,
 	 String hostSlash,
 	 long startNanos) {
+		matchTier(tier, remainingNew, remainingOld, matchedNewToOld, stats, predicate, gate, gate,
+		 allowMinDiff, topologyFilter, hostSlash, startNanos, null);
+	}
+
+	private static void matchTier(
+	 int tier,
+	 Set<AnonInfo> remainingNew,
+	 Set<AnonInfo> remainingOld,
+	 Map<AnonInfo, AnonInfo> matchedNewToOld,
+	 AlignmentStats stats,
+	 MatchPredicate predicate,
+	 MatchPredicate gate,
+	 MatchPredicate silentGate,
+	 boolean allowMinDiff,
+	 boolean topologyFilter,
+	 String hostSlash,
+	 long startNanos,
+	 Set<AnonInfo> layoutVetoedOld) {
 		if (remainingNew.isEmpty() || remainingOld.isEmpty()) return;
 
 		Map<AnonInfo, List<AnonInfo>> newToOld = new LinkedHashMap<>();
@@ -1877,6 +1918,30 @@ public final class AnonClassAligner {
 		}
 
 		if (newToOld.isEmpty()) return;
+
+		// Ambiguous old classes (not bi-unique structurally) must not survive to a later tier when any
+		// of their structural candidates is layout-incompatible: a later body-similarity pass would
+		// otherwise pair the survivor with the wrong candidate despite the live instances.
+		if (gate != null && silentGate != null && layoutVetoedOld != null) {
+			for (Map.Entry<AnonInfo, List<AnonInfo>> entry : oldToNew.entrySet()) {
+				AnonInfo o = entry.getKey();
+				List<AnonInfo> news = entry.getValue();
+				if (news == null || news.isEmpty()) continue;
+				boolean biUnique = news.size() == 1;
+				if (biUnique) {
+					List<AnonInfo> olds = newToOld.get(news.get(0));
+					biUnique = olds != null && olds.size() == 1;
+				}
+				if (biUnique) continue;   // handled (with reporting) by the bi-unique pass below
+				for (AnonInfo n : news) {
+					if (!silentGate.test(n, o)) {
+						layoutVetoedOld.add(o);
+						remainingOld.remove(o);
+						break;
+					}
+				}
+			}
+		}
 
 		// 第一趟：双向互为唯一候选（Bi-directional Unique Matching）
 		// 消除单向唯一误判导致的遍历顺序依赖
@@ -1898,6 +1963,14 @@ public final class AnonClassAligner {
 		for (int i = 0; i < uniqueNew.size(); i++) {
 			AnonInfo n = uniqueNew.get(i);
 			AnonInfo o = uniqueOld.get(i);
+			if (gate != null && !gate.test(n, o)) {
+				// Layout gate refused an otherwise bi-unique pair. Keep the old class as an orphan and
+				// remove it from the remaining set so a later tier/pass cannot pair it with a different
+				// candidate after the ambiguity has already been resolved structurally.
+				if (layoutVetoedOld != null) layoutVetoedOld.add(o);
+				remainingOld.remove(o);
+				continue;
+			}
 			matchedNewToOld.put(n, o);
 			remainingOld.remove(o);
 			remainingNew.remove(n);

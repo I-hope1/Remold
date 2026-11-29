@@ -18,6 +18,16 @@ cd "$(dirname "$0")"
 ROOT="$(cd ../../.. && pwd)"
 B=build
 WATCHDOG="${WATCHDOG:-120}"
+ONLY=""
+JIT_MODE="${JIT_MODE:-1}"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --only) ONLY="${2:?--only needs a scenario name}"; shift 2;;
+    --no-jit) JIT_MODE=0; shift;;
+    *) echo "unknown argument: $1" >&2; exit 2;;
+  esac
+done
 SCENARIOS=(body add-field field-type del-method del-field static-field static-final enum-const
            superclass iface-method signature lambda noop major-old major-future)
 # T12 gap #12: interpretation-only (-Xint) and compile-only (-Xcomp) must not change the judgements.
@@ -106,6 +116,7 @@ for entry in "${RUNTIMES[@]}"; do
   if [ "$enhanced" = "yes" ]; then FLAGS+=(-XX:+AllowEnhancedClassRedefinition); fi
 
   for scenario in "${SCENARIOS[@]}"; do
+    if [ -n "$ONLY" ] && [ "$scenario" != "$ONLY" ]; then continue; fi
     case "$scenario" in
       enum-const)     extra_cp="$SEP$B/fixtures/enumv1" ;;
       iface-method)   extra_cp="$SEP$B/fixtures/apiv1" ;;
@@ -147,8 +158,10 @@ for entry in "${RUNTIMES[@]}"; do
   done
 
   # ---- -Xint / -Xcomp dimension: same assertions, different execution mode (gap #12)
+  [ "$JIT_MODE" = "1" ] || continue
   for mode in -Xint -Xcomp; do
     for scenario in "${JIT_SCENARIOS[@]}"; do
+      if [ -n "$ONLY" ] && [ "$scenario" != "$ONLY" ]; then continue; fi
       runlog="$B/logs/$id-$scenario$mode.log"
       errfile="$B/logs/hs_$id-$scenario$mode.log"
       rm -f "$errfile"

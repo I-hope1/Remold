@@ -21,8 +21,13 @@ import org.objectweb.asm.Opcodes;
  * under the new type's name: later casts/method calls fail, or — when the types happen to be assignable — code
  * silently runs on the wrong object.
  *
- * <p>This probe drives the production pipeline ({@code RemoldAgent.processChanges}) and asserts the value is
- * explicitly reset, so the read-back is NOT the old object.</p>
+ * <p>This probe drives the production pipeline ({@code RemoldAgent.processChanges}). Its contract follows the
+ * measured migration rule (bare-redefine column: {@code FieldTypeMatrixProbe}; status row “类型改变字段的补值”):
+ * a value whose runtime class is still assignable to the new declared type <b>survives</b> — the VM keeps it and the
+ * InitFix patch only writes while the slot holds the type default — while a null / non-assignable value is dropped
+ * and starts from the new constructor initializer. Before 8263b13 a bare type change was refused by default; since
+ * then it is allowed without {@code @RemoldReinit}, so the default-mode case must assert the migration instead of a
+ * refusal.</p>
  */
 public class TypeChangedFieldResetProbe {
 
@@ -168,17 +173,32 @@ public class TypeChangedFieldResetProbe {
 		Files.write(file, fixture("Ljava/lang/String;", NEW_PAYLOAD));
 		process(Set.of(file), inst);
 
-		// R1：默认模式（layout_gate=reject）—— 有存活实例时不应该真把描述符换掉，而应整轮拒绝并给出口。
+		// R1：默认模式（layout_gate=reject）自 8263b13 起放行实例字段类型变更（不再要求 @RemoldReinit）。
+		// 旧值 String 对新类型 String **可赋值**，因此存量实例必须仍读到 old-payload，而不是被重置成 fresh-payload；
+		// 允许本身必须以 [LAYOUT-REINIT] 公告，且公告文案必须是可赋值保留的语义（LayoutReinitLogTest 钉死）。
 		boolean refused = false;
 		for (String line : snapshot()) {
 			if (line.contains("LAYOUT-REJECT") && line.contains("slot")) refused = true;
 		}
-		check(refused, "R1: default mode refuses the redefine and names the field (fail-closed, no stale value is possible)");
-		check(OLD_PAYLOAD.equals(call(survivor, "peek")),
-			"R1: the surviving instance keeps running the OLD code, as the refusal message promises");
+		check(!refused, "R1: default mode allows an instance field type change without @RemoldReinit (8263b13)");
 
-		// R2：强制模式（layout_gate=warn）—— 现在允许 redefine，此时旧类型的值必须被显式清零，
-		// 否则就以新类型的身份留在堆里（本例新旧类型可赋值，不抛异常 = 静默错对象）。
+		boolean announced = false;
+		boolean truthfulWording = false;
+		for (String line : snapshot()) {
+			if (line.contains("[LAYOUT-REINIT]") && line.contains(CLS.replace('/', '.'))) announced = true;
+			if (line.contains("assignable to the new type")) truthfulWording = true;
+		}
+		check(announced, "R1: the allowed change is announced with [LAYOUT-REINIT] for " + CLS);
+		check(truthfulWording,
+			"R1: the announcement states the assignability rule instead of promising an unconditional reset");
+
+		check(OLD_PAYLOAD.equals(call(survivor, "peek")),
+			"R1: an ASSIGNABLE old value survives the default-mode migration (" + call(survivor, "peek") + ")");
+		check(NEW_PAYLOAD.equals(call(cls.getDeclaredConstructor().newInstance(), "peek")),
+			"R1: a NEW instance gets the constructor's value through the new descriptor");
+
+		// R2：强制模式（layout_gate=warn）—— 与默认模式的终局必须一致：可赋值旧值保留、新实例拿到新初值。
+		// 保留这一档是为了证明「放行」不依赖 gate 模式（默认放行不是 warn 的副作用）。
 		System.out.println("-- R2: layout gate forced to warn, the redefine proceeds --");
 		logs.clear();
 		java.lang.reflect.Field gate = RemoldAgent.class.getField("LAYOUT_GATE");

@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **非法操作码能穿过入口门禁，在增强重定义下直接把进程打死**：门禁的"ASM 全结构解析"用空 `ClassVisitor`
+  调 `ClassReader.accept(...)`，visitor 不返回 `MethodVisitor` 时 ASM **直接跳过 `Code` 属性**——于是方法体指令流
+  从未被检查。corpus 条目 `B01-illegal-opcode`（`value()` 首字节改成保留操作码 `0xCB`）就这样走到
+  `redefineClasses`：标准 JVM 由验证器拒绝（`VerifyError`），JBR 21/25 + `AllowEnhancedClassRedefinition`
+  却**真正应用**它，随后调用该方法瞬间 SIGSEGV（hs_err Java 栈顶 `Victim.value()I+0`，退出码 134）。
+  修法是新增 `BytecodeCodeCheck`，在 ASM 结构检查之后按 JVMS 6.5 校验每条 `Code`：保留操作码
+  `0xCA`–`0xFF`、`tableswitch`/`lookupswitch` 的 padding 与目标表、`wide` 形态、分支目标、局部变量索引上界、
+  异常表区间（栈映射仍交给 JVM 验证器，避免自研验证器误拒合法类）。回归：`B01`/`B02`/`B05`/`B06` 由
+  "JVM 拒绝"改为"门禁拒绝"，`tests/adversarial/reject/run.sh --strict` 全绿（44 条目 REJECT 35 / FAIL 0），
+  而**故意绕过门禁的对照仍崩**——证明是门禁在挡。单测 `BytecodeCodeCheckTest`，变异（关掉保留操作码判定）
+  转红 1/1。
+- **阶段 B 补丁失败只留一行 error，"新代码 + 旧数据"的半完成状态不可观测**：阶段 A 已换布局、阶段 C 仍提交新
+  方法体，因此补丁失败后存活实例跑着**新方法体、被补字段停在类型默认值**。此前只有 per-class `error` 一行，
+  长日志里会消失，且与 `[HOTSWAP-SKIPPED]`（"本轮没生效"）语义相反。现在 `handleStageBFailure` 把类收进本批
+  失败集合，`stageBFailureSummary` 打 `[HOTSWAP-PARTIAL]` 点名每个半生效类（说明方法体**已**生效、字段值**未**
+  生效、需重启），两阶段摘要行带 `stageBFailed=N`，动态单类路径同样以"非干净成功"返回。回归
+  `StageBFailureObservabilityTest`（记录/文案/空集负对照），变异（去掉记录）转红 1/1。
+- **允许类型变更时公告的语义与实测相反（日志掩盖可赋值旧值的保留）**：8263b13 默认放行实例字段类型变更后，
+  `[LAYOUT-REINIT]` 写的是 "existing instances will be reset from the new constructor initializer"，但真机读数
+  （裸重定义 `FieldTypeMatrixProbe`，生产流水线 `TypeChangedFieldResetProbe`，JBR 21/25.0.2）是「旧值实际类对新类型
+  仍可赋值则保留，`null`/不可赋值才归零并由 InitFix 写新初值」。三处公告（`AnnotationTransformer`、
+  `BatchLayoutCoordinator`、`DynamicRedefineExecutor`，后者还写着已废弃的 "authorized by @RemoldReinit"）统一改走
+  `LayoutReinitLog.allowance(...)`，文案按实测语义重写；`TypeChangedFieldResetProbe` 的 R1 期望同步更新
+  （默认模式已放行，断言可赋值旧值保留 + 公告含可赋值规则），并新增 `LayoutReinitLogTest` 钉住文案与三个调用点。
 - **新增字段初值引用了"本批新编译/重编号的匿名类"时整类被拒**：可见性判定只能查批次视图 / 运行期字节 / 源码基线，
   而本批刚注入的类三处皆空 → 构造器 `protected` 判 `unknown` → `[INITFIX-REFUSE]` 把宿主踢出批次
   （现场：`new field val movedOp = object : IntUnaryOperator { ... }`）。修法是在**注入点**把字节登记进批次旁路表

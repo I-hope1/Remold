@@ -1,0 +1,46 @@
+id	category	expect	expectSource	expectReason	target	payload	verify	members	expectValue	mutation
+A01-bad-magic	A-structure	reject	gate	bad magic	victim	payloads/A01-bad-magic.class	observed	-	-1	magic CAFEBABE -> DEADBEEF
+A02-short-header	A-structure	reject	gate	shorter than the 8-byte header	victim	payloads/A02-short-header.class	observed	-	-1	truncated to 6 bytes (shorter than the 8-byte header)
+A03-pool-count-zero	A-structure	reject	gate	constant pool count 0 is empty	victim	payloads/A03-pool-count-zero.class	observed	-	-1	constant_pool_count set to 0; the pool the header claims is empty
+A04-pool-truncated	A-structure	reject	gate	truncated class file	victim	payloads/A04-pool-truncated.class	observed	-	-1	cut 6 bytes before the end of the constant pool so the last Utf8/payload runs past EOF
+A05-this-class-out-of-range	A-structure	reject	gate	this_class index	victim	payloads/A05-this-class-out-of-range.class	observed	-	-1	this_class points 7 entries past the end of the constant pool
+A06-this-class-not-class-entry	A-structure	reject	gate	CONSTANT_Class	victim	payloads/A06-this-class-not-class-entry.class	observed	-	-1	this_class points at a CONSTANT_Utf8 slot instead of a CONSTANT_Class entry
+A07-truncated-after-this-class	A-structure	reject	gate	unparseable class file	victim	payloads/A07-truncated-after-this-class.class	observed	-	-1	constant pool and this_class are intact, everything from super_class on is missing
+A08-attribute-length-overflow	A-structure	reject	gate	unparseable class file	victim	payloads/A08-attribute-length-overflow.class	observed	-	-1	SourceFile attribute_length lies about its payload (0x7F000000 > file)
+A09-attributes-count-huge	A-structure	reject	gate	unparseable class file	victim	payloads/A09-attributes-count-huge.class	observed	-	-1	class attributes_count set to 0xFFFF: the attribute table cannot fit
+B01-illegal-opcode	B-bytecode	reject	gate	reserved opcode 0xcb	victim	payloads/B01-illegal-opcode.class	observed	-	-1	value() byte 0 replaced with opcode 0xCB (outside the JVMS instruction set)
+B02-jump-out-of-range	B-bytecode	reject	gate	branch target	victim	payloads/B02-jump-out-of-range.class	observed	-	-1	add(II)I starts with goto +32767, a branch target far outside the method body
+B03-stackmap-inconsistent	B-bytecode	reject	jvm	VerifyError	victim	payloads/B03-stackmap-inconsistent.class	observed	-	-1	label(I) StackMapTable frames rewritten to full_frame where the reader expects same_frame
+B04-max-stack-underflow	B-bytecode	reject	jvm	VerifyError	victim	payloads/B04-max-stack-underflow.class	observed	-	-1	value()I declares max_stack=0 but pushes and returns an int
+B05-local-index-out-of-range	B-bytecode	reject	gate	max_locals	victim	payloads/B05-local-index-out-of-range.class	observed	-	-1	add(II)I loads local 240 while max_locals is 3
+B06-exception-handler-out-of-range	B-bytecode	reject	gate	exception table range	victim	payloads/B06-exception-handler-out-of-range.class	observed	-	-1	label(I) exception_table[0].handler_pc set to 0x7FFF, past code_length
+B07-code-attribute-length-overflow	B-bytecode	reject	gate	unparseable class file	victim	payloads/B07-code-attribute-length-overflow.class	observed	-	-1	value() Code attribute_length claims 0x7FFF0000 bytes
+C01-bad-nest-members-index	C-metadata	reject	gate	unparseable class file	victim	payloads/C01-bad-nest-members-index.class	observed	-	-1	NestMembers entry points at constant-pool index 0xFFFF
+C02-annotation-value-tag-tolerated	C-metadata	accept	-	-	victim	payloads/C02-annotation-value-tag-tolerated.class	observed	-	1	REPORT-GAP: first RuntimeVisibleAnnotations element_value tag replaced with 0x00; ASM's structural pass does not descend into annotation values and the JVM does not verify them
+C03-annotation-attribute-length-overflow	C-metadata	reject	gate	unparseable class file	victim	payloads/C03-annotation-attribute-length-overflow.class	observed	-	-1	RuntimeVisibleAnnotations attribute_length claims 0x00FF0000 bytes
+C04-bad-bootstrap-index	C-metadata	reject	jvm	VerifyError	victim	payloads/C04-bad-bootstrap-index.class	observed	-	-1	concat() invokedynamic bootstrap_method_attr_index set to 0xFFFF
+C05-bad-signature-index	C-metadata	reject	gate	unparseable class file	victim	payloads/C05-bad-signature-index.class	observed	-	-1	field items Signature attribute points at constant-pool index 0x5B30 (out of the 91-entry pool)
+C06-bad-inner-classes-index	C-metadata	reject	gate	unparseable class file	victim	payloads/C06-bad-inner-classes-index.class	observed	-	-1	InnerClasses.inner_class_info_index set to 0xFFFF
+C07-bad-signature-string	C-metadata	accept	-	-	victim	payloads/C07-bad-signature-string.class	observed	-	1	REPORT-GAP: field items Signature string mangled ('L' -> '['); the attribute is opaque to ASM's structural pass and the JVM does not verify it, so reflection on the generic type breaks
+D01-huge-code-attribute	D-resource	reject	gate	unparseable class file	victim	payloads/D01-huge-code-attribute.class	observed	-	-1	label(I) Code attribute_length declares 0x7FFFFFF0 bytes (must be refused without allocating)
+D02-huge-constant-pool	D-resource	reject	gate	unknown constant pool tag	victim	payloads/D02-huge-constant-pool.class	observed	-	-1	constant_pool_count set to 0xFFFF against a 91-entry pool
+D03-huge-methods-count	D-resource	reject	gate	unparseable class file	victim	payloads/D03-huge-methods-count.class	observed	-	-1	methods_count set to 0xFFFF against 9 real method_info entries
+D04-huge-fields-count	D-resource	reject	gate	unparseable class file	victim	payloads/D04-huge-fields-count.class	observed	-	-1	fields_count set to 0xFFFF against 4 real field_info entries
+E01-wrong-return-type	E-semantic	reject	jvm	VerifyError	victim	payloads/E01-wrong-return-type.class	observed	-	-1	value()I ends with areturn, returning an int where a reference is required
+E02-duplicate-field	E-semantic	reject	jvm	ClassFormatError	victim	payloads/E02-duplicate-field.class	observed	-	-1	field marks renamed to counter: two fields with the same name and descriptor
+E03-illegal-field-descriptor	E-semantic	reject	jvm	ClassFormatError	victim	payloads/E03-illegal-field-descriptor.class	observed	-	-1	field marks descriptor_index points at the Utf8 'pos' (not a field descriptor)
+E04-duplicate-method	E-semantic	reject	jvm	ClassFormatError	victim	payloads/E04-duplicate-method.class	observed	-	-1	method scaled renamed to guarded: two methods with the same name and descriptor
+E05-descriptor-arity-mismatch	E-semantic	reject	jvm	ClassFormatError	victim	payloads/E05-descriptor-arity-mismatch.class	observed	-	-1	value() descriptor swapped for label(I)Ljava/lang/String; while the body still returns an int
+CTRL-valid-v2	CTRL-control	accept	-	-	victim	payloads/CTRL-valid-v2.class	observed	-	2	unmodified v2 bytes: the same harness must accept an honest body-only redefinition
+CTRL-noop-identical	CTRL-control	accept	-	-	victim	payloads/CTRL-noop-identical.class	observed	-	1	re-submit byte-identical v1: accepted, behaviour unchanged
+CTRL-unrelated-sourcefile	CTRL-control	accept	-	-	victim	payloads/CTRL-unrelated-sourcefile.class	observed	-	2	v2 with the SourceFile value changed (semantically unrelated): must not be rejected
+CTRL-name-mismatch	CTRL-control	reject	gate	does not match the target class	victim	payloads/CTRL-name-mismatch.class	observed	-	-1	structurally valid Peer v2 bytes fed as a redefinition of Victim (binary name mismatch)
+G01-truncated-one-byte	G-jbr-crash	reject	gate	shorter than the 8-byte header	victim	payloads/G01-truncated-one-byte.class	observed	-	-1	one-byte payload {0x00}: the input from docs/status.md risk 13
+F01-batch-with-malformed-member	F-package	reject	any	-	-	-	observed	peer:PAY-peer-v2:apply,victim:A01-bad-magic:skip	-1	batch of [Peer v2, Victim with bad magic]: the malformed member must be isolated and the valid member must still land
+F02-batch-duplicate-bad-second	F-package	containment	gate	-	-	-	observed	victim:CTRL-valid-v2:apply,victim:A01-bad-magic:skip	2	same class submitted twice in one batch, second copy malformed: the good copy decides (value 2)
+F03-batch-conflicting-duplicates	F-package	deterministic	-	-	-	-	observed	victim:CTRL-valid-v2:apply,victim:PAY-victim-v3:apply	-1	same class submitted twice with divergent valid bodies: outcome must be deterministic
+F04-batch-shuffled-order	F-package	reject	any	-	-	-	observed	victim:A01-bad-magic:skip,peer:PAY-peer-v2:apply	-1	F01 batch with the member order reversed (order must not change the verdicts)
+F05-package-digest-mismatch	F-package	reject	ingest	-	victim	F05-package-digest-mismatch.tampered.class	tampered	victim:A01-bad-magic:skip	-1	payload bytes do not match the manifest sha256: ingest must refuse them
+F06-batch-repeat-submission	F-package	accept	-	-	-	-	observed	victim:CTRL-valid-v2:apply	2	the same package submitted twice in a row: second submission must not corrupt the class
+PAY-victim-v3	F-package	deterministic	-	-	victim	payloads/PAY-victim-v3.class	observed	-	3	unmodified v3 bytes (value()==3), used by the conflicting-duplicate batch
+PAY-peer-v2	F-package	accept	-	-	peer	payloads/PAY-peer-v2.class	observed	-	2	unmodified Peer v2 bytes (value()==2), the valid companion of the batch entries

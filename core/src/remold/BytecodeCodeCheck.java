@@ -1,0 +1,360 @@
+package remold;
+
+import java.nio.charset.StandardCharsets;
+
+/**
+ * Instruction-stream gate for bytes that are about to be handed to {@code Instrumentation.redefineClasses}.
+ *
+ * <p><b>Why this exists.</b> The entry gate's ASM pass ({@code ClassReader.accept(visitor, 0)}) only walks the
+ * structure it is asked to visit: with a no-op {@link org.objectweb.asm.ClassVisitor} the method bodies are never
+ * decoded, so a class file whose {@code Code} attribute contains an illegal opcode (e.g. {@code 0xCB}) passes every
+ * earlier check — magic, constant pool, major, name, ASM structure — and reaches the JVM. On a stock JVM the
+ * verifier then rejects it ({@code VerifyError}), but under JBR + {@code -XX:+AllowEnhancedClassRedefinition} the
+ * class <b>is applied</b> and the first call into the bad body kills the process ({@code SIGSEGV} in the interpreter,
+ * measured on JBR 21.0.8 / 25.0.4.1; corpus entry {@code B01-illegal-opcode}). "Not crashable" must therefore be
+ * decided before {@code redefineClasses}, exactly like the structural checks.</p>
+ *
+ * <p><b>What this validates</b> (JVMS 4.7.3 {@code Code} + 6.5 instruction formats): every {@code Code} attribute's
+ * instruction stream must decode exactly to its declared {@code code_length}; opcodes must be real (reserved
+ * {@code 0xCA}-{@code 0xFF} rejected); switch padding/lengths and {@code wide} forms must be consistent; branch
+ * targets must land inside the stream; explicit local-variable indices must stay below {@code max_locals}; and the
+ * exception table must reference in-range offsets. Stack-map / type-flow verification is deliberately <b>not</b>
+ * re-implemented here — the JVM verifier owns that, and a wrong re-implementation would reject valid classes.</p>
+ *
+ * <p>Fail-closed contract: any parse failure (out of bounds, unsupported structure) is reported as a problem, never
+ * as "assume fine". Callers treat a non-null return value as "do not redefine".</p>
+ */
+final class BytecodeCodeCheck {
+
+	private BytecodeCodeCheck() {}
+
+	private static final byte[] CODE_NAME = "Code".getBytes(StandardCharsets.UTF_8);
+
+	/** @return {@code null} when every {@code Code} attribute decodes cleanly; otherwise an English reason. */
+	static String problem(byte[] bytes) {
+		try {
+			return scan(bytes);
+		} catch (RuntimeException e) {
+			// 走查器抛出的任何越界/非法项都收敛成拒绝：fail-closed，绝不让"没读完"变成"放行"。
+			return "malformed instruction stream (" + e.getMessage() + ")";
+		}
+	}
+
+	// ---------------------------------------------------------------- class file walk
+
+	private static String scan(byte[] b) {
+		Reader r = new Reader(b);
+		if (b.length < 10) return "class file is too short for a header";
+		r.pos = 8;
+		int poolCount = r.u2();
+		// Utf8 只记偏移/长度：判定按字节比较，不解码（与 RemoldAgent.walkClassFile 同一口径）。
+		int[] utf8Offset = new int[poolCount];
+		int[] utf8Length = new int[poolCount];
+		java.util.Arrays.fill(utf8Offset, -1);
+		for (int i = 1; i < poolCount; i++) {
+			int tag = r.u1();
+			switch (tag) {
+				case 1 -> { utf8Length[i] = r.u2(); utf8Offset[i] = r.pos; r.skip(utf8Length[i]); }
+				case 7, 8, 16, 19, 20 -> r.skip(2);
+				case 15 -> r.skip(3);
+				case 3, 4, 9, 10, 11, 12, 17, 18 -> r.skip(4);
+				case 5, 6 -> { r.skip(8); i++; }
+				default -> throw new IllegalStateException("unknown constant pool tag " + tag + " at index " + i);
+			}
+		}
+		r.skip(6); // access_flags, this_class, super_class
+		int interfaces = r.u2();
+		r.skip(2 * interfaces);
+
+		int fields = r.u2();
+		for (int i = 0; i < fields; i++) {
+			r.skip(6);
+			skipAttributes(r);
+		}
+
+		int methods = r.u2();
+		for (int i = 0; i < methods; i++) {
+			r.skip(6); // access_flags, name_index, descriptor_index
+			int attributes = r.u2();
+			for (int a = 0; a < attributes; a++) {
+				int nameIndex = r.u2();
+				long length = r.u4();
+				int attributeStart = r.pos;
+				if (isCodeName(b, utf8Offset, utf8Length, nameIndex)) {
+					String problem = checkCode(b, attributeStart, (int) length);
+					if (problem != null) return "method #" + i + ": " + problem;
+				}
+				r.skip((int) length);
+			}
+		}
+		return null;
+	}
+
+	private static boolean isCodeName(byte[] b, int[] offsets, int[] lengths, int index) {
+		if (index <= 0 || index >= offsets.length) return false;
+		int offset = offsets[index];
+		int length = lengths[index];
+		if (offset < 0 || length != CODE_NAME.length) return false;
+		for (int i = 0; i < length; i++) {
+			if (b[offset + i] != CODE_NAME[i]) return false;
+		}
+		return true;
+	}
+
+	private static void skipAttributes(Reader r) {
+		int attributes = r.u2();
+		for (int a = 0; a < attributes; a++) {
+			r.skip(2);
+			long length = r.u4();
+			if (length > Integer.MAX_VALUE - 8) throw new IllegalStateException("attribute length " + length + " is implausible");
+			r.skip((int) length);
+		}
+	}
+
+	// ---------------------------------------------------------------- Code attribute
+
+	private static String checkCode(byte[] b, int start, int declaredLength) {
+		Reader r = new Reader(b);
+		r.pos = start;
+		r.skip(4); // max_stack, max_locals is read below
+		r.pos = start + 2;
+		int maxLocals = r.u2();
+		int codeLength = r.u4AsInt();
+		if (codeLength <= 0) return "code attribute declares an empty instruction stream";
+		if (codeLength > 65535) return "code attribute declares " + codeLength + " bytes (JVMS limit is 65535)";
+		int codeStart = r.pos;
+		r.require(codeLength);
+		int nestedStart = codeStart + codeLength;
+
+		int pc = 0;
+		while (pc < codeLength) {
+			String problem = decodeOne(b, codeStart, codeLength, pc, maxLocals);
+			if (problem != null) return problem;
+			pc = nextPc(b, codeStart, codeLength, pc);
+		}
+		if (pc != codeLength) return "instruction stream overruns code_length at offset " + pc;
+
+		Reader t = new Reader(b);
+		t.pos = nestedStart;
+		int handlers = t.u2();
+		for (int i = 0; i < handlers; i++) {
+			int handlerStart = t.u2();
+			int handlerEnd = t.u2();
+			int handlerPc = t.u2();
+			t.skip(2); // catch_type
+			if (handlerStart >= handlerEnd || handlerEnd > codeLength) {
+				return "exception table range [" + handlerStart + ", " + handlerEnd + ") is outside code_length "
+				     + codeLength;
+			}
+			if (handlerPc >= codeLength) {
+				return "exception handler pc " + handlerPc + " is outside code_length " + codeLength;
+			}
+		}
+		skipAttributes(t);
+		if (t.pos > start + declaredLength) {
+			return "code attribute overruns its declared length " + declaredLength;
+		}
+		return null;
+	}
+
+	/** Validates one instruction; returns {@code null} when it is a legal JVMS instruction. */
+	private static String decodeOne(byte[] b, int codeStart, int codeLength, int pc, int maxLocals) {
+		int opcode = b[codeStart + pc] & 0xFF;
+		if (opcode >= 0xCA) {
+			// 0xCA breakpoint 与 0xCB-0xFF 保留/impdep：合法编译器永不生成，JVM 只在调试器里注入。
+			return "reserved opcode 0x" + Integer.toHexString(opcode) + " at offset " + pc;
+		}
+		int size = fixedLength(opcode);
+		switch (opcode) {
+			case 0xAA -> { // tableswitch
+				int pad = (4 - ((pc + 1) % 4)) % 4;
+				int base = pc + 1 + pad;
+				if (base + 12 > codeLength) return "truncated tableswitch at offset " + pc;
+				int low = readInt(b, codeStart + base + 4);
+				int high = readInt(b, codeStart + base + 8);
+				if (high < low) return "tableswitch at offset " + pc + " has high " + high + " < low " + low;
+				long length = (long) high - low + 1;
+				if (length > codeLength) return "tableswitch at offset " + pc + " declares " + length + " targets";
+				return checkSwitchTargets(b, codeStart, codeLength, pc, base, (int) length, true);
+			}
+			case 0xAB -> { // lookupswitch
+				int pad = (4 - ((pc + 1) % 4)) % 4;
+				int base = pc + 1 + pad;
+				if (base + 8 > codeLength) return "truncated lookupswitch at offset " + pc;
+				int pairs = readInt(b, codeStart + base + 4);
+				if (pairs < 0) return "lookupswitch at offset " + pc + " has negative pair count";
+				if (pairs > codeLength) return "lookupswitch at offset " + pc + " declares " + pairs + " pairs";
+				return checkSwitchTargets(b, codeStart, codeLength, pc, base, pairs, false);
+			}
+			case 0xC4 -> { // wide
+				if (pc + 1 >= codeLength) return "truncated wide at offset " + pc;
+				int modified = b[codeStart + pc + 1] & 0xFF;
+				boolean loadStore = (modified >= 0x15 && modified <= 0x19) || (modified >= 0x36 && modified <= 0x3A)
+				                    || modified == 0xA9;
+				if (modified == 0x84) {
+					int index = readU2(b, codeStart + pc + 2);
+					if (index >= maxLocals) return "wide iinc index " + index + " >= max_locals " + maxLocals;
+				} else if (loadStore) {
+					int index = readU2(b, codeStart + pc + 2);
+					if (index >= maxLocals) {
+						return "wide local index " + index + " >= max_locals " + maxLocals + " at offset " + pc;
+					}
+				} else {
+					return "wide at offset " + pc + " modifies illegal opcode 0x" + Integer.toHexString(modified);
+				}
+			}
+			default -> { }
+		}
+		if (opcode >= 0x15 && opcode <= 0x19 || opcode >= 0x36 && opcode <= 0x3A || opcode == 0xA9) {
+			int index = b[codeStart + pc + 1] & 0xFF;
+			if (index >= maxLocals) {
+				return "local index " + index + " >= max_locals " + maxLocals + " at offset " + pc;
+			}
+		}
+		if (opcode == 0x84) {
+			int index = b[codeStart + pc + 1] & 0xFF;
+			if (index >= maxLocals) return "iinc index " + index + " >= max_locals " + maxLocals;
+		}
+		return checkJumpTarget(b, codeStart, codeLength, pc, opcode);
+	}
+
+	/** Switch target arrays (after the default target) must all land inside the stream. */
+	private static String checkSwitchTargets(byte[] b, int codeStart, int codeLength, int pc, int base,
+	                                         int count, boolean table) {
+		int step = table ? 4 : 8;
+		int first = base + (table ? 12 : 8);
+		int defaultTarget = pc + readInt(b, codeStart + base);
+		if (defaultTarget < 0 || defaultTarget >= codeLength) {
+			return "switch default target " + defaultTarget + " is outside code_length " + codeLength
+			     + " at offset " + pc;
+		}
+		for (int i = 0; i < count; i++) {
+			int at = first + i * step;
+			if (at + 4 > codeLength) return "truncated switch target table at offset " + pc;
+			int target = pc + readInt(b, codeStart + at);
+			if (target < 0 || target >= codeLength) {
+				return "switch target " + target + " is outside code_length " + codeLength + " at offset " + pc;
+			}
+		}
+		return null;
+	}
+
+	private static String checkJumpTarget(byte[] b, int codeStart, int codeLength, int pc, int opcode) {
+		int target;
+		if (opcode >= 0x99 && opcode <= 0xA8 || opcode == 0xC6 || opcode == 0xC7) {
+			int at = codeStart + pc + 1;
+			if (at + 2 > codeStart + codeLength) return "truncated branch at offset " + pc;
+			target = pc + (short) ((b[at] & 0xFF) << 8 | (b[at + 1] & 0xFF));
+		} else if (opcode == 0xC8 || opcode == 0xC9) {
+			int at = codeStart + pc + 1;
+			if (at + 4 > codeStart + codeLength) return "truncated wide branch at offset " + pc;
+			target = pc + readInt(b, at);
+		} else {
+			return null;
+		}
+		if (target < 0 || target >= codeLength) {
+			return "branch target " + target + " is outside code_length " + codeLength + " at offset " + pc;
+		}
+		return null;
+	}
+
+	/** Next pc after the instruction at {@code pc}; assumes {@link #decodeOne} already accepted it. */
+	private static int nextPc(byte[] b, int codeStart, int codeLength, int pc) {
+		int opcode = b[codeStart + pc] & 0xFF;
+		return switch (opcode) {
+			case 0xAA -> {
+				int pad = (4 - ((pc + 1) % 4)) % 4;
+				int base = pc + 1 + pad;
+				int low = readInt(b, codeStart + base + 4);
+				int high = readInt(b, codeStart + base + 8);
+				yield base + 12 + 4 * (high - low + 1);
+			}
+			case 0xAB -> {
+				int pad = (4 - ((pc + 1) % 4)) % 4;
+				int base = pc + 1 + pad;
+				int pairs = readInt(b, codeStart + base + 4);
+				yield base + 8 + 8 * pairs;
+			}
+			case 0xC4 -> {
+				int modified = b[codeStart + pc + 1] & 0xFF;
+				yield pc + (modified == 0x84 ? 6 : 4);
+			}
+			default -> pc + fixedLength(opcode);
+		};
+	}
+
+	/**
+	 * Fixed instruction sizes (JVMS 6.5). Variable-length instructions ({@code tableswitch}, {@code lookupswitch},
+	 * {@code wide}) are handled by the callers and never reach this table.
+	 */
+	private static int fixedLength(int opcode) {
+		return switch (opcode) {
+			case 0x10, 0x12, 0x15, 0x16, 0x17, 0x18, 0x19, 0x36, 0x37, 0x38, 0x39, 0x3A,
+			     0xA9, 0xBC -> 2;
+			case 0x11, 0x13, 0x14, 0x84, 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F, 0xA0, 0xA1, 0xA2,
+			     0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xBB,
+			     0xBD, 0xC0, 0xC1, 0xC6, 0xC7 -> 3;
+			case 0xC5 -> 4;
+			case 0xB9, 0xBA, 0xC8, 0xC9 -> 5;
+			default -> 1;
+		};
+	}
+
+	private static int readU2(byte[] b, int at) {
+		if (at + 2 > b.length) throw new IllegalStateException("read past end at " + at);
+		return (b[at] & 0xFF) << 8 | (b[at + 1] & 0xFF);
+	}
+
+	private static int readInt(byte[] b, int at) {
+		if (at + 4 > b.length) throw new IllegalStateException("read past end at " + at);
+		return (b[at] & 0xFF) << 24 | (b[at + 1] & 0xFF) << 16 | (b[at + 2] & 0xFF) << 8 | (b[at + 3] & 0xFF);
+	}
+
+	/** Bounds-checked cursor over the raw class file. */
+	private static final class Reader {
+		private final byte[] bytes;
+		private int pos;
+
+		Reader(byte[] bytes) {
+			this.bytes = bytes;
+		}
+
+		int u1() {
+			require(1);
+			return bytes[pos++] & 0xFF;
+		}
+
+		int u2() {
+			require(2);
+			int value = (bytes[pos] & 0xFF) << 8 | (bytes[pos + 1] & 0xFF);
+			pos += 2;
+			return value;
+		}
+
+		long u4() {
+			require(4);
+			long value = (long) (bytes[pos] & 0xFF) << 24 | (bytes[pos + 1] & 0xFF) << 16
+			              | (bytes[pos + 2] & 0xFF) << 8 | (bytes[pos + 3] & 0xFF);
+			pos += 4;
+			return value & 0xFFFFFFFFL;
+		}
+
+		int u4AsInt() {
+			long value = u4();
+			if (value > Integer.MAX_VALUE) throw new IllegalStateException("length " + value + " is implausible");
+			return (int) value;
+		}
+
+		void skip(int count) {
+			if (count < 0) throw new IllegalStateException("negative skip " + count);
+			require(count);
+			pos += count;
+		}
+
+		void require(int count) {
+			if (pos + count > bytes.length) {
+				throw new IllegalStateException("read past end of class file (" + (pos + count) + " > " + bytes.length + ")");
+			}
+		}
+	}
+}

@@ -1297,9 +1297,20 @@ final class BatchHotswapExecutor {
 		for (ClassDefinition def : successfulDefinitions) {
 			successfulClasses.add(def.getDefinitionClass());
 		}
-		// 参数注解 / 泛型签名漂移：成员级 WARN 点名（显式登记"用户自持旧句柄不安全"）。
-		// 成员级点名只覆盖字段/方法/构造器的 Signature 与参数注解；类级泛型签名（getGenericSuperclass）不在检测范围，本行也不改变缓存驱逐范围。
+		// 参数注解 / 泛型签名漂移：WARN 点名（显式登记"用户自持旧句柄不安全"）。
+		// 点名覆盖类级 Signature（getGenericSuperclass）与成员级 Signature/参数注解；
+		// 只报不改判 —— 本行不参与任何 PASS/REJECT 判定，也不改变缓存驱逐范围。
 		reportMemberMetadataDrift(appliedForDrift, driftOldBytes);
+		// 陈旧反射视图：字段增/删/重排本身不算漂移（热更常态，不报噪音），只有运行时 getDeclaredFields()
+		// 仍停留在旧元数据时才点名。参照物必须是**真正送进 JVM 的字节**（`def.getDefinitionClassFile()`，
+		// 已含对齐/织入/InitFix 改写），而不是磁盘来源字节 —— 否则改写产生的合成成员会误报成"陈旧"。
+		// 同样只报不改判。
+		for (ClassDefinition def : successfulDefinitions) {
+			for (String line : ReflectionCacheManager
+				.describeStaleDeclaredFieldView(def.getDefinitionClass(), def.getDefinitionClassFile())) {
+				warn(line);
+			}
+		}
 		long evictStartNanos = PERF_LOG ? System.nanoTime() : 0L;
 		boolean schemaOrMetadataChanged = false;
 		for (ClassDefinition def : successfulDefinitions) {

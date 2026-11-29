@@ -87,7 +87,7 @@ run_one() {
 # verdict_of <scenario> <expected: pass|reject|defect> -> sets VERDICT / DETAIL
 verdict_of() {
   local scenario="$1" expected="$2" rc="$3"
-  if [ -f "$B/logs/hs_err_"*.log ] 2>/dev/null; then
+  if compgen -G "$B/logs/hs_err_*.log" >/dev/null; then
     VERDICT="CRASH"; DETAIL="hs_err present"; return
   fi
   case "$rc" in
@@ -162,6 +162,32 @@ scenario() {
 }
 
 echo "########## T02 object-graph oracle (JBR_HOME=$JBR_HOME, seed=$SEED) ##########"
+
+if [ -n "${ONLY:-}" ]; then
+  case "$ONLY" in
+    typechange-prim)          scenario typechange-prim          pass   yes ;;
+    typechange-ref)           scenario typechange-ref           pass   yes ;;
+    typechange-reset-matrix)  scenario typechange-reset-matrix  defect yes  yes ;;
+    typechange-unextractable) scenario typechange-unextractable reject yes  yes ;;
+    addfield)                 scenario addfield                 pass   yes ;;
+    delete-reject)            scenario delete-reject            reject yes  yes ;;
+    delete-waive)             scenario delete-waive             pass   yes ;;
+    delete-noreuse)           scenario delete-noreuse           pass   yes ;;
+    graph-multiround)         scenario graph-multiround         pass   yes ;;
+    mixed-generation)         scenario mixed-generation         pass   yes ;;
+    shadow-attribution)       scenario shadow-attribution       pass   yes  yes ;;
+    enum-reject-recover)      scenario enum-reject-recover      reject yes ;;
+    *) echo "unknown ONLY=$ONLY" >&2; exit 2 ;;
+  esac
+  echo "########## summary ##########"
+  echo "pass=$PASS reject=$REJECT defect=$DEFECT fail=$FAIL crash=$CRASH control_bad=$CONTROL_BAD"
+  if [ "$FAIL" -ne 0 ] || [ "$CRASH" -ne 0 ] || [ "$CONTROL_BAD" -ne 0 ]; then
+    echo "OBJECT-GRAPH ORACLE FAILED (ONLY=$ONLY, see $LOG)"
+    exit 1
+  fi
+  echo "OBJECT-GRAPH ORACLE OK (ONLY=$ONLY)"
+  exit 0
+fi
 
 scenario typechange-prim            pass   yes
 scenario typechange-ref             pass   yes

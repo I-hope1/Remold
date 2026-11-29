@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Build the T10 malformed-input reject probe (fixtures + corpus generator + subprocess probe).
+#
+# Requirements: one JDK with javac (default /home/ubuntu/.jdks/temurin-21.0.13, override with
+# REJECT_JDK) and the real Remold agent JAR (core/build/libs/remold-agent.jar, produced by
+# `:core:shadowJar`; run.sh builds it on demand).
+#
+# Why a fixed JDK for javac: the committed corpus is a byte-for-byte function of the fixture .class
+# files. Compiling the fixtures with a different javac changes those bytes (constant pool order,
+# StackMapTable shapes), so the corpus digest check would report drift. `--update-corpus` exists for
+# the intentional case (bump the fixtures) and the resulting diff is reviewed like any other code.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+ROOT="$(cd ../../.. && pwd)"
+JDK="${REJECT_JDK:-${JDK21_HOME:-/home/ubuntu/.jdks/temurin-21.0.13}}"
+AGENT="${REJECT_AGENT_JAR:-$ROOT/core/build/libs/remold-agent.jar}"
+B=build
+
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) EXE=".exe"; SEP=";";;
+  *)                    EXE="";    SEP=":";;
+esac
+
+[ -x "$JDK/bin/javac$EXE" ] || {
+  echo "missing $JDK/bin/javac$EXE (set REJECT_JDK to a JDK 21+ with javac)" >&2
+  exit 1
+}
+[ -f "$AGENT" ] || {
+  echo "missing agent JAR $AGENT (run: ./gradlew :core:shadowJar, or let run.sh build it)" >&2
+  exit 1
+}
+
+JAVAC=("$JDK/bin/javac$EXE" -J-Duser.language=en -J-Duser.country=US -nowarn --release 11)
+FX="$B/fixtures"
+rm -rf "$FX" "$B/classes"
+mkdir -p "$FX/v1" "$FX/v2" "$FX/v3" "$B/classes" "$B/logs"
+
+echo "== fixtures (major 55 / release 11: nest attributes + StackMapTable, no records) =="
+"${JAVAC[@]}" -d "$FX/v1" \
+  fixtures/v1/probe/victim/Marker.java \
+  fixtures/v1/probe/victim/Victim.java \
+  fixtures/v1/probe/victim/Peer.java
+"${JAVAC[@]}" -cp "$FX/v1" -d "$FX/v2" \
+  fixtures/v2/probe/victim/Victim.java \
+  fixtures/v2/probe/victim/Peer.java
+"${JAVAC[@]}" -cp "$FX/v1" -d "$FX/v3" fixtures/v3/probe/victim/Victim.java
+
+echo "== probe classes (shared lib + generator + probe) =="
+"${JAVAC[@]}" -cp "$AGENT" -d "$B/classes" \
+  "$ROOT/tests/src/remold/adversarial/RejectBytes.java" \
+  "$ROOT/tests/src/remold/adversarial/RejectClassFile.java" \
+  "$ROOT/tests/src/remold/adversarial/RejectVerdicts.java" \
+  src/remold/adversarial/reject/CorpusGenerator.java \
+  src/remold/RejectProbe.java
+
+echo "build ok: $B (javac: $("$JDK/bin/java$EXE" -version 2>&1 | head -1))"

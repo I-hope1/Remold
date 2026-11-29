@@ -68,25 +68,26 @@ runtime-matrix/
 
 ## 4. 实测矩阵（本机，JBR 21.0.8 + 两个非增强 JDK 对照）
 
-| 场景 | jbr-21.0.8 | temurin-17.0.21.1 | temurin-11.0.33 |
-|:--|:--|:--|:--|
-| body | applied（value 2） | applied（2） | applied（2） |
-| add-field | applied（added 0） | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` |
-| field-type | applied（counter 0） | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` |
-| del-method | applied（老调用点 NPE，value 1） | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` |
-| del-field | applied（tag 不可用） | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` |
-| static-field | applied（addedHits 0） | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` |
-| static-final | applied（limit 20 / usesAfter 10） | applied（同） | applied（同） |
-| enum-const | applied（values 仍 2，valueOf(GREEN) IAE） | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` |
-| superclass | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` |
-| iface-method | applied（老实现 `AbstractMethodError`） | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` |
-| signature | applied（老实例访问器 NPE） | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` |
-| lambda | applied（hitsDelta 2） | applied（2） | applied（2） |
-| noop | applied | applied | applied |
-| major-old | rejected **`InternalError`** | rejected `ClassFormatError` | rejected `ClassFormatError` |
-| major-future | rejected **`InternalError`** | rejected `UnsupportedClassVersionError` | rejected `UnsupportedClassVersionError` |
+| 场景 | jbr-21.0.8 | **jbr-25.0.4.1** | temurin-17.0.21.1 | temurin-11.0.33 |
+|:--|:--|:--|:--|:--|
+| body | applied（2） | applied（2） | applied（2） | applied（2） |
+| add-field | applied（0） | applied（0） | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` |
+| field-type | applied（0） | applied（0） | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` |
+| del-method | applied（NPE，1） | applied（NPE，1） | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` |
+| del-field | applied（不可用） | applied（不可用） | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` |
+| static-field | applied（0） | applied（0） | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` |
+| static-final | applied（同） | applied（同） | applied（同） | applied（同） |
+| enum-const | applied（同） | applied（同） | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` |
+| superclass | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` |
+| iface-method | applied（AME） | applied（AME） | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` |
+| signature | applied（NPE） | applied（NPE） | rejected `UnsupportedOperationException` | rejected `UnsupportedOperationException` |
+| lambda | applied（2） | applied（2） | applied（2） | applied（2） |
+| noop | applied | applied | applied | applied |
+| major-old | rejected **`InternalError`** | **CRASH**（SIGSEGV，见 §5.9） | rejected `ClassFormatError` | rejected `ClassFormatError` |
+| major-future | rejected **`InternalError`** | **CRASH**（SIGSEGV，见 §5.9） | rejected `UnsupportedClassVersionError` | rejected `UnsupportedClassVersionError` |
 
 JIT 维度：3 个运行时 × 2 种模式 × 4 场景共 24 行，判定与 facts 与默认模式**完全一致**（见 `build/logs/matrix.tsv` 的 `*-Xint`/`*-Xcomp` 行）。
+JBR 25 的 15 个场景中 13 行与 JBR 21 完全一致（含全部业务终局 facts），1 行同为 `UnsupportedOperationException`，2 行畸形输入行崩溃（§5.9）。
 
 ## 5. 读数（已观测，同机同序列）
 
@@ -117,6 +118,21 @@ JIT 维度：3 个运行时 × 2 种模式 × 4 场景共 24 行，判定与 fac
    `run.sh` 已改为**直接测量 JAR 里的 major 分布**（`PRODUCT agent-jar=… majors=…`）而不是解析构建文件；探针/夹具侧则固定
    `--release 11`（major 55），若换用更高版本 JDK 编译会打印实际 major，便于发现"探针产物版本抬高"这一类误用。
 
+### 5.9 发现：JBR 25 在「class-file major 与内容不一致」的输入上 SIGSEGV（T12 读数 + 待接力的风险）
+
+- 观测（本载体，raw `Instrumentation.redefineClasses`，每场景独立 JVM）：
+  - `major-old`（把 major 改成 45、但文件仍带 50+ 才允许的属性）与 `major-future`（major=70）在 **JBR 25.0.4.1 上均 `exit=134` 崩溃**，
+    hs_err：`build/logs/hs_jbr-25.0.4.1-major-old.log`、`build/logs/hs_jbr-25.0.4.1-major-future.log`；
+  - 崩栈：`VM_EnhancedRedefineClasses::do_topological_class_sorting+0x178` ← `load_new_class_versions` ←
+    `JvmtiEnv::RedefineClasses` ← `InstrumentationImpl.redefineClasses0`（与第一波风险 13 的签名一致）；
+  - 同一输入在 **JBR 21.0.8 上是 `InternalError`（不崩）**，在 **Temurin 17/11 上是 `ClassFormatError` / `UnsupportedClassVersionError`**。
+- 判定口径：`major-old`/`major-future` 属"故意畸形输入"行（`MALFORMED_SCENARIOS`），它们问的是"运行时对必须拒绝的字节做什么"，
+  **VM 级拒绝或 VM 中止都是读数**，因此这几行以 `FINDING` 记入表中并单列计数，不与崩溃/失败混算；其余 13 个场景的崩溃仍判失败。
+- 与产品的关系（**未在本载体实测，不得当结论**）：本载体走 raw 层，没有 Remold 入口门禁。批次 B 的 corpus 覆盖了 magic/常量池/属性长度等结构畸形，
+  但**没有**覆盖"major 与属性版本不一致"这一形态；major=70 会被门禁的 `major ∈ [45, runtime+44]` 区间挡掉，
+  而 major=45（属性却不合法）落在区间内，是否需要门禁追加版本一致性校验（或依赖 ASM 解析直接拒绝）应由批次 B/G 用 T10 corpus 复核。
+  本行登记为交接输入：**FINDING-O1**。
+
 ## 6. 未覆盖与原因（如实登记，不静默跳过）
 
 | 项 | 状态 | 原因 / 处置 |
@@ -126,6 +142,7 @@ JIT 维度：3 个运行时 × 2 种模式 × 4 场景共 24 行，判定与 fac
 | **JBR 25** | 待跑（Lead 放行后） | 第二轮 acceptance：`JBR25_HOME=/home/ubuntu/deopt-study/jbr/ext25 bash run.sh`，与批次 K 的 soak 测速窗口错开 |
 | **JBR 21.0.11（`ext`）** | 未跑 | 与 21.0.8 同族；按并发纪律未在测速窗口内跑，可用 `JBR17_HOME=/home/ubuntu/deopt-study/jbr/ext` 补列（注意它其实不是 17，行 id 会写实际版本） |
 | **产品门禁列**（走 `RemoldAgent.applyRedefinitions`） | 未跑 | 需要启动带 `-javaagent` 的实机进程（agent JAR 已在主仓库存在且 major 55，可在 JBR 17/21/25 上加载）；本批次按 Lead 的并发纪律限定为"JVM 层矩阵"，产品决策矩阵由批次 G/H/J 的实测覆盖 |
+| **JBR 25 的畸形输入崩溃面** | 已测出，未定位/未修 | `major-old`/`major-future` 两行在 JBR 25 上 SIGSEGV（§5.9），raw 层无门禁；产品门禁是否覆盖该形态未实测 → FINDING-O1 交批次 B/G |
 | **JDK 8** | 未覆盖 | 产品运行时下限不含 8（产物 major 55），夹具也按 11 编译 |
 
 ## 7. 复现与排障

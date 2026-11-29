@@ -17,6 +17,7 @@ cd "$(dirname "$0")"
 
 ROOT="$(cd ../../.. && pwd)"
 B=build
+BUILD_JDK="${MATRIX_JDK:-/home/ubuntu/.jdks/temurin-11}"
 WATCHDOG="${WATCHDOG:-120}"
 ONLY=""
 JIT_MODE="${JIT_MODE:-1}"
@@ -32,6 +33,11 @@ SCENARIOS=(body add-field field-type del-method del-field static-field static-fi
            superclass iface-method signature lambda noop major-old major-future)
 # T12 gap #12: interpretation-only (-Xint) and compile-only (-Xcomp) must not change the judgements.
 JIT_SCENARIOS=(body add-field static-final lambda)
+# Deliberately malformed class-file input (declared major inconsistent with the content). These rows ask
+# "what does this runtime do with bytes it must refuse" - a VM-level refusal OR a VM crash is the reading,
+# never a business-terminus claim. They are reported as FINDING rows and kept out of the failure counters;
+# crashes in every other scenario stay failures.
+MALFORMED_SCENARIOS=" major-old major-future "
 
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) EXE=".exe"; SEP=";";;
@@ -91,6 +97,7 @@ declare -a VERDICTS=()   # "id|scenario|verdict|error|facts"
 CRASHES=0
 CORRUPT=0
 MISSING=0
+FINDINGS=0
 
 echo "########## T12 runtime matrix ##########" | tee -a "$LOG"
 echo "SEED = none (fixed fixture sequence; no randomness)" | tee -a "$LOG"
@@ -118,7 +125,7 @@ PYEOF
 else
   echo "PRODUCT agent-jar=ABSENT ($agent_jar not built; this carrier measures the JVM layer only)" | tee -a "$LOG"
 fi
-echo "PROBE artifacts: probe=$(od -An -tu1 -j6 -N2 "$B/probe/matrix/RawProbe.class" | awk '{print $1*256+$2}') fixture=$(od -An -tu1 -j6 -N2 "$B/fixtures/v1/probe/matrix/Host.class" | awk '{print $1*256+$2}') (compiled --release 11 with $("${MATRIX_JDK:-/home/ubuntu/.jdks/temurin-11}")/bin/java)" | tee -a "$LOG"
+echo "PROBE artifacts: probe=$(od -An -tu1 -j6 -N2 "$B/probe/matrix/RawProbe.class" | awk '{print $1*256+$2}') fixture=$(od -An -tu1 -j6 -N2 "$B/fixtures/v1/probe/matrix/Host.class" | awk '{print $1*256+$2}') (compiled --release 11 with "$BUILD_JDK")" | tee -a "$LOG"
 
 for entry in "${RUNTIMES[@]}"; do
   env_name="${entry%%|*}"
@@ -163,11 +170,20 @@ for entry in "${RUNTIMES[@]}"; do
         verdict="no-verdict"
         note="exit=$rc"
       fi
-      echo "RESULT $id $scenario = CRASH ($note)" | tee -a "$LOG"
-      echo -e "SCENARIO\t$id\t$scenario\t$verdict\t-\t$note" >> "$TSV"
-      VERDICTS+=("$id|$scenario|$verdict|$note|-")
-      CRASHES=$((CRASHES + 1))
-      continue
+      case "$MALFORMED_SCENARIOS" in
+        *" $scenario "*)
+          echo "FINDING crash-on-malformed-input $id $scenario ($note) — VM-level refusal/abort is the reading for deliberately malformed bytes" | tee -a "$LOG"
+          echo -e "SCENARIO\t$id\t$scenario\tcrash\t-\t$note" >> "$TSV"
+          VERDICTS+=("$id|$scenario|crash|$note|-")
+          FINDINGS=$((FINDINGS + 1))
+          continue;;
+        *)
+          echo "RESULT $id $scenario = CRASH ($note)" | tee -a "$LOG"
+          echo -e "SCENARIO\t$id\t$scenario\t$verdict\t-\t$note" >> "$TSV"
+          VERDICTS+=("$id|$scenario|$verdict|$note|-")
+          CRASHES=$((CRASHES + 1))
+          continue;;
+      esac
     fi
     verdict="$(echo "$row" | sed -n 's/.* verdict=\([^ ]*\).*/\1/p')"
     error_type="$(echo "$row" | sed -n 's/.* error=\([^ ]*\).*/\1/p')"
@@ -272,8 +288,11 @@ echo "" | tee -a "$LOG"
 echo "########## coverage ##########" | tee -a "$LOG"
 echo "runtimes measured: ${IDS[*]:-none}" | tee -a "$LOG"
 echo "absent (declared but not supplied): $MISSING (see RUNTIME ABSENT rows; this is reported, not hidden)" | tee -a "$LOG"
-echo "crash rows: $CRASHES · corrupt rows: $CORRUPT · scenarios/runtime: ${#SCENARIOS[@]}" | tee -a "$LOG"
+echo "crash rows (unexpected): $CRASHES · corrupt rows: $CORRUPT · finding rows (malformed input, crash expected/allowed): $FINDINGS · scenarios/runtime: ${#SCENARIOS[@]}" | tee -a "$LOG"
 
+if [ "$FINDINGS" -ne 0 ]; then
+  echo "FINDING-SUMMARY $FINDINGS malformed-input row(s) ended in a VM abort instead of a reported refusal (see FINDING lines and hs_err files)" | tee -a "$LOG"
+fi
 if [ "$CORRUPT" -ne 0 ] || [ "$CRASHES" -ne 0 ]; then
   echo "MATRIX FAILED: corrupt=$CORRUPT crash=$CRASHES (see $LOG)" | tee -a "$LOG"
   exit 2

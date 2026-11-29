@@ -206,6 +206,9 @@ public final class ReflectionCacheManager {
 
 	//region 参数注解 / 泛型签名漂移点名
 
+	/** 类级漂移在成员表里的键：类级属性不属于任何成员，但必须能被点名。 */
+	private static final String CLASS_LEVEL = "<class>";
+
 	/**
 	 * 比较两个版本的类字节码，点名"参数注解或泛型签名发生变化"的成员。
 	 *
@@ -214,13 +217,20 @@ public final class ReflectionCacheManager {
 	 * 与框架缓存里派生出的元数据仍按<b>旧签名</b>解释，且不会抛任何 {@code LinkageError}。
 	 * 因此这类变化必须至少被点出成员名，不能静默按旧行为走。</p>
 	 *
-	 * <p><b>比较口径</b>（只比较两版都存在、且 {@code name + descriptor} 相同的成员）：</p>
+	 * <p><b>比较口径</b>：</p>
 	 * <ul>
-	 *   <li>{@code Signature} 属性：字段的泛型类型、方法/构造器的泛型参数、返回类型与 throws；</li>
+	 *   <li><b>类级</b> {@code Signature}（{@code getGenericSuperclass()} / {@code getGenericInterfaces()}
+	 *       的元数据来源）——按类本身点名，不带成员后缀；</li>
+	 *   <li><b>declared fields 集合</b>：字段 name/type 的增、删与同名异型（这类变化会移动存量字段的
+	 *       物理偏移，已解析的 {@code VarHandle} / {@code Unsafe} 偏移不会自愈）；</li>
+	 *   <li><b>两版都存在、且 {@code name + descriptor} 相同</b>的成员的 {@code Signature} 属性
+	 *       （字段泛型类型、方法/构造器的泛型参数、返回类型与 throws）；</li>
 	 *   <li>参数注解：{@code RuntimeVisibleParameterAnnotations} 与
 	 *       {@code RuntimeInvisibleParameterAnnotations}（按参数槽位 + 注解描述符 + 元素值比较；
 	 *       同槽位的注解顺序不参与比较，缺失属性与空数组视为等价，避免误报）。</li>
 	 * </ul>
+	 *
+	 * <p><b>只报不改判</b>：本检测不参与任何 PASS/REJECT 判定，放行/拒绝仍由布局门决定。</p>
 	 *
 	 * <p><b>不覆盖</b>：方法级注解、{@code AnnotationDefault}、{@code MethodParameters} 名字、
 	 * 注解在类内其它成员上的重排。这些属于各自的批次。</p>
@@ -253,13 +263,16 @@ public final class ReflectionCacheManager {
 		if (drift.isEmpty()) return Collections.emptyList();
 		List<String> lines = new ArrayList<>(drift.size() + 1);
 		for (Map.Entry<String, List<String>> e : drift.entrySet()) {
-			lines.add("[SIG-DRIFT] " + (className == null ? "?" : className) + "." + e.getKey()
-				+ ": " + String.join(" + ", e.getValue()) + " changed.");
+			String owner = className == null ? "?" : className;
+			String subject = CLASS_LEVEL.equals(e.getKey()) ? owner : owner + "." + e.getKey();
+			lines.add("[SIG-DRIFT] " + subject + ": " + String.join(" + ", e.getValue()) + " changed.");
 		}
 		lines.add("[SIG-DRIFT] " + (className == null ? "?" : className)
 			+ ": reflection handles resolved BEFORE this redefine are UNSAFE —"
 			+ " treat their readings as unreliable and do not keep using them."
-			+ " Handles held by user code are not repaired.");
+			+ " Handles held by user code are not repaired."
+			+ " Physical field offsets may have moved; cached VarHandle/Unsafe/Atomic*FieldUpdater"
+			+ " offsets are not repaired either.");
 		return lines;
 	}
 
@@ -272,6 +285,13 @@ public final class ReflectionCacheManager {
 		try {
 			ClassNode oldNode = parse(oldBytes);
 			ClassNode newNode = parse(newBytes);
+
+			// 类级泛型签名（getGenericSuperclass / getGenericInterfaces 的元数据来源）不在成员表里，
+			// 也不改变任何描述符，因此成员级比较看不见它，重定义也不会抛 LinkageError。
+			if (!Objects.equals(oldNode.signature, newNode.signature)) {
+				addDrift(drift, CLASS_LEVEL, "class generic signature");
+			}
+			collectDeclaredFieldSetDrift(drift, oldNode, newNode);
 
 			Map<String, FieldNode> oldFields = new LinkedHashMap<>();
 			if (oldNode.fields != null) {
@@ -309,6 +329,61 @@ public final class ReflectionCacheManager {
 			return Collections.emptyMap();
 		}
 		return drift;
+	}
+
+	/**
+	 * declared fields 口径：字段 name/type 集合的增、删与同名异型。
+	 *
+	 * <p>为什么这类变化要单独点名：它既不改变类名，也不一定改变已存在字段的描述符，但会让存量字段的
+	 * 物理偏移漂移 —— 已解析的 {@code VarHandle} / {@code Unsafe} / {@code Atomic*FieldUpdater}
+	 * 偏移不会自愈（{@code docs/offset/01-offset-and-reflection-cache.md} §2.2），继续读会落到相邻槽位。
+	 * 这里<b>只报不改判</b>：是否放行由布局门决定（本方法不参与任何 PASS/REJECT 判定）。</p>
+	 *
+	 * <p><b>边界</b>：跳过 {@code ACC_SYNTHETIC} 字段（编译器合成槽位不属于用户声明的字段口径，
+	 * 且会在匿名类/Kotlin 宿主上造成大量无关告警）；只比较本类自身声明的字段，
+	 * 祖先类新增字段造成的子类偏移漂移不在本条目内（祖先自己的条目会点名）。</p>
+	 *
+	 * @param drift 漂移累积表（成员显示名 -> 漂移种类）
+	 */
+	private static void collectDeclaredFieldSetDrift(Map<String, List<String>> drift,
+	                                                 ClassNode oldNode, ClassNode newNode) {
+		Map<String, FieldNode> oldByName = new LinkedHashMap<>();
+		Map<String, FieldNode> newByName = new LinkedHashMap<>();
+		List<String> oldOrder = new ArrayList<>();
+		List<String> newOrder = new ArrayList<>();
+		if (oldNode.fields != null) {
+			for (FieldNode f : oldNode.fields) {
+				if ((f.access & Opcodes.ACC_SYNTHETIC) != 0) continue;
+				oldByName.put(f.name, f);
+				oldOrder.add(f.name + ":" + f.desc);
+			}
+		}
+		if (newNode.fields != null) {
+			for (FieldNode f : newNode.fields) {
+				if ((f.access & Opcodes.ACC_SYNTHETIC) != 0) continue;
+				newByName.put(f.name, f);
+				newOrder.add(f.name + ":" + f.desc);
+			}
+		}
+		for (Map.Entry<String, FieldNode> e : newByName.entrySet()) {
+			FieldNode before = oldByName.get(e.getKey());
+			if (before == null) {
+				addDrift(drift, fieldLabel(e.getValue()), "declared field added");
+			} else if (!Objects.equals(before.desc, e.getValue().desc)) {
+				addDrift(drift, e.getKey() + ": " + Type.getType(before.desc).getClassName()
+					+ " -> " + Type.getType(e.getValue().desc).getClassName(), "field type");
+			}
+		}
+		for (Map.Entry<String, FieldNode> e : oldByName.entrySet()) {
+			if (!newByName.containsKey(e.getKey())) {
+				addDrift(drift, fieldLabel(e.getValue()), "declared field removed");
+			}
+		}
+		// 集合相同但声明顺序变了：槽位分配可能整体互换（同一尺寸组内按声明顺序落位），
+		// 已缓存的偏移同样会失效。
+		if (oldByName.keySet().equals(newByName.keySet()) && !oldOrder.equals(newOrder)) {
+			addDrift(drift, "<declared fields>", "declared field order");
+		}
 	}
 
 	private static void addDrift(Map<String, List<String>> drift, String member, String aspect) {

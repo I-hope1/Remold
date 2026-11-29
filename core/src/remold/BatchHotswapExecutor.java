@@ -1301,8 +1301,9 @@ final class BatchHotswapExecutor {
 		for (ClassDefinition def : successfulDefinitions) {
 			successfulClasses.add(def.getDefinitionClass());
 		}
-		// 参数注解 / 泛型签名漂移：成员级 WARN 点名（显式登记"用户自持旧句柄不安全"）。
-		// 成员级点名只覆盖字段/方法/构造器的 Signature 与参数注解；类级泛型签名（getGenericSuperclass）不在检测范围，本行也不改变缓存驱逐范围。
+		// 参数注解 / 泛型签名 / declared fields 漂移：WARN 点名（显式登记"用户自持旧句柄不安全"）。
+		// 点名覆盖类级 Signature（getGenericSuperclass）、declared fields 集合与成员级 Signature/参数注解；
+		// 只报不改判 —— 本行不参与任何 PASS/REJECT 判定，也不改变缓存驱逐范围。
 		reportMemberMetadataDrift(appliedForDrift, driftOldBytes);
 		long evictStartNanos = PERF_LOG ? System.nanoTime() : 0L;
 		boolean schemaOrMetadataChanged = false;

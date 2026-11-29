@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **允许类型变更时公告的语义与实测相反（日志掩盖可赋值旧值的保留）**：8263b13 默认放行实例字段类型变更后，
+  `[LAYOUT-REINIT]` 写的是 "existing instances will be reset from the new constructor initializer"，但真机读数
+  （裸重定义 `FieldTypeMatrixProbe`，生产流水线 `TypeChangedFieldResetProbe`，JBR 21/25.0.2）是「旧值实际类对新类型
+  仍可赋值则保留，`null`/不可赋值才归零并由 InitFix 写新初值」。三处公告（`AnnotationTransformer`、
+  `BatchLayoutCoordinator`、`DynamicRedefineExecutor`，后者还写着已废弃的 "authorized by @RemoldReinit"）统一改走
+  `LayoutReinitLog.allowance(...)`，文案按实测语义重写；`TypeChangedFieldResetProbe` 的 R1 期望同步更新
+  （默认模式已放行，断言可赋值旧值保留 + 公告含可赋值规则），并新增 `LayoutReinitLogTest` 钉住文案与三个调用点。
 - **新增字段初值引用了"本批新编译/重编号的匿名类"时整类被拒**：可见性判定只能查批次视图 / 运行期字节 / 源码基线，
   而本批刚注入的类三处皆空 → 构造器 `protected` 判 `unknown` → `[INITFIX-REFUSE]` 把宿主踢出批次
   （现场：`new field val movedOp = object : IntUnaryOperator { ... }`）。修法是在**注入点**把字节登记进批次旁路表

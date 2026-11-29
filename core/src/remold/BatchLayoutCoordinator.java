@@ -805,9 +805,7 @@ final class BatchLayoutCoordinator {
 			if (d.action() == LayoutAction.WAIVE_REINIT) {
 				LAYOUT_GATE_WAIVED.incrementAndGet();
 				clearRejected(className);
-				info("[LAYOUT-REINIT] " + className + ": field type change allowed ("
-				     + (d.layout() == null ? "?" : d.layout().detail())
-				     + "); existing instances will be reset from the new constructor initializer (old values are not migrated)");
+				info(LayoutReinitLog.allowance(className, d.layout() == null ? "?" : d.layout().detail()));
 				continue;
 			}
 

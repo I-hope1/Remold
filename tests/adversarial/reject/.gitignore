@@ -1,0 +1,6 @@
+# Generated probe output (compiled fixtures/classes/corpus copy, per-scenario logs).
+build/
+# Crash artefacts: the group-G bypass control is *supposed* to kill the JVM, so a core dump or an
+# hs_err file can appear next to this script. Never commit those.
+core.*
+hs_err_pid*.log

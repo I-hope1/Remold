@@ -125,10 +125,14 @@
 - **决策**：**不实现**。`ENUM_CONSTANT_SET_CHANGED` 继续拒绝，并在拒绝原因里点名阻断项；只有重启能让
   常量集合变化真正生效。
 - **理由（实测，JBR 21）**：冷路径确实能修好（新建集合、反序列化都正确），两个缓存也必须都清；
-  但三类已经存在的消费方修不回来——已 JIT 编译的读者在 deopt 前仍持有旧常量表、已初始化的
-  `$SwitchMap$`/`$SWITCH_TABLE$` 持有类无法补 case（扩容只消除 AIOOBE，新 case 静默落 `default`）、
+  但三类已经存在的消费方在无全局协同修复时无法保持一致——已 JIT 编译的读者在 deopt 前仍持有旧常量表、已初始化的
+  `$SwitchMap$`/`$SWITCH_TABLE$` 持有类无法自动补 case（扩容只消除 AIOOBE，新 case 静默落 `default`）、
   存量 `EnumMap`/`EnumSet` 实例无法原地扩容（AIOOBE / 迭代陈旧）。此外 `Class` 影子副本携带旧宇宙、
   懒加载的旧代码无法穷举。放行只会把"热更没生效"换成"静默走错分支或延迟 AIOOBE"。
+- **技术定位界定**：`EnumMap` / `EnumSet` 的内部状态（`keyUniverse` / `vals` / `universe` / `JumboEnumSet` 位图）
+  在**末尾追加**（旧常量 `ordinal` 不变、禁删禁重排）约束下可通过全堆扫描 + 逐实例替换内部数组实现兼容，
+  但该操作依赖全局停顿（safepoint 级一致性维护）与跨 JDK 内部字段稳定性，且无法独立解决 `$SwitchMap$`、
+  JIT 去优化等其余 JVM 状态同步问题；因此当前热更架构不提供此能力，检测到相关变更时拒绝热更并要求重启。
 - **重新评估的条件**：`$SwitchMap$` 重建（解析新 `<clinit>` 的常量→label 映射）、deopt 机制、
   存量集合的显式判定三项同时具备，且真实场景收益足够高。完整清单见
   [`../runtime/04-enum-constant-append-infeasibility.md`](../runtime/04-enum-constant-append-infeasibility.md) §6。

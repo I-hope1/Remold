@@ -140,7 +140,7 @@ R 只判"没有更下游可观测面"的那一档（如台账状态、Class 身�
 | 一致性面 | 断言 | 已知边界（不得断言"已刷新"） |
 |:--|:--|:--|
 | `Class` 身份/加载器 | `clazz` 同一、loader 同一 | 隐藏类路径（`Lookup.defineHiddenClass`）产生的类不在此列 |
-| 成员级反射 | `getDeclaredMethods()` / 参数注解在 redefine 后读到新状态 | 成员级读数跨运行时不一致（标准 HotSpot 可能静默旧值）；类级 `Signature` **不检测**（`docs/offset/01…:258-262`） |
+| 成员级反射 | `getDeclaredMethods()` / 参数注解在 redefine 后读到新状态 | 成员级读数跨运行时不一致（标准 HotSpot 可能静默旧值）；类级 `Signature` **不检测**（`docs/offset/01-offset-and-reflection-cache.md:258-262`） |
 | 枚举 | `values()` 长度/顺序/元素身份不变（集合变更被拒） | 追加常量不可闭环（M8） |
 | `PatchReport` | 只含类名字符串 + 不可变枚举；不持 `Class`/`ClassLoader` | —（五条不变量之一） |
 | `FieldLedger` | 未被补的字段必须在台账（原因含 `expired`/拒绝原因），不得"永久遗忘" | `tests/src/InitFixOracle.java:1955-1993`（TTL 过期 → 台账） |
@@ -228,8 +228,8 @@ R 只判"没有更下游可观测面"的那一档（如台账状态、Class 身�
 ## 10. 明确不做（机制边界，勿写成缺陷）
 
 - 枚举常量集合/顺序的运行期修复（已拒绝，M8）。
-- 类级泛型签名刷新（不检测，`docs/offset/01…:258-262`）。
-- `Class.reflectionData` 反射入侵式刷新（JDK 12+ 屏蔽，`docs/offset/01…:104-105`）。
+- 类级泛型签名刷新（不检测，`docs/offset/01-offset-and-reflection-cache.md:258-262`）。
+- `Class.reflectionData` 反射入侵式刷新（JDK 12+ 屏蔽，`docs/offset/01-offset-and-reflection-cache.md:104-105`）。
 - 同名遮蔽字段的父类槽位污染（上游 JBR 行为，`docs/runtime/05-jbr-dcevm-shadowed-field-slot-pollution.md`）。
 - 无绑定方法引用的跨代身份（信息论边界，风险 31）。
 - 已 JIT 折叠的 `static final` 读者在非 enhanced 运行时看到新值（fail-closed，风险 34）。

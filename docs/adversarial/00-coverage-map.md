@@ -121,7 +121,7 @@
 | T03.3 存量实例并发调旧/新方法 | COVERED | CI | `tests/src/LiveDcevmTest.java:392-397` | 见 T01.2 |
 | T03.4 重定义期间并发首次加载对齐类 | COVERED | CI | `tests/src/LiveDcevmTest.java:345-390` | `preRegister` 消竞态，断言并发线程读到 `UNUSED_V2` |
 | T03.5 热更时并发反射读 | PARTIAL | 手动 | `tests/src/ParameterAnnotationDriftProbe.java:305-330` | 单 reader 循环读**元数据**，不是业务方法；无多线程写竞争 |
-| T03.6 遍历 `EnumMap`/`EnumSet`（枚举追加形态） | PARTIAL | 脚本 | `tests/enum-append-probe/`（42 次独立 JVM）；读数 `docs/runtime/04…` | 只在已被设计拒绝的形态下验证 |
+| T03.6 遍历 `EnumMap`/`EnumSet`（枚举追加形态） | PARTIAL | 脚本 | `tests/enum-append-probe/`（42 次独立 JVM）；读数 `docs/runtime/04-enum-constant-append-infeasibility.md` | 只在已被设计拒绝的形态下验证 |
 | T03.7 序列化（热更期间/之后 `writeObject`/`readObject`） | GAP | 无 | `grep ObjectOutputStream` = 0 命中 | 「新增字段 + 旧流反序列化」静默 0/null 的经典形态零覆盖 |
 | T03.8 热更事务窗口内发生 GC | GAP | 无 | `docs/vcs/06-b1-gc-baseline-readings.md:52-60` | 唯一读数 0ms（分辨率限制）且采样在 settle 之前 |
 | T03.9 与 `<clinit>` 竞争 | PARTIAL | 无 | `docs/status.md`（未初始化宿主跳过）；`CrossClassInitFixProbe.java:58-60` | 覆盖「未初始化 → 跳过」，无「`<clinit>` 进行中触发热更」 |
@@ -134,16 +134,16 @@
 | 场景 | 判定 | 接线 | 证据 | 一句话说明 |
 |:--|:--|:--|:--|:--|
 | T04.1 成员级反射元数据漂移（跨 3 运行时读数） | PARTIAL | 手动 | `docs/offset/01-offset-and-reflection-cache.md:222-227`；`tests/src/remold/evict/ParameterAnnotationDriftTest.java`；`metadataDriftWarnProbe` 挂 `check` | 读数是文档级，门禁只保证「检测函数被调用」 |
-| T04.2 热更前的旧反射句柄继续用 | PARTIAL | 手动 | `docs/offset/01…:197-201` | 已实测「静默旧值」/JBR21 抛 `GenericSignatureFormatError`；Remold 只 WARN 点名 |
+| T04.2 热更前的旧反射句柄继续用 | PARTIAL | 手动 | `docs/offset/01-offset-and-reflection-cache.md:197-201` | 已实测「静默旧值」/JBR21 抛 `GenericSignatureFormatError`；Remold 只 WARN 点名 |
 | T04.3 `getDeclaredFields()` 内容/偏移一致性 | GAP | 无 | `tests/src/ShadowFieldInitFixProbe.java:31-36`、`tests/src/AnonFieldShapeProbe.java:22-24` | 两个探针**刻意回避**该 API（注释称偏移可能陈旧），无人钉成断言 |
 | T04.4 `getDeclaredConstructors()` | GAP | 无 | — | 无热更前后对照 |
-| T04.5 类级泛型签名（`getGenericSuperclass()`） | GAP | 无 | `docs/offset/01…:258-262` | 文档自认「不检测、不 WARN」，读数只记运行时刷新差异 |
-| T04.6 `Class.reflectionData` 反射入侵刷新 | REJECT-BY-DESIGN | — | `docs/offset/01…:104-105` | JDK 12+ 已屏蔽；JVM 用 `classRedefinedCount` 自动重建，禁反射入侵 |
+| T04.5 类级泛型签名（`getGenericSuperclass()`） | GAP | 无 | `docs/offset/01-offset-and-reflection-cache.md:258-262` | 文档自认「不检测、不 WARN」，读数只记运行时刷新差异 |
+| T04.6 `Class.reflectionData` 反射入侵刷新 | REJECT-BY-DESIGN | — | `docs/offset/01-offset-and-reflection-cache.md:104-105` | JDK 12+ 已屏蔽；JVM 用 `classRedefinedCount` 自动重建，禁反射入侵 |
 | T04.7 `MethodHandle` getter/setter 跨 redefine | PARTIAL | 手动 | `tests/src/OffsetStabilityProbe.java:823`；`docs/status.md`（自愈读数） | 只到「自愈到新偏移」，无「MH 必须指向新方法体」终局 |
 | T04.8 `VarHandle` 旧偏移 | PARTIAL | 手动 | `tests/src/remold/offset/OffsetScannerTest.java:105-108`；`SuperclassDriftGate` | 覆盖「错读 + 拦截」，不含「放行后继续用」 |
 | T04.9 `ConstantCallSite`/`MutableCallSite`/`VolatileCallSite` | GAP | 无 | `ConstantCallSite` 只出现在生产 `core/src/remold/ref/HotswapBridge.java`；测试只有描述符字符串 | 无任何 API 级用例 |
 | T04.10 `enumConstants`/`enumConstantDirectory` | REJECT-BY-DESIGN | 脚本 | `tests/enum-append-probe/`；`tests/src/remold/EnumAlignmentGateWiringTest.java:207-209` | 追加形态维持拒绝；「只改方法体」无需刷新 |
-| T04.11 第三方框架反射缓存驱逐 | PARTIAL | check | `tests/src/remold/evict/ReflectionCacheManagerTest.java` | 只有 Arc 一条真终局；Gson/Jackson 未测（`docs/offset/01…:280`） |
+| T04.11 第三方框架反射缓存驱逐 | PARTIAL | check | `tests/src/remold/evict/ReflectionCacheManagerTest.java` | 只有 Arc 一条真终局；Gson/Jackson 未测（`docs/offset/01-offset-and-reflection-cache.md:280`） |
 | T04.12 agent 自身字节缓存窗口一致性 | COVERED | check | `tests/src/remold/SourceBytecodeCacheStageTest.java:44-108` | 窗口内读方只读已提交版本 |
 | T04.13 枚举常量体类（`ACC_ENUM`）批次路由 | COVERED | check | `tests/src/EnumConstantBodyRoutingTest.java:15-17` | 与匿名类同形但必须独立处理 |
 
@@ -246,7 +246,7 @@
 | **T10.10 畸形输入端到端（拒绝后旧版可用 + 无副作用）** | **GAP** | 无 | — | 现状只到「Java 边界不送进 JVM」；无子进程级「拒绝后实例/缓存/台账干净」 |
 | T10.11 字节码级 fuzz（CP 合法但指令非法/栈不平/缺 `Code`） | GAP | 无 | `grep -ri fuzz` 全仓 0 | 门只 `accept` 不校验指令流；`LinkageError` 熔断无对应输入用例 |
 | T10.12 资源耗尽（超大类 / CP 溢出 / 深嵌套恶意形态） | GAP | 无 | `docs/status.md`（匿名类上限实现存在，负向夹具缺） | 无资源上限负向用例 |
-| T10.13 元数据异常（注解/签名损坏） | PARTIAL | 手动 | `docs/offset/01…:214-220` | 4 种损坏形态只有 2 种能被捕获（文档已登记边界） |
+| T10.13 元数据异常（注解/签名损坏） | PARTIAL | 手动 | `docs/offset/01-offset-and-reflection-cache.md:214-220` | 4 种损坏形态只有 2 种能被捕获（文档已登记边界） |
 | T10.14 拒绝后旧版本继续可用（E2E） | COVERED | 手动 | `tests/src/LayoutRejectRecoverProbe.java:139-175` | reject 保活状态/缓存、无 pending 中毒、下一轮合法生效 |
 | T10.15 JBR 25 真机 VM 崩溃回归（风险 13 残余①） | GAP | 无 | `docs/status.md`（"本机无 JBR 25"已失效，见 §5） | 崩溃形态本机可复现但无回归用例 |
 | T10.16 包级异常（密封包/模块边界） | PARTIAL | 无 | `RedefineEntryGateTest.java:104-118`；`ModuleOpener` 无单测 | 无「密封包内类热更」「缺 `--add-opens`」用例 |

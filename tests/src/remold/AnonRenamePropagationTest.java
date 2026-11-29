@@ -178,7 +178,7 @@ class AnonRenamePropagationTest {
 			"the batch entry must be re-keyed so the inner group can find its own bytes");
 		assertEquals("example.RegAnonTarget$4$innerObj$1", targetToRawName.get(targetDot + "$innerObj$1"),
 			"the fingerprint must keep tracking the file that really exists on disk");
-		assertEquals("/tmp/RegAnonTarget$4$innerObj$1.class",
+		assertEquals(Path.of("/tmp/RegAnonTarget$4$innerObj$1.class").toString(),
 			classToPath.get(targetDot + "$innerObj$1").toString(),
 			"the source path must follow the class to its new batch name");
 		assertEquals("example/RegAnonTarget$3$innerObj$1",

@@ -4958,6 +4958,14 @@ public class InitFix {
 	public static boolean isInitialized(Class<?> clazz) {
 		return InitFixRuntimeDriver.isInitialized(clazz);
 	}
+
+	/**
+	 * {@code <clinit>} 是否正在别的线程上执行（保守检测）。与 {@link #isInitialized(Class)}
+	 * 的区别见 {@link InitFixRuntimeDriver#isInitializationInFlight(Class)}。
+	 */
+	public static boolean isInitializationInFlight(Class<?> clazz) {
+		return InitFixRuntimeDriver.isInitializationInFlight(clazz);
+	}
 	//endregion
 
 }

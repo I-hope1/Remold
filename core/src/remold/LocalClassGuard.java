@@ -82,6 +82,38 @@ public final class LocalClassGuard {
 		}
 	}
 
+	/**
+	 * 从宿主类的 {@code InnerClasses} 属性提取它名下的**全部局部类**（含尚未加载的兄弟）。
+	 *
+	 * <p>局部类在宿主常量池里的条目是 {@code outerName == null && innerName != null}；即使该类
+	 * 本身从未加载也仍会出现在这里。返回的是最小元数据节点（{@code outerClass} 填宿主、
+	 * {@code innerClasses} 只含自身条目），足以参与 {@link #collisions} 的计数。</p>
+	 *
+	 * <p>只认 {@code host$<digits><SimpleName>} 形态，排除匿名类和具名成员类。</p>
+	 */
+	public static List<ClassNode> localSiblingsInHost(ClassNode hostNode, String hostSlash) {
+		List<ClassNode> out = new ArrayList<>();
+		if (hostNode == null || hostNode.innerClasses == null || hostSlash == null) return out;
+		String prefix = hostSlash + "$";
+		Set<String> seen = new LinkedHashSet<>();
+		for (InnerClassNode icn : hostNode.innerClasses) {
+			if (icn.name == null || icn.outerName != null || icn.innerName == null) continue;
+			if (!icn.name.startsWith(prefix)) continue;
+			String suffix = icn.name.substring(prefix.length());
+			int i = 0;
+			while (i < suffix.length() && Character.isDigit(suffix.charAt(i))) i++;
+			if (i == 0 || !suffix.substring(i).equals(icn.innerName)) continue;
+			if (!seen.add(icn.name)) continue;
+			ClassNode cn = new ClassNode();
+			cn.name = icn.name;
+			cn.outerClass = hostSlash;
+			cn.innerClasses = new ArrayList<>(1);
+			cn.innerClasses.add(icn);
+			out.add(cn);
+		}
+		return out;
+	}
+
 	/** 按 {@code (host, simple)} 归并两侧类，返回所有"任一侧 ≥2"的组。 */
 	public static List<Collision> collisions(List<ClassNode> oldClasses, List<ClassNode> newClasses) {
 		Map<String, int[]> m = new TreeMap<>();

@@ -287,8 +287,8 @@ final class RemovedMemberScanner {
 	 * （{@code NoSuchMethodError}），也可能被祖先实现静默接住（分派转移），或让具体类失去接口方法
 	 * 的唯一实现（{@code AbstractMethodError}）。三者都由 {@link RemovedMemberReaders} 分类。</p>
 	 */
-	private static List<RemovedMemberReaders.RemovedMember> removedMembers(ClassNode oldClass,
-	                                                                     ClassNode newClass) {
+	static List<RemovedMemberReaders.RemovedMember> removedMembers(ClassNode oldClass,
+	                                                               ClassNode newClass) {
 		if (oldClass == null || newClass == null) return List.of();
 
 		Set<String> fieldSurvivors = new HashSet<>();
@@ -310,16 +310,24 @@ final class RemovedMemberScanner {
 				f.value != null));
 		}
 
-		Set<String> methodSurvivors = new HashSet<>();
+		// 方法"幸存"不能只看 (static, name, desc)：把 concrete/default 改成 abstract 时三者都不变，
+		// 但实现已经被删掉了。外部调用者/子类会在运行期抛 AbstractMethodError，必须与"删除"同判。
+		Map<String, Integer> methodSurvivorAccess = new HashMap<>();
 		for (MethodNode m : newClass.methods) {
 			boolean isStatic = (m.access & Opcodes.ACC_STATIC) != 0;
-			methodSurvivors.add((isStatic ? "static " : "") + m.name + ":" + m.desc);
+			methodSurvivorAccess.put((isStatic ? "static " : "") + m.name + ":" + m.desc, m.access);
 		}
 		for (MethodNode m : oldClass.methods) {
 			if ("<clinit>".equals(m.name)) continue;
 			if (m.name.startsWith("$remold$")) continue;
 			boolean isStatic = (m.access & Opcodes.ACC_STATIC) != 0;
-			if (methodSurvivors.contains((isStatic ? "static " : "") + m.name + ":" + m.desc)) continue;
+			Integer newAccess = methodSurvivorAccess.get((isStatic ? "static " : "") + m.name + ":" + m.desc);
+			if (newAccess != null) {
+				boolean wasConcrete = (m.access & Opcodes.ACC_ABSTRACT) == 0;
+				boolean nowAbstract = (newAccess & Opcodes.ACC_ABSTRACT) != 0;
+				// 同签名的 concrete -> abstract 是"删掉实现"，不是"方法幸存"。
+				if (!wasConcrete || !nowAbstract) continue;
+			}
 			out.add(new RemovedMemberReaders.RemovedMember(oldClass.name, m.name, m.desc, false,
 			                                               (m.access & Opcodes.ACC_PRIVATE) != 0,
 			                                               isStatic));

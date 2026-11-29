@@ -1559,9 +1559,52 @@ final class InitFixRuntimeDriver {
 	/**
 	 * 类是否已完成初始化。两阶段驱动在阶段 A 之后用它对每个类做二次检查
 	 * （{@code docs/initfix/04-target-design.md} §1「isInitialized 二次检查」）。
+	 *
+	 * <p>注意：{@code false} 同时覆盖"已加载但从未初始化"和"&lt;clinit&gt; 正在执行"两种状态。
+	 * 前者没有存活实例、也没有跑过 &lt;clinit&gt;，重定义是安全的；只有后者会在重定义时克隆
+	 * {@code being_initialized} 的 {@code InstanceKlass} 并造成永久挂起。区分两者请用
+	 * {@link #isInitializationInFlight(Class)}。</p>
 	 */
 	static boolean isInitialized(Class<?> clazz) {
 		return !UNSAFE.shouldBeInitialized(clazz);
+	}
+
+	/**
+	 * 非阻塞地判断 {@code <clinit>} 是否<b>正在某个线程上执行</b>。
+	 *
+	 * <p>{@link #isInitialized(Class)} 无法区分"从未初始化"和"初始化进行中"。如果在
+	 * {@code <clinit>} 执行期间重定义该类，JVM 会把 {@code being_initialized} 的
+	 * {@code InstanceKlass} 克隆一份，原线程结束后只标记旧副本，后续任何访问都会永久阻塞在
+	 * {@code Unsafe.ensureClassInitialized0}。这里通过扫描所有存活线程栈里的
+	 * {@code <clinit>} 帧做一次保守检测：能看到就视为进行中（withhold），看不到才按
+	 * "从未初始化/已完成"继续。</p>
+	 *
+	 * <p>这只是启发式检测，不能消除与 JVM 内部状态转换之间的竞态；但它把最常见、可观测的
+	 * "另一线程正在跑 &lt;clinit&gt;"形态挡在重定义之前，且对从未初始化的类不再误判。</p>
+	 */
+	static boolean isInitializationInFlight(Class<?> clazz) {
+		if (clazz == null || !UNSAFE.shouldBeInitialized(clazz)) return false;
+		String name = clazz.getName();
+		Thread self = Thread.currentThread();
+		Map<Thread, StackTraceElement[]> traces;
+		try {
+			traces = Thread.getAllStackTraces();
+		} catch (Throwable t) {
+			// 取不到栈就 fail-closed：宁可把类留在旧版本等下一次，也不冒永久挂起的风险。
+			return true;
+		}
+		for (Map.Entry<Thread, StackTraceElement[]> e : traces.entrySet()) {
+			Thread thread = e.getKey();
+			if (thread == self) continue;
+			StackTraceElement[] st = e.getValue();
+			if (st == null) continue;
+			for (StackTraceElement el : st) {
+				if ("<clinit>".equals(el.getMethodName()) && name.equals(el.getClassName())) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 }

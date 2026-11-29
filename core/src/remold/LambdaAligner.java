@@ -899,6 +899,13 @@ public class LambdaAligner {
 		final LongObjectMap<List<SyntheticInfo>> newGroups = new LongObjectMap<>(128);
 
 		/**
+		 * 旧/新类里所有"普通业务方法"的 {@code name+desc}（即 {@code hostKey} 的 {@code M:} 部分）。
+		 * 用于区分"宿主方法只是改名"（旧名在新类不存在）与"两个不同的调用点"（两边都存在）。
+		 */
+		final Set<String> oldHostMethods = new HashSet<>(64);
+		final Set<String> newHostMethods = new HashSet<>(64);
+
+		/**
 		 * 新类里 {@code lambda 方法名 -> 信息} 的索引，供 {@code hasUnmatchedChild}
 		 * 判断"我的子 lambda 是否还没落定"。由 {@code scan} 填充。
 		 */
@@ -976,6 +983,8 @@ public class LambdaAligner {
 			runRGate = RunRGate.META_OFF;
 			oldGroups.clear();
 			newGroups.clear();
+			oldHostMethods.clear();
+			newHostMethods.clear();
 			childIndex.clear();
 			oldNameIndex.clear();
 			newNameIndex.clear();
@@ -2669,6 +2678,15 @@ public class LambdaAligner {
 					}
 				}
 				if (bestOld == null) continue;
+				// BUG-09：跨组指纹匹配是为了处理"同一逻辑 lambda 因宿主形态/编号变化换了组"，
+				// 但绝不能把**另一个普通宿主方法**里的 lambda 偷过来。两边都是显式 M: 宿主且不同，
+				// 说明它们属于不同调用点；按指纹配对会把 makeA 的活实例绑到 makeB 的方法体上。
+				if (distinctRegularHosts(ctx, ni, bestOld)) {
+					final SyntheticInfo rejectedOld = bestOld;
+					dbg(() -> "CROSS-METHOD veto " + ni.name + " (" + ni.hostKey + ") <-> "
+					          + rejectedOld.name + " (" + rejectedOld.hostKey + ")");
+					continue;
+				}
 
 				pair(ctx, ni, bestOld, "STEP1_CROSS");
 				ctx.step1Pairs++;
@@ -2861,7 +2879,17 @@ public class LambdaAligner {
 			warnBodyMismatch(ctx, oi, ni);
 			return false;
 		}
-		if (sameName) return true;
+		if (sameName) {
+			// Issue #89：同一宿主内多个"同骨架、不同字面量"的 lambda 被源码换序时，javac 仍按 $0/$1
+			// 编号，纯 slot/name 配对会把 `:A` 静默绑到 `:B2`。方法体指纹不同、且该骨架在组内
+			// 不唯一时，这**不是**"可证明等价"的原位编辑；至少打 POS_MISMATCH，让隐含重绑定可见。
+			boolean nonUniqueSkeleton = skeletonCount(ctx.newGroups, ni.skeletonHash) > 1
+			                            || skeletonCount(ctx.oldGroups, oi.skeletonHash) > 1;
+			if (nonUniqueSkeleton && ni.bodyHash != 0L && oi.bodyHash != 0L && ni.bodyHash != oi.bodyHash) {
+				warnPositionalMismatch(ctx, oi, ni.name, ni.desc);
+			}
+			return true;
+		}
 		if (hasDiscriminatingConsumer(ctx, ni, oi)) return true;
 		if (isSkeletonGloballyUnique(ctx, ni, oi)) return true;
 		if (isChildIdentityEstablished(ni, oi)) return true;
@@ -2966,6 +2994,27 @@ public class LambdaAligner {
 		if (key.startsWith("M:")) return "M";
 		if (key.startsWith("L:")) return "L";
 		return "?";
+	}
+
+	/**
+	 * 两侧是否分属<b>两个不同的普通宿主方法</b>，且这两个方法在另一版本里仍然同时存在。
+	 *
+	 * <p>跨组指纹配对可处理"同一方法的 lambda 换了组"，也可以处理宿主方法整体改名
+	 * （旧名在新类里不存在/新名在旧类里不存在）。但如果 {@code makeA} 和 {@code makeB}
+	 * 在新旧两版里都存在，它们就是两个不同调用点，绝不能互相偷换方法体。</p>
+	 */
+	private static boolean distinctRegularHosts(MatchContext ctx, SyntheticInfo a, SyntheticInfo b) {
+		String ha = a == null ? null : a.hostKey;
+		String hb = b == null ? null : b.hostKey;
+		if (ha == null || hb == null) return false;
+		if (!ha.startsWith("M:") || !hb.startsWith("M:") || ha.equals(hb)) return false;
+		String newHost = ha.substring(2);   // a is the new side
+		String oldHost = hb.substring(2);   // b is the old side
+		boolean oldHostStillExists = ctx.newHostMethods.contains(oldHost);
+		boolean newHostExistedBefore = ctx.oldHostMethods.contains(newHost);
+		// 旧名在新类消失（或新名在旧类不存在）⇒ 宿主方法被改名，允许跨组跟随。
+		if (!oldHostStillExists || !newHostExistedBefore) return false;
+		return true;
 	}
 
 	/**
@@ -3309,11 +3358,13 @@ public class LambdaAligner {
 
 		Map<String, MethodNode> methodNodes = new HashMap<>(cn.methods.size() * 2);
 		List<MethodNode> roots = new ArrayList<>();
+		Set<String> hostMethods = isOld ? ctx.oldHostMethods : ctx.newHostMethods;
 		for (MethodNode mn : cn.methods) {
 			methodNodes.put(mn.name + mn.desc, mn);
-			if (MethodFingerprinter.isExcluded(mn.name)) continue;
 			boolean isSynthetic    = (mn.access & Opcodes.ACC_SYNTHETIC) != 0;
 			boolean matchesPattern = MethodFingerprinter.isSyntheticName(mn.name);
+			if (!isSynthetic && !matchesPattern) hostMethods.add(mn.name + mn.desc);
+			if (MethodFingerprinter.isExcluded(mn.name)) continue;
 			// 确保普通业务方法以及构造函数/静态初始化块（<init>/<clinit>，字段初始化 Lambda 所在地）始终作为根起点
 			if (mn.name.startsWith("<") || (!isSynthetic && !matchesPattern)) {
 				roots.add(mn);
@@ -4070,13 +4121,25 @@ public class LambdaAligner {
 	 * 仍然正确，不拦。</p>
 	 */
 	private static boolean isPermutedPair(SyntheticInfo a, SyntheticInfo b) {
-		List<String> ia = captureIdentity(a), ib = captureIdentity(b);
-		if (ia == null || ib == null || ia.size() != ib.size()) return false;
-		if (ia.equals(ib)) return false;                        // 顺序一致
+		Boolean byNames = permutationOf(captureIdentity(a), captureIdentity(b));
+		if (byNames != null) return byNames;
+		// 变量名集合因改名/局部调试信息不完整而不相等时，再用"宿主形参槽号"这条独立证据判一次：
+		// 只要两侧槽号集合相同、顺序不同，就仍然是换序（不能因为名字变了就放行原地配对）。
+		Boolean bySlots = permutationOf(captureSlotIdentity(a), captureSlotIdentity(b));
+		return bySlots != null && bySlots;
+	}
+
+	/**
+	 * 比较两份身份序列：顺序一致返回 {@code FALSE}，集合相同但顺序不同返回 {@code TRUE}，
+	 * 集合不同或信息不足返回 {@code null}（交给下一条证据）。
+	 */
+	private static Boolean permutationOf(List<String> ia, List<String> ib) {
+		if (ia == null || ib == null || ia.isEmpty() || ia.size() != ib.size()) return null;
+		if (ia.equals(ib)) return Boolean.FALSE;
 		List<String> sa = new ArrayList<>(ia), sb = new ArrayList<>(ib);
 		Collections.sort(sa);
 		Collections.sort(sb);
-		return sa.equals(sb);                                   // 集合相同 + 顺序不同 ⇒ 纯换序
+		return sa.equals(sb) ? Boolean.TRUE : null;
 	}
 
 	/** 捕获位的"身份"序列（名字优先，其次宿主形参槽号）；取不到返回 {@code null}。 */
@@ -4094,6 +4157,13 @@ public class LambdaAligner {
 			}
 			if (complete) return byName;
 		}
+		return captureSlotIdentity(info);
+	}
+
+	/** 仅按"宿主形参槽号"构造捕获身份序列；含局部槽或信息不足时返回 {@code null}。 */
+	private static List<String> captureSlotIdentity(SyntheticInfo info) {
+		int first = info.isStatic() ? 0 : 1;
+		if (info.captured == null || info.captured.size() <= first) return null;
 		if (info.captureSlots == null || info.captureSlots.size() != info.captured.size()) return null;
 		if (info.hostParamEndSlot < 0) return null;
 		List<String> bySlot = new ArrayList<>();

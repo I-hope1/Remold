@@ -312,10 +312,13 @@ final class BatchLayoutCoordinator {
 		}
 		if (hosts.isEmpty()) return;
 
-		// 旧侧：对每个候选宿主，扫已加载的 host$... 家族。
+		// 旧侧：对每个候选宿主，扫已加载的 host$... 家族，再补上宿主 InnerClasses 里**未加载**的
+		// 兄弟局部类。只看 loadedClassesMap 会把 "2 个同名局部类删掉 1 个" 误看成 "1 -> 1"：
+		// 未加载的那个 $2Local 从未进 loadedClassesMap，收缩后 $1Local 会顶替已删方法的活实例。
 		List<ClassNode> oldClasses = new ArrayList<>();
+		Set<String> collectedOldNames = new HashSet<>();
 		for (String hostSlash : hosts) {
-			String hostDot = hostSlash.replace('/', '.');
+			String hostDot = Names.external(hostSlash);
 			for (Map.Entry<String, Class<?>> e : loadedClassesMap.entrySet()) {
 				String name = e.getKey();
 				if (!name.startsWith(hostDot + "$")) continue;
@@ -326,8 +329,9 @@ final class BatchLayoutCoordinator {
 				}
 				if (bytes == null) continue;
 				ClassNode cn = parseClass(bytes);
-				if (cn != null) oldClasses.add(cn);
+				if (cn != null && collectedOldNames.add(cn.name)) oldClasses.add(cn);
 			}
+			collectUnloadedLocalSiblings(hostSlash, hostDot, collectedOldNames, oldClasses);
 		}
 
 		LocalClassGuard.Decision d = decideLocalClassGuard(oldClasses, newClasses, LOCAL_CLASS_GUARD,
@@ -366,6 +370,40 @@ final class BatchLayoutCoordinator {
 			LOCAL_CLASS_REJECTED.incrementAndGet();
 			AlignmentTransaction tx = transactions.remove(hostDot);
 			if (tx != null) tx.rollback(false);
+		}
+	}
+
+	/**
+	 * 从宿主的 {@code InnerClasses} 属性补出**尚未加载**的同名局部类兄弟。
+	 *
+	 * <p>局部类在宿主常量池里的 InnerClasses 条目形如 {@code outerName == null && innerName != null}，
+	 * 即使该类本身从未被加载也仍会列在这里。只凭这个条目足以让
+	 * {@link LocalClassGuard} 按 {@code (host, simpleName)} 计数；若磁盘/缓存里能拿到真实字节，
+	 * 仍优先用真实字节（EnclosingMethod 更完整）。</p>
+	 */
+	private static void collectUnloadedLocalSiblings(String hostSlash, String hostDot,
+	                                                 Set<String> collectedOldNames, List<ClassNode> oldClasses) {
+		Class<?> hostClass = loadedClassesMap.get(hostDot);
+		byte[] hostBytes = getRuntimeBytecode(hostDot);
+		if (hostBytes == null && hostClass != null) {
+			hostBytes = fetchOriginalBytecode(hostClass);
+			if (hostBytes != null) recordRuntimeBytecode(hostDot, hostBytes);
+		}
+		ClassNode hostNode = parseClass(hostBytes);
+		if (hostNode == null) return;
+
+		for (ClassNode candidate : LocalClassGuard.localSiblingsInHost(hostNode, hostSlash)) {
+			if (collectedOldNames.contains(candidate.name)) continue;
+			// 优先用真实字节（EnclosingMethod 更完整）；拿不到时 candidate 已是最小元数据节点。
+			String dot = Names.external(candidate.name);
+			byte[] bytes = getRuntimeBytecode(dot);
+			if (bytes == null) {
+				Class<?> c = loadedClassesMap.get(dot);
+				if (c != null) bytes = fetchOriginalBytecode(c);
+			}
+			ClassNode cn = parseClass(bytes);
+			if (cn == null) cn = candidate;
+			if (collectedOldNames.add(cn.name)) oldClasses.add(cn);
 		}
 	}
 

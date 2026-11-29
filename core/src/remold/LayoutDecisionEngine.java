@@ -74,8 +74,11 @@ final class LayoutDecisionEngine {
 			ClassDiffUtil.ClassDiff diff = ClassDiffUtil.diff(oldBytes, newBytes);
 			changed = diff.changedFields;
 			reinitFields = diff.reinitFields;
-			if (!reinitFields.isEmpty() && diff.newClass != null) {
-				unextractableReinit = remold.ref.InitFix.unextractableReinitFields(null, diff.newClass, reinitFields);
+			Set<String> fieldsToCheckExtractable = new java.util.LinkedHashSet<>(reinitFields);
+			if (diff.typeChangedFields != null) fieldsToCheckExtractable.addAll(diff.typeChangedFields);
+			if (!fieldsToCheckExtractable.isEmpty() && diff.newClass != null) {
+				unextractableReinit = remold.ref.InitFix.unextractableReinitFields(
+					null, diff.newClass, fieldsToCheckExtractable);
 			}
 		} catch (Throwable t) {
 			return new LayoutDecision(LayoutAction.SKIP, null, hostNameOf(className), Set.of());
@@ -281,9 +284,11 @@ final class LayoutDecisionEngine {
 			if (!staticChange && resolveLiveness(livenessSupplier) == Liveness.NONE) {
 				return new LayoutDecision(LayoutAction.WAIVE, res, host, Set.of());
 			}
-			// 情况 B：堆上有存活实例（liveInstances > 0），且新字节码中该字段标有 @RemoldReinit
-			if (!staticChange && reinitFields != null && !typeChanged.isEmpty() && reinitFields.containsAll(typeChanged)) {
-				// 核心防护（B4）：校验 @RemoldReinit 标注的字段是否具备可提取的初值切片。
+			// 情况 B：堆上有存活实例（liveInstances > 0）且为非静态字段：
+			// JBR/DCEVM 原生支持字段改类型（按旧描述符删、新描述符增，新槽位清零/null），
+			// 默认由 InitFix 从新版 <init> 提取初值表达式重置存量实例（不再强制要求 @RemoldReinit）。
+			if (!staticChange && !typeChanged.isEmpty()) {
+				// 核心防护（B4）：校验类型变更字段是否具备可提取的初值切片。
 				// 若为 Record 组件或构造器参数自赋值字段，InitFix 无法提取初值，DCEVM 重定义后存量实例将被置为默认值（null/0）发生静默丢值。
 				// 此时必须拒绝重定义，保持旧版本继续运行。
 				if (unextractableReinitFields != null && !unextractableReinitFields.isEmpty()) {
@@ -292,24 +297,26 @@ final class LayoutDecisionEngine {
 					List<String> blocked = new ArrayList<>();
 					for (Map.Entry<String, String> e : unextractableReinitFields.entrySet()) {
 						if (typeChanged.contains(e.getKey())) {
+							boolean explicitReinit = reinitFields != null && reinitFields.contains(e.getKey());
+							if (!explicitReinit && "no field initializer found in constructors".equals(e.getValue())) {
+								continue;
+							}
 							blocked.add(e.getKey() + ": " + e.getValue());
 						}
 					}
 					if (!blocked.isEmpty()) {
 						return new LayoutDecision(LayoutAction.REJECT, res, host, droppedOf(host, batchNames),
-							"field type changed: " + typeChanged + " with surviving instances — @RemoldReinit"
-							+ " cannot reinitialize: " + blocked
-							+ " (remove @RemoldReinit from these field(s), or revert the type change, or"
-							+ " restart to continue)");
+							"field type changed: " + typeChanged + " with surviving instances — cannot extract"
+							+ " initializer for: " + blocked
+							+ " (revert the type change, or restart to continue)");
 					}
 				}
 				return new LayoutDecision(LayoutAction.WAIVE_REINIT, res, host, Set.of());
 			}
-			// 情况 C：堆上有存活实例且未标 @RemoldReinit → 维持 LAYOUT-REJECT，优化提示文案
-			String typeChangeHint = "annotate the field with @RemoldReinit and save again to switch its type"
-				+ " and reset the value without a restart";
+			// 情况 C：静态字段改类型等不满足默认放行条件的情况 → 维持 LAYOUT-REJECT
 			return new LayoutDecision(LayoutAction.REJECT, res, host, droppedOf(host, batchNames),
-				"field type changed: " + typeChanged + " with surviving instances (" + typeChangeHint + ")");
+				"field type changed: " + typeChanged + " with surviving instances (static field type change"
+				+ " is not auto-reinitialized)");
 		}
 
 		// 删除字段（实例或静态）但读者扫描未完成 → 只能拒绝。
@@ -398,9 +405,9 @@ final class LayoutDecisionEngine {
 		 : (d.layout() != null && d.layout().verdict() == LayoutGate.Verdict.RECORD_COMPONENT_ADDED
 		    ? "revert the added record component(s) or restart to continue"
 		    : (d.layout() != null && d.layout().verdict() == LayoutGate.Verdict.CHANGED_FIELD_TYPE
-		       ? (d.reason() != null && d.reason().contains("@RemoldReinit cannot reinitialize")
+		       ? (d.reason() != null && d.reason().contains("cannot extract initializer")
 		          ? "revert the field type change or restart to continue (initializer unextractable)"
-		          : "annotate field(s) with @RemoldReinit, or revert the field change, or restart to continue")
+		          : "revert the field change or restart to continue")
 		       : (d.layout() != null && d.layout().verdict() == LayoutGate.Verdict.CHANGED_ENUM_ORDER
 		          ? "revert the enum constant order or restart to continue"
 		       : (d.layout() != null && d.layout().verdict() == LayoutGate.Verdict.ENUM_CONSTANT_SET_CHANGED

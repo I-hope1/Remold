@@ -147,7 +147,7 @@ class BatchHotpathOptimizationTest {
 		LayoutDecision dInstType = RemoldAgent.decideLayout(
 			"com.example.Foo", List.of("- val", "+ val"), LayoutGate.MODE_REJECT, liveProbe,
 			Set.of("com.example.Foo"), cleanScan, null, Set.of(), Map.of());
-		assertEquals(LayoutAction.REJECT, dInstType.action());
+		assertEquals(LayoutAction.WAIVE_REINIT, dInstType.action());
 		assertEquals(1, probeCalls.get(), "instance field type change must invoke live probe");
 	}
 

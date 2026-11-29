@@ -723,7 +723,9 @@ final class BatchLayoutCoordinator {
 				}
 				changed = diff.changedFields;
 				reinitFields = diff.reinitFields;
-				if (!reinitFields.isEmpty() && diff.newClass != null) {
+				Set<String> fieldsToCheckExtractable = new LinkedHashSet<>(reinitFields);
+				if (diff.typeChangedFields != null) fieldsToCheckExtractable.addAll(diff.typeChangedFields);
+				if (!fieldsToCheckExtractable.isEmpty() && diff.newClass != null) {
 					if (!fullNodesLoaded) {
 						ClassDiffUtil.ensureFullClassNodes(diff, oldBytes, newBytes);
 						if (diffCache != null) {
@@ -731,10 +733,13 @@ final class BatchLayoutCoordinator {
 								new GateCachedDiff(oldBytes, newBytes, diff, bodyDiffComputed, true));
 						}
 					}
-					unextractableReinit = InitFix.unextractableReinitFields(targetClass, diff.newClass, reinitFields);
-					// 继承字段 + 子类初始化器写同字段：INCLUDE_SUBCLASSES 会把声明类初值写进子类实例，
-					// 覆盖子类自己的初值且不重放子类赋值（docs/initfix/03-runtime-driver.md §4）。
-					unsafeReinitScope = InitFix.unsafeInheritedReinitFields(targetClass, diff.newClass, reinitFields);
+					unextractableReinit = InitFix.unextractableReinitFields(
+						targetClass, diff.newClass, fieldsToCheckExtractable);
+					if (!reinitFields.isEmpty()) {
+						// 继承字段 + 子类初始化器写同字段：INCLUDE_SUBCLASSES 会把声明类初值写进子类实例，
+						// 覆盖子类自己的初值且不重放子类赋值（docs/initfix/03-runtime-driver.md §4）。
+						unsafeReinitScope = InitFix.unsafeInheritedReinitFields(targetClass, diff.newClass, reinitFields);
+					}
 				}
 			} catch (Throwable t) {
 				warn("[LAYOUT-SKIP] " + className + ": layout gate skipped — cannot diff ("
@@ -800,8 +805,9 @@ final class BatchLayoutCoordinator {
 			if (d.action() == LayoutAction.WAIVE_REINIT) {
 				LAYOUT_GATE_WAIVED.incrementAndGet();
 				clearRejected(className);
-				info("[LAYOUT-REINIT] " + className + ": field type change authorized by @RemoldReinit ("
-				     + (d.layout() == null ? "?" : d.layout().detail()) + ")");
+				info("[LAYOUT-REINIT] " + className + ": field type change allowed ("
+				     + (d.layout() == null ? "?" : d.layout().detail())
+				     + "); existing instances will be reset from the new constructor initializer (old values are not migrated)");
 				continue;
 			}
 
@@ -821,15 +827,10 @@ final class BatchLayoutCoordinator {
 					? d.reason()
 					: "field layout incompatible (" + (d.layout() == null ? "unknown" : d.layout().detail()) + ")";
 				int repeats = noteRejected(className, why);
-				String hint = "";
-				if (d.layout() != null && d.layout().verdict() == LayoutGate.Verdict.CHANGED_FIELD_TYPE) {
-					hint = "annotate the field with @RemoldReinit and save again to switch its type and reset the"
-					     + " value without a restart; or ";
-				}
 				warn("[LAYOUT-REJECT] " + className + ": REFUSED redefine — " + why + ". Host "
 				     + d.hostName() + " and its anonymous classes are"
 				     + " skipped this round; existing instances keep running the OLD code, so this edit will"
-				     + " NOT take effect for them. TO PROCEED: " + hint + "recreate/restart so the classes load fresh, or"
+				     + " NOT take effect for them. TO PROCEED: recreate/restart so the classes load fresh, or"
 				     + " set -Dremold.agent.layout_gate=warn to force the redefine and accept the consequences.");
 				if (repeats >= 2) {
 					// 拒绝不改运行态：类仍带旧布局，而源码已经不同 → 下次 diff 出同一条变更 → 又被拒。

@@ -131,8 +131,8 @@ class RecordAndReinitExtractabilityGateTest {
 		assertEquals(LayoutAction.REJECT, d.action(),
 			"Record 组件即便标注了 @RemoldReinit 也无法提取初值切片，必须拒绝放行以防静默置 null");
 		assertEquals(Verdict.CHANGED_FIELD_TYPE, d.layout().verdict());
-		assertTrue(d.reason().contains("@RemoldReinit cannot reinitialize"),
-			"拒绝原因必须明确指出 @RemoldReinit 无法提取初值: " + d.reason());
+		assertTrue(d.reason().contains("cannot extract initializer for:"),
+			"拒绝原因必须明确指出无法提取初值: " + d.reason());
 		assertTrue(d.reason().contains("record component"),
 			"拒绝原因必须明确指明原因是 Record 组件: " + d.reason());
 	}
@@ -149,8 +149,8 @@ class RecordAndReinitExtractabilityGateTest {
 		assertEquals(LayoutAction.REJECT, d.action(),
 			"构造器参数自赋值字段标 @RemoldReinit 无法提取初值切片，必须拒绝放行以防静默置 null");
 		assertEquals(Verdict.CHANGED_FIELD_TYPE, d.layout().verdict());
-		assertTrue(d.reason().contains("@RemoldReinit cannot reinitialize"),
-			"拒绝原因必须说明 @RemoldReinit 无法提取初值: " + d.reason());
+		assertTrue(d.reason().contains("cannot extract initializer for:"),
+			"拒绝原因必须说明无法提取初值: " + d.reason());
 		assertTrue(d.reason().contains("self-assignment from constructor parameter"),
 			"拒绝原因必须指明构造器参数自赋值: " + d.reason());
 	}
@@ -168,5 +168,21 @@ class RecordAndReinitExtractabilityGateTest {
 			"字段具备合法初值表达式且标有 @RemoldReinit 时，应正常授权放行 (WAIVE_REINIT)");
 		assertEquals(Verdict.CHANGED_FIELD_TYPE, d.layout().verdict());
 		assertTrue(d.dropped().isEmpty(), "WAIVE_REINIT 放行时不应丢弃类");
+	}
+
+	@Test
+	@DisplayName("默认放行安全门: 未标 @RemoldReinit 的普通类构造器参数自赋值字段改类型仍必须拒绝")
+	void normalClassConstructorParamSelfAssignmentWithoutRemoldReinitMustBeRejected() {
+		String host = "test.UserNoAnno";
+		byte[] v1 = cls(host, "package test;\npublic class UserNoAnno { private final String name; public UserNoAnno(String name) { this.name = name; } }");
+		byte[] v2 = cls(host, "package test;\npublic class UserNoAnno { private final Object name; public UserNoAnno(Object name) { this.name = name; } }");
+
+		LayoutDecision d = RemoldAgent.decideLayout(host, v1, v2, "reject", Liveness.LIVE, Set.of(host));
+
+		assertEquals(LayoutAction.REJECT, d.action(),
+			"即便不再强制 @RemoldReinit，无法提取初值的改类型字段仍必须拒绝");
+		assertEquals(Verdict.CHANGED_FIELD_TYPE, d.layout().verdict());
+		assertTrue(d.reason().contains("cannot extract initializer for:"),
+			"拒绝原因必须说明无法提取初值: " + d.reason());
 	}
 }

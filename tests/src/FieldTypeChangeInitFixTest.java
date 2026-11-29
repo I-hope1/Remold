@@ -72,4 +72,42 @@ public class FieldTypeChangeInitFixTest {
 		assertEquals(FieldStatus.ACCEPTED, decision.status(),
 			"标有 @RemoldReinit 的类型变更字段在旧字节码缓存下必须被成功提取 (ACCEPTED)，不得报 cannot determine protected status");
 	}
+
+	@Test
+	public void testFieldTypeChangeWithoutRemoldReinitInitFixAccepted() throws Exception {
+		String v2NoAnno =
+			"package test.retyped;\n"
+			+ "public class WandItem {\n"
+			+ "    public String fireballPower = \"MAX_POWER\";\n"
+			+ "}\n";
+		Map<String, byte[]> v1Classes = LayoutGateAssert.compile(Map.of(CLASS_NAME, V1_SRC));
+		Map<String, byte[]> v2Classes = LayoutGateAssert.compile(Map.of(CLASS_NAME, v2NoAnno));
+
+		byte[] v1 = v1Classes.get(CLASS_NAME);
+		byte[] v2 = v2Classes.get(CLASS_NAME);
+		ClassLoader cl = new ClassLoader(FieldTypeChangeInitFixTest.class.getClassLoader()) {
+			@Override
+			protected Class<?> findClass(String name) throws ClassNotFoundException {
+				if (CLASS_NAME.equals(name)) {
+					return defineClass(name, v1, 0, v1.length);
+				}
+				return super.findClass(name);
+			}
+		};
+		Class<?> host = cl.loadClass(CLASS_NAME);
+		RemoldAgent.bytecodeCache.put(CLASS_NAME, v1);
+
+		ClassDiff diff = ClassDiffUtil.diff(v1, v2);
+		assertTrue(diff.typeChangedFields.contains("fireballPower"));
+		assertFalse(diff.reinitFields.contains("fireballPower"));
+
+		InitFix.transform(host, v2, diff);
+		PatchReport report = InitFix.getLastReport(host);
+		assertNotNull(report);
+		assertTrue(report.patchGenerated());
+		InitFix.FieldDecision decision = report.instanceFields().get("fireballPower");
+		assertNotNull(decision);
+		assertEquals(FieldStatus.ACCEPTED, decision.status(),
+			"未标 @RemoldReinit 的类型变更字段也应默认通过 InitFix 提取新初值 (ACCEPTED)");
+	}
 }

@@ -73,8 +73,8 @@ class LayoutGateWiringTest {
 	}
 
 	@Test
-	void typeChangeDropsWholeGroup() {
-		LayoutDecision d = decide(withField(), retypedField(), "reject", Liveness.LIVE);
+	void staticTypeChangeDropsWholeGroup() {
+		LayoutDecision d = decide(staticField(), staticRetypedWithReinit(), "reject", Liveness.LIVE);
 		assertEquals(LayoutAction.REJECT, d.action());
 		assertEquals(Verdict.CHANGED_FIELD_TYPE, d.layout().verdict());
 		assertTrue(d.dropped().contains(HOST) && d.dropped().contains("lg.Host$1"));
@@ -259,15 +259,19 @@ class LayoutGateWiringTest {
 	}
 
 	/**
-	 * 换无关输入对照：改类型（不是删除）即使"没有读者"也仍按存活实例判——
-	 * 因为旧值会被静默丢弃/错读，读者集合证明不了安全。
+	 * 非静态字段改类型默认放行（WAIVE_REINIT），由 InitFix 按新版初值重置；
+	 * 但只要存在外部读者仍引用旧描述符就必须拒绝。
 	 */
 	@Test
-	void typeChangeIgnoresReaderScan() {
-		LayoutDecision d = decideWithReaders(withField(), retypedField(), Liveness.LIVE,
-		                                     new RemoldAgent.RemovedMemberScan(true, List.of(), List.of(), false));
-		assertEquals(LayoutAction.REJECT, d.action(),
-			"a type change silently discards the old value, so an empty reader set proves nothing");
+	void typeChangeWaivedWhenNoReadersAndRejectedWhenDangling() {
+		LayoutDecision waived = decideWithReaders(withField(), retypedField(), Liveness.LIVE,
+		                                          new RemoldAgent.RemovedMemberScan(true, List.of(), List.of(), false));
+		assertEquals(LayoutAction.WAIVE_REINIT, waived.action(),
+			"instance field type change without dangling readers should waive by default");
+		LayoutDecision rejected = decideWithReaders(withField(), retypedField(), Liveness.LIVE,
+		                                            new RemoldAgent.RemovedMemberScan(true, List.of("lg.Reader"), List.of(), false));
+		assertEquals(LayoutAction.REJECT, rejected.action(),
+			"a type change with dangling readers must still reject");
 	}
 
 	// ------------------------------------------------------------------------------------------------
@@ -478,12 +482,12 @@ class LayoutGateWiringTest {
 	}
 
 	@Test
-	void typeChangeWithLiveInstancesWithoutRemoldReinitRejectedWithHint() {
+	void typeChangeWithLiveInstancesWithoutRemoldReinitWaived() {
 		LayoutDecision d = decide(withField(), retypedField(), "reject", Liveness.LIVE);
-		assertEquals(LayoutAction.REJECT, d.action());
+		assertEquals(LayoutAction.WAIVE_REINIT, d.action(),
+			"非静态字段改类型无需 @RemoldReinit 也应默认放行 (WAIVE_REINIT)");
 		assertEquals(Verdict.CHANGED_FIELD_TYPE, d.layout().verdict());
-		assertTrue(d.reason().contains("@RemoldReinit"),
-			"拒绝提示文案必须明确告知可在该字段添加 @RemoldReinit 完成类型切换: " + d.reason());
+		assertTrue(d.dropped().isEmpty());
 	}
 
 	@Test

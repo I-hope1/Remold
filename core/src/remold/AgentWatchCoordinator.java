@@ -1,7 +1,7 @@
 package remold;
 
 import remold.util.CRC64;
-import remold.util.Utils;
+import remold.util.ClassFileScan;
 
 import java.io.BufferedInputStream;
 import java.io.File;
@@ -79,8 +79,9 @@ final class AgentWatchCoordinator {
 						try {
 							if (!entry.isDirectory() && entry.getName().endsWith(".class")) {
 								byte[] diskBytes = zis.readAllBytes();
-								String cName     = Utils.getClassNameASM(diskBytes);
-								if (cName == null || isBlacklisted(cName)) continue;
+								String cName     = ClassFileScan.className(Path.of(entry.getName()), diskBytes, null);
+								if (cName == null) continue;   // already reported (warn + reason) by the scan layer
+								if (isBlacklisted(cName)) continue;
 								long diskHash = calculateHash(diskBytes);
 								Path outPath  = tmpDir.resolve(entry.getName().replace('/', File.separatorChar));
 								Files.createDirectories(outPath.getParent());
@@ -95,7 +96,10 @@ final class AgentWatchCoordinator {
 									fileDiskHashes.put(CRC64.hashString(cName), diskHash);
 								}
 							}
-						} catch (Exception ignored) {
+						} catch (Throwable t) {
+							// 单个 zip 条目读不出来：点名后继续下一个，绝不静默丢（C1）。
+							ClassFileScan.warnOnly(jar + "!/" + entry.getName(), ClassFileScan.UNREADABLE,
+								ClassFileScan.describe(t));
 						} finally {
 							zis.closeEntry();
 						}
@@ -133,8 +137,9 @@ final class AgentWatchCoordinator {
 									try {
 										if (!entry.isDirectory() && entry.getName().endsWith(".class")) {
 											byte[] diskBytes = zis.readAllBytes();
-											String cName     = Utils.getClassNameASM(diskBytes);
-											if (cName == null || isBlacklisted(cName)) continue;
+											String cName     = ClassFileScan.className(Path.of(entry.getName()), diskBytes, null);
+											if (cName == null) continue;   // already reported by the scan layer
+											if (isBlacklisted(cName)) continue;
 											long diskHash = calculateHash(diskBytes);
 
 											byte[] memBytes = getRuntimeBytecode(cName);
@@ -150,7 +155,9 @@ final class AgentWatchCoordinator {
 												fileDiskHashes.put(CRC64.hashString(cName), diskHash);
 											}
 										}
-									} catch (Exception ignored) {
+									} catch (Throwable t) {
+										ClassFileScan.warnOnly(absJar + "!/" + entry.getName(), ClassFileScan.UNREADABLE,
+											ClassFileScan.describe(t));
 									} finally {
 										zis.closeEntry();
 									}
@@ -158,29 +165,42 @@ final class AgentWatchCoordinator {
 							}
 							// 批量加入，只锁一次
 							if (!outOfSync.isEmpty()) pendingChanges.addAll(outOfSync);
-						} catch (IOException ignored) { }
+						} catch (IOException e) {
+							ClassFileScan.warnOnly(String.valueOf(absJar), ClassFileScan.UNREADABLE,
+								"could not scan jar: " + ClassFileScan.describe(e));
+						}
 						return;
 					}
-					// 原始 .class 文件逻辑：按类名聚合，并取最后修改时间最新者
+					// 原始 .class 文件逻辑：按类名聚合，并取最后修改时间最新者。
+					// 读不出 / 解析不了的文件必须点名（C1）：启动扫描把它们静默丢掉，等于"这个类从没存在过"。
+					byte[] diskBytes = ClassFileScan.read(path, null);
+					if (diskBytes == null) return;
+					String cName = ClassFileScan.className(path, diskBytes, null);
+					if (cName == null) return;   // already reported by the scan layer
+					if (isBlacklisted(cName)) return;
 					try {
-						byte[] diskBytes = Files.readAllBytes(path);
-						String cName     = Utils.getClassNameASM(diskBytes);
-						if (cName == null || isBlacklisted(cName)) return;
-
 						Path existing = latestClassPaths.get(cName);
 						if (existing != null) {
 							try {
 								if (Files.getLastModifiedTime(path).compareTo(Files.getLastModifiedTime(existing)) <= 0) {
 									return;
 								}
-							} catch (Throwable ignored) {
+							} catch (Throwable t) {
+								ClassFileScan.warnOnly(String.valueOf(path), ClassFileScan.TIMESTAMP_UNKNOWN,
+									"could not compare modification time for " + cName + " ("
+									+ ClassFileScan.describe(t) + "), keeping the later file");
 							}
 						}
 						latestClassPaths.put(cName, path);
 						latestClassBytes.put(cName, diskBytes);
-					} catch (Exception ignored) { }
+					} catch (Throwable t) {
+						ClassFileScan.failed(path, t, null);
+					}
 				});
-			} catch (IOException ignored) { }
+			} catch (IOException e) {
+				ClassFileScan.warnOnly(String.valueOf(root), ClassFileScan.UNREADABLE,
+					"could not walk watch directory: " + ClassFileScan.describe(e));
+			}
 		}
 
 		// 统一对最新版本的 .class 进行哈希比对与落账

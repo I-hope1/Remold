@@ -240,8 +240,7 @@ final class DynamicRedefineExecutor {
 					     + " saw, not proof that no instance exists.");
 					break;
 				case WAIVE_REINIT:
-					info("[LAYOUT-REINIT] Dynamic class " + className
-					     + ": field type change authorized by @RemoldReinit (" + why + ")");
+					info(LayoutReinitLog.allowance("Dynamic class " + className, why));
 					break;
 				case SKIP:
 					warn("[LAYOUT-SKIP] Dynamic class " + className + ": layout gate skipped — no"

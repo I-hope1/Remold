@@ -385,9 +385,7 @@ public class AnnotationTransformer implements ClassFileTransformer {
 							}
 							if (blocking.isEmpty()) {
 								waiveReinit = true;
-								RemoldAgent.info("[LAYOUT-REINIT] " + dotClassName
-									+ ": field type change allowed (" + layoutRes.detail()
-									+ "); existing instances will be reset from the new constructor initializer");
+								RemoldAgent.info(LayoutReinitLog.allowance(dotClassName, layoutRes.detail()));
 							} else {
 								RemoldAgent.warn("[LAYOUT-REINIT] " + dotClassName
 									+ ": cannot extract initializer slice for field type change ("

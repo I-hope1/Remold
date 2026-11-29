@@ -23,10 +23,14 @@
 以下为当前 `main@fcbc465` 的机制边界，探针断言必须建立在这些事实上；若源码与本表冲突，
 **以源码为准并在探针注释里点名差异**：
 
-1. **重定义不迁移存量对象**：`Instrumentation.redefineClasses`（DCEVM/JBR 增强模式）为已存在实例
-   重新布局，新增实例字段在存量实例上是默认值，由 InitFix 补写初值；旧值不搬移。
-2. **实例字段类型变更默认放行**（`8263b13`）：存量实例上该字段按**新构造器初值重置**，旧值不迁移；
-   无法提取初值切片时拒绝（`LAYOUT-REINIT` / `LAYOUT-REJECT`）。
+1. **重定义按「字段」搬运存量值，不是整对象迁移**：`Instrumentation.redefineClasses`（DCEVM/JBR 增强模式）
+   为已存在实例重新布局；**新增**实例字段在存量实例上是类型默认值，由 InitFix 补写初值。
+2. **实例字段类型变更默认放行**（`8263b13`），存量实例语义**按旧值实际类判定**（JBR 21/25.0.2 裸重定义矩阵 +
+   生产流水线实测，见 `FieldTypeMatrixProbe` / `TypeChangedFieldResetProbe` 与 `docs/status.md`
+   「类型改变字段的补值」行）：旧值对新声明类型**可赋值则保留原对象**（InitFix 条件 CAS 因「槽位非类型默认值」
+   跳过写入并发 `[WARN]`）；旧值为 `null` 或**不可赋值**则槽位归零、由新构造器初值填充；基本类型一律归零。
+   提取不到初值切片（如 `this$0` 由构造器参数赋值）时拒绝并告警。公告文案由 `LayoutReinitLog` 统一生成，
+   必须描述这条**可赋值保留**规则 —— 曾出现「一律重置」的错误文案（8263b13），已按实测语义修正。
 3. **新增/删除字段**：新增走 InitFix；删除走 `RemovedMemberReaders` + `decideLayout`（判据「批次外读者为空」，
    静态字段无 liveness 兜底，扫描未完成一律拒绝）。
 4. **方法删除**：只阻断 `NoSuchMethodError` / `AbstractMethodError`，合法回退祖先实现放行。
@@ -46,8 +50,11 @@
 | B | T10 恶意输入（6 类 corpus）拒绝不污染 | `tests/adversarial/reject/`、`tests/src/remold/adversarial/`、`tests/build.gradle` | 纯 JVM 子进程隔离探针 + JUnit |
 | C | T02 存量实例语义与对象图 Oracle | `tests/adversarial/objectgraph/` | DCEVM/JBR 独立 JVM 探针 + shell 载体 |
 | D | T04/T06 运行时缓存与旧调用路径 | `tests/adversarial/runtimecache/` | DCEVM/JBR 独立 JVM 探针 + shell 载体 |
-| E | T03 并发热更 + GC 压力与停顿协议 | `tests/adversarial/concurrency/` | DCEVM/JBR 独立 JVM 探针 |
-| F | T11 连续热更 soak + 资源读数 | `tests/adversarial/soak/` | DCEVM/JBR 独立 JVM 探针 |
+| E | T02.10 类型变更公告语义收口（Lead 单刷） | `core/src/remold/LayoutReinitLog.java` + 三处调用点、`tests/src/remold/LayoutReinitLogTest.java`、`tests/src/TypeChangedFieldResetProbe.java`、`CHANGELOG.md` | 产品文案修正 + 文案契约守卫 + 真机探针 |
+| F | T11 连续热更 soak + T09 资源读数（待派发） | `tests/adversarial/soak/` | DCEVM/JBR 独立 JVM 探针 |
+
+**后续波次**（本轮未派发，缺口台账里已排序）：T03 并发/GC/序列化（`tests/adversarial/concurrency/`）、
+T08 阶段 B 失败可观测性（Lead 单刷，高耦合）、T01/T05/T07 的域内补齐。
 
 **共享面纪律**：`tests/build.gradle` 属批次 B 独占；其余批次只交付 `tests/adversarial/<域>/` 下的
 `build.sh` / `run.sh` / `src/` / `README.md`，**不注册 Gradle 任务**（合流后再由 Lead 决定是否接线）。

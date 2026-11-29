@@ -252,13 +252,24 @@ flowchart LR
   + 缓存驱逐能力边界（仅覆盖已注册缓存）。运行时日志装不下按运行时限定，故两种已观测形态（标准 HotSpot 静默旧值 /
   JBR 21 + DCEVM 抛 `GenericSignatureFormatError` 或返回新值）只写在 §5.3 的表里，不进日志。
 
-### 5.6 检测覆盖范围：**不含类级泛型签名**（未纳入检测范围）
+### 5.6 检测覆盖范围：成员级 + **类级**
 
-`collectMemberMetadataDrift` 只比较**两版都存在且 `name + descriptor` 相同的字段与成员**
+`collectMemberMetadataDrift` 比较**两版都存在且 `name + descriptor` 相同的字段与成员**
 （`ClassNode.fields` / `ClassNode.methods` 的 `Signature` 与参数注解属性）；
-**类级 `ClassNode.signature`（`getGenericSuperclass()` 那一类）不在比较范围内**，因此：
-类级泛型签名变化**未被检测、也不会产生 WARN**。§5.2 表里 `class-generic-signature-change` 一行的
-读数只记录运行时刷新差异，**不对应检测能力**。该项作为已知未覆盖项留待后续处理，不得读成"类级已覆盖"。
+**类级 `ClassNode.signature`（`getGenericSuperclass()` 那一类）同样在比较范围内**：形态相同的两版之间
+该类签名由 `X` 变成 `Y` 时，按 `[SIG-DRIFT] <class>: class generic signature changed.` 报出，
+文案规则与成员级一致（只写类名 + 变化种类 + 旧反射句柄读数不可靠 + 缓存驱逐能力边界，不写恢复效果）。
+
+两条边界必须一起读：
+
+- **只报不拦**：类级签名漂移不改变该类的准入判定（不产生 `LAYOUT-REJECT`，不阻断 redefine）；它是一条可观测性
+  结论，不是门禁。
+- **declared fields 只在"陈旧"时报**：热更后运行时 `getDeclaredFields()` 与新字节声明不一致（缺字段 / 类型不符 /
+  多出字段）才报；字段的增、删、重排本身是常态，**不报**。参照物取真正送进 JVM 的字节（含对齐 / 织入 /
+  InitFix 改写），避免把合成成员当漂移。偏移读数（如 `a 12→12 / b 16→24`）只作读数，判据是"预存 `Field`
+  的偏移不陈旧"。
+
+`docs/status.md` 的残余风险口径以那里为准；本节只登记检测范围契约。
 
 ### 5.7 复现所需的固定输入（N=37 语料可复现）
 

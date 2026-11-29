@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -83,12 +84,52 @@ final class TwoPhaseCoordinator {
 		}
 
 		// ---- 阶段 A：新结构 + 旧方法体（构造器保持新体） ----
+		// BUG-12：<clinit> 正在别的线程上执行时，重定义会克隆 being_initialized 的 InstanceKlass，
+		// 原线程结束后只标记旧副本，之后任何访问都会永久挂起。必须在触碰 InstanceKlass **之前**
+		// 把这类类（连同它所在的宿主/匿名组）整组扣下，不能靠阶段 A 之后的二次检查补救。
+		Set<String> inFlightBeforeA = new LinkedHashSet<>();
+		for (ClassDefinition def : definitions) {
+			Class<?> clazz = def.getDefinitionClass();
+			if (InitFix.isInitializationInFlight(clazz)) inFlightBeforeA.add(clazz.getName());
+		}
+		Set<String> withheldBeforeA = new LinkedHashSet<>(inFlightBeforeA);
+		for (AlignmentTransaction tx : transactions) {
+			boolean hit = inFlightBeforeA.contains(tx.hostName);
+			if (!hit) {
+				for (String target : tx.targetClasses) {
+					if (inFlightBeforeA.contains(target)) { hit = true; break; }
+				}
+			}
+			if (hit) {
+				withheldBeforeA.add(tx.hostName);
+				withheldBeforeA.addAll(tx.targetClasses);
+			}
+		}
+		if (!withheldBeforeA.isEmpty()) {
+			for (String name : withheldBeforeA) {
+				error("[HOTSWAP-2P] " + name + " is being initialized by another thread"
+				      + " (<clinit> in flight); it is withheld before stage A and stays on its current"
+				      + " version. RESTART is required for this class.");
+				skips.add(name, RoundSkips.verdict("INITIALISING-AT-STAGE-A",
+					"<clinit> in flight; class withheld before stage A", "restart required"));
+				// 从未执行过 redefine：只丢暂存补丁，不记"redefine failed"台账（discardPending 的语义）。
+				Class<?> c = loadedClassesMap.get(name);
+				if (c != null) InitFix.discardPending(c);
+			}
+			List<AlignmentTransaction> kept = new ArrayList<>(transactions.size());
+			for (AlignmentTransaction tx : transactions) {
+				if (!withheldBeforeA.contains(tx.hostName)) kept.add(tx);
+			}
+			transactions = kept;
+		}
+
 		long skelStartNanos = PERF_LOG ? System.nanoTime() : 0L;
 		List<ClassDefinition> stageADefinitions = new ArrayList<>(definitions.size());
 		Map<String, byte[]>   stageABytes       = new HashMap<>(definitions.size());
 		for (ClassDefinition def : definitions) {
 			Class<?> clazz  = def.getDefinitionClass();
 			String   name   = clazz.getName();
+			if (withheldBeforeA.contains(name)) continue;
 			byte[]   target = def.getDefinitionClassFile();
 			byte[]   old    = oldEffectiveBytes.get(name);
 			byte[]   skeleton;
@@ -141,14 +182,16 @@ final class TwoPhaseCoordinator {
 		info("[HOTSWAP-2P] Stage A applied for " + stageAOk.size()
 		     + " class(es): new shape with old method bodies; patching live instances before stage C.");
 
-		// isInitialized 二次检查（docs/initfix/04-target-design.md §1）：阶段 A 已生效后，若类的 <clinit>
-		// 仍在别的线程里执行，补丁会被 InitFix 的未初始化守卫跳过；此时不能再提交阶段 C 的新方法体，
-		// 否则新体读到的是默认值。把这类类留在阶段 A（旧体）并提示重启。
+		// isInitializationInFlight 二次检查（docs/initfix/04-target-design.md §1）：阶段 A 已生效后，
+		// 若类的 <clinit> 此刻正在别的线程里执行（例如阶段 A 期间才开始），补丁会被 InitFix 的
+		// 未初始化守卫跳过；此时不能再提交阶段 C 的新方法体。注意：**只**拦截真正 in-flight 的类，
+		// "已加载但从未初始化"的类没有存活实例、也没有跑过 <clinit>，必须继续到阶段 C，不能误判为
+		// INITIALISING-AT-STAGE-A 把它永久钉在旧方法体上。
 		Set<String> initialising = new HashSet<>();
 		for (ClassDefinition def : stageADefinitions) {
 			Class<?> clazz = def.getDefinitionClass();
 			if (!stageAOk.contains(clazz.getName())) continue;
-			if (!InitFix.isInitialized(clazz)) {
+			if (InitFix.isInitializationInFlight(clazz)) {
 				error("[HOTSWAP-2P] " + clazz.getName() + " is being initialized by another thread"
 				      + " (<clinit> in flight); stage C is withheld for it, so it stays on the old bodies."
 				      + " RESTART is required for this class.");
@@ -159,6 +202,9 @@ final class TwoPhaseCoordinator {
 			for (String name : initialising) {
 				skips.add(name, RoundSkips.verdict("INITIALISING-AT-STAGE-A",
 					"<clinit> in flight; stage C withheld", "restart required"));
+				// 阶段 A 已经提交，补丁/对齐字节不能继续留着：afterRedefineFailed 负责弹补丁并记账。
+				Class<?> c = loadedClassesMap.get(name);
+				if (c != null) InitFix.afterRedefineFailed(c);
 			}
 			// 这些类已经提交了阶段 A，重试基线不再等同于磁盘旧版本：不做自动回队，提示重启。
 			stageAAbandoned.addAll(initialising);

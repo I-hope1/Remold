@@ -129,7 +129,12 @@ public final class ClassDiffUtil {
 		if (diff.superChanged) {
 			return true;
 		}
-		// 走到这里只可能是接口增删（diff() 只在这两种情况下置 hierarchyChanged）。
+		// 类种类翻转（class <-> interface / enum / record / annotation）连增强重定义也不支持：
+		// 实例布局与分派表完全不同，放行只会得到 IncompatibleClassChangeError。
+		if (diff.kindChanged) {
+			return true;
+		}
+		// 走到这里只可能是接口增删（diff() 只在这些情况下置 hierarchyChanged）。
 		return !enhanced;
 	}
 
@@ -144,7 +149,13 @@ public final class ClassDiffUtil {
 			return "none";
 		}
 		StringBuilder sb = new StringBuilder();
+		if (diff.kindChanged) {
+			sb.append("class kind changed");
+		}
 		if (diff.superChanged) {
+			if (sb.length() > 0) {
+				sb.append("; ");
+			}
 			sb.append("superclass ").append(diff.oldClass == null ? "?" : diff.oldClass.superName)
 				.append(" -> ").append(diff.newClass == null ? "?" : diff.newClass.superName);
 		}
@@ -390,6 +401,8 @@ public final class ClassDiffUtil {
 		public       boolean      hierarchyChanged = false;
 		/** 父类是否变化（JBR/DCEVM 也不放行，必须重启） */
 		public       boolean      superChanged     = false;
+		/** 类种类是否翻转（class/interface/enum/record/annotation）；任何模式都必须拒绝。 */
+		public       boolean      kindChanged      = false;
 		/** 新增的接口内部名（父类未变时，接口增删是可判定的子集） */
 		public final List<String> addedInterfaces  = new ArrayList<>();
 		/** 删除的接口内部名 */
@@ -418,6 +431,7 @@ public final class ClassDiffUtil {
 			addedRecordComponents.clear();
 			hierarchyChanged = false;
 			superChanged = false;
+			kindChanged = false;
 			addedInterfaces.clear();
 			removedInterfaces.clear();
 			errors.clear();
@@ -482,6 +496,17 @@ public final class ClassDiffUtil {
 			d.hierarchyChanged = true;
 			d.superChanged = true;
 			d.errors.add("! CRITICAL: Superclass changed: " + oldC.superName + " -> " + newC.superName);
+		}
+
+		// 类种类翻转（class <-> interface / enum / record / annotation）：父类和接口列表可能都不变，
+		// 但 JVM 的实例布局/分派表完全不同，重定义后会以 IncompatibleClassChangeError 崩溃。
+		// 这不是增强模式能覆盖的"接口增删"，必须无条件拒绝。
+		int kindMask = Opcodes.ACC_INTERFACE | Opcodes.ACC_ENUM | Opcodes.ACC_RECORD | Opcodes.ACC_ANNOTATION;
+		if ((oldC.access & kindMask) != (newC.access & kindMask)) {
+			d.hierarchyChanged = true;
+			d.kindChanged = true;
+			d.errors.add("! CRITICAL: Class kind changed: access 0x" + Integer.toHexString(oldC.access)
+			             + " -> 0x" + Integer.toHexString(newC.access));
 		}
 
 		// 检查接口变更

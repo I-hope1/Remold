@@ -535,7 +535,15 @@ final class BatchHotswapExecutor {
 		// 对齐可能把嵌套匿名类改名到顶层 NestHost 字节里并不存在的槽位（Outer$2$1 -> Outer$1$1）。
 		// 每个宿主组只改写自己的即时包围类，顶层 NestHost 的 NestMembers 因而不含改名后的成员，
 		// 存活实例一旦访问 nest-private 成员就抛 IllegalAccessError。这里按顶层 NestHost 做一次并集。
-		refreshTopLevelNestMembers(newBatchBytes, allOrphanClasses, dot -> getRuntimeBytecode(dot));
+		// BUG-18：并集之外还要剪掉本批改名掉的旧磁盘名，否则 getNestMembers() 会尝试加载不存在的类。
+		Set<String> renamedAwayInternal = new HashSet<>();
+		for (Map.Entry<String, String> rename : targetToRawName.entrySet()) {
+			if (!rename.getKey().equals(rename.getValue())) {
+				renamedAwayInternal.add(Names.internal(rename.getValue()));
+			}
+		}
+		refreshTopLevelNestMembers(newBatchBytes, allOrphanClasses, dot -> getRuntimeBytecode(dot),
+		                           renamedAwayInternal);
 
 		// 全批宿主对齐完成后再汇总搬移读数：逐宿主上报会让跨嵌套宿主的搬移退化成 [ANON-ORPHAN]。
 		reportAnonMoves(anonMoveHosts);
@@ -1065,7 +1073,8 @@ final class BatchHotswapExecutor {
 		// 新增字段写了初值、切片却提取不到（Kotlin vararg 集合工厂 / ?: / if / when）：
 		// 重定义照常生效而补丁缺失，存量实例上这些字段停在类型零值 —— Kotlin 的非空 val 会因此
 		// 静默变成 null。安全优先：整类移出本批并点名，提示重启，绝不产出"只补一半"的结果。
-		dropUnexpressibleInitClasses(definitions, newBatchBytes, classToPath, transactions, skips, diffByHost);
+		dropUnexpressibleInitClasses(definitions, newBatchBytes, classToPath, transactions, skips, diffByHost,
+		                             retryCandidates);
 		// 兜底：任何**已经拿到跳过裁决**的类都不许再进 redefine。级联失效发生在批次里多处（拒绝门、对齐失败、
 		// 匿名类族连坐），逐处摘不够——探针实测过"宿主被踢出、匿名类仍单独换上新体"这种半生效。
 		pruneSkippedDefinitions(definitions, skips);
@@ -1508,6 +1517,20 @@ final class BatchHotswapExecutor {
 	/** 本轮 {@code @OnReload} 已经跑过的实现键：{@code internalOwner#name#desc}。 */
 	private static final Set<String> RELOAD_INVOKED = ConcurrentHashMap.newKeySet();
 
+	/**
+	 * 本轮"某个实例的某个实例方法"已经跑过 {@code @OnReload}。用 {@link IdentityHashMap} 按对象
+	 * 身份去重：父类与子类同批重定义时，{@code getInstances(Parent)} 也会返回 {@code Child} 实例，
+	 * 父类那趟虚拟分派已经执行过子类覆写；子类再跑一遍就是同一实例同一回调被执行两次。
+	 */
+	private static final Map<Object, Set<String>> RELOAD_INVOKED_INSTANCE =
+		Collections.synchronizedMap(new IdentityHashMap<>());
+
+	/** 测试用：清空本轮 @OnReload 去重状态（正常入口 {@link #processAnnotations} 会自行清空）。 */
+	static void resetReloadInvocationStateForTest() {
+		RELOAD_INVOKED.clear();
+		RELOAD_INVOKED_INSTANCE.clear();
+	}
+
 	private static final byte[] ON_RELOAD_DESC_BYTES =
 		"Lremold/annotation/OnReload;".getBytes(StandardCharsets.US_ASCII);
 
@@ -1523,16 +1546,35 @@ final class BatchHotswapExecutor {
 		// 实例方法两种身份带着 @OnReload 出现，按类派发就会执行两次；集合的键是**实现**而不是入口，
 		// 于是转发器与它的目标共用同一个键，谁先跑谁生效。
 		RELOAD_INVOKED.clear();
+		RELOAD_INVOKED_INSTANCE.clear();
 		for (ClassDefinition def : definitions) {
 			Class<?> clazz = def.getDefinitionClass();
 			if (clazz == null) continue;
 			byte[] bytes = def.getDefinitionClassFile();
-			// Skip getDeclaredMethods() + runtime annotation parsing when the class bytes have no @OnReload descriptor.
-			if (bytes != null && !AnnotationTransformer.containsAscii(bytes, ON_RELOAD_DESC_BYTES)) {
+			// Skip getDeclaredMethods() + runtime annotation parsing when neither the class bytes nor any
+			// superclass carries an @OnReload descriptor. An inherited (not redeclared) @OnReload lives only
+			// on the superclass, so the byte-local check alone would silently drop the callback.
+			if (bytes != null && !AnnotationTransformer.containsAscii(bytes, ON_RELOAD_DESC_BYTES)
+			    && !hasOnReloadInHierarchy(clazz)) {
 				continue;
 			}
 			postToMain(() -> processAnnotationsInternal(clazz));
 		}
+	}
+
+	/** 子类字节里没有 {@code @OnReload} 时，沿父类链查一次是否存在可继承的回调。 */
+	private static boolean hasOnReloadInHierarchy(Class<?> clazz) {
+		for (Class<?> c = clazz == null ? null : clazz.getSuperclass(); c != null && c != Object.class;
+		     c = c.getSuperclass()) {
+			try {
+				for (Method m : c.getDeclaredMethods()) {
+					if (m.isAnnotationPresent(OnReload.class)) return true;
+				}
+			} catch (Throwable ignored) {
+				// 取不到就当作"没有"，由具体类自身的字节判断兜底；不会因此误执行回调。
+			}
+		}
+		return false;
 	}
 
 	/** 一个方法的"实现"键：{@code owner#name#desc}（owner 用内部名，避免点/斜杠两种写法分裂）。 */
@@ -1541,6 +1583,25 @@ final class BatchHotswapExecutor {
 		// 直接用 ASM 的 Type.getMethodDescriptor 会被遮蔽。
 		String desc = MethodType.methodType(m.getReturnType(), m.getParameterTypes()).toMethodDescriptorString();
 		return Names.internal(owner.getName()) + "#" + m.getName() + "#" + desc;
+	}
+
+	/** 跨类的实例回调键：{@code name+desc}。父类/子类同名覆写共用它，用于"同一实例只跑一次"。 */
+	private static String reloadSignature(Method m) {
+		return m.getName() + MethodType.methodType(m.getReturnType(), m.getParameterTypes())
+			.toMethodDescriptorString();
+	}
+
+	/**
+	 * 标记"该实例的该签名回调本轮已执行"。返回 {@code false} 表示父类那趟的虚拟分派已经跑到过它。
+	 * 用对象身份（{@link IdentityHashMap}），不能用 equals/hashCode。
+	 */
+	private static boolean markInstanceReloadInvoked(Object instance, Method m) {
+		String signature = reloadSignature(m);
+		synchronized (RELOAD_INVOKED_INSTANCE) {
+			return RELOAD_INVOKED_INSTANCE
+				.computeIfAbsent(instance, ignored -> new LinkedHashSet<>())
+				.add(signature);
+		}
 	}
 
 	/**
@@ -1597,8 +1658,14 @@ final class BatchHotswapExecutor {
 		if (clazz == null) return;
 		List<Method> staticMethods = new ArrayList<>(2);
 		List<Method> instanceMethods = new ArrayList<>(2);
-		for (Method m : clazz.getDeclaredMethods()) {
-			if (m.isAnnotationPresent(OnReload.class)) {
+		// BUG-17：只扫 getDeclaredMethods() 会漏掉"子类没有重新声明、继承自父类"的 @OnReload。
+		// 沿父类链向上收集，用 name+desc 去重：子类覆写优先，同一签名只保留最近的一次声明。
+		Set<String> declaredSignatures = new HashSet<>();
+		for (Class<?> c = clazz; c != null && c != Object.class; c = c.getSuperclass()) {
+			for (Method m : c.getDeclaredMethods()) {
+				if (!m.isAnnotationPresent(OnReload.class)) continue;
+				String signature = reloadSignature(m);
+				if (!declaredSignatures.add(signature)) continue;
 				m.setAccessible(true);
 				if (Modifier.isStatic(m.getModifiers())) {
 					staticMethods.add(m);
@@ -1611,6 +1678,13 @@ final class BatchHotswapExecutor {
 		info("[Reload] Found @OnReload on " + clazz);
 
 		for (Method m : staticMethods) {
+			// BUG-15：不要对尚未初始化的类触发静态 @OnReload —— invoke(null) 会提前跑 <clinit>，
+			// 把新字段的初始化时机整体打乱（甚至与正在进行的初始化竞争）。
+			if (!InitFix.isInitialized(m.getDeclaringClass())) {
+				if (DEBUG) log("[Reload] Skipping static @OnReload " + m.getName() + " on " + clazz.getName()
+				               + ": declaring class " + m.getDeclaringClass().getName() + " is not initialized yet");
+				continue;
+			}
 			// @JvmStatic 转发器：方法体只是"取单例/伴生对象 → 调同名同描述符的方法"。它的目标才是实现，
 			// 两边共用一个实现键，因此只执行一次（见 RELOAD_INVOKED 的注释）。
 			String forwardKey = forwarderTargetKey(clazz, m);
@@ -1690,6 +1764,7 @@ final class BatchHotswapExecutor {
 					               + " on " + clazz.getName() + ": already ran this round");
 				} else {
 					for (Object obj : instances) {
+						if (!markInstanceReloadInvoked(obj, singleMethod)) continue;
 						invokeReloadMethod(obj, singleMethod, singleHandle);
 					}
 				}
@@ -1702,6 +1777,7 @@ final class BatchHotswapExecutor {
 						continue;
 					}
 					for (Object obj : instances) {
+						if (!markInstanceReloadInvoked(obj, m)) continue;
 						invokeReloadMethod(obj, m, instanceHandles[i]);
 					}
 				}
@@ -2024,6 +2100,21 @@ final class BatchHotswapExecutor {
 	static void refreshTopLevelNestMembers(Map<String, byte[]> newBatchBytes,
 	                                       Set<String> orphanDotNames,
 	                                       Function<String, byte[]> oldResolver) {
+		refreshTopLevelNestMembers(newBatchBytes, orphanDotNames, oldResolver, null);
+	}
+
+	/**
+	 * 同上，额外接收本批被改名掉的原始内部名集合（{@code renamedAwayInternal}）。
+	 *
+	 * <p>编译产物里的 {@code NestMembers} 仍列着重命名前的旧名字（如 {@code $3$2/$3$1}）。
+	 * 只做并集会把这些已不存在的类留在 {@code NestMembers} 里，{@code Class.getNestMembers()}
+	 * 随后会尝试加载不存在的类。凡是"被本批改名掉、既不在新批次也不在孤儿集合、且当前未加载"
+	 * 的旧成员一律剪掉。</p>
+	 */
+	static void refreshTopLevelNestMembers(Map<String, byte[]> newBatchBytes,
+	                                       Set<String> orphanDotNames,
+	                                       Function<String, byte[]> oldResolver,
+	                                       Set<String> renamedAwayInternal) {
 		if (newBatchBytes == null || newBatchBytes.isEmpty()) return;
 		Map<String, Set<String>> membersByHost = new LinkedHashMap<>();
 		for (Map.Entry<String, byte[]> entry : newBatchBytes.entrySet()) {
@@ -2047,7 +2138,7 @@ final class BatchHotswapExecutor {
 			String hostDot = Names.external(entry.getKey());
 			byte[] hostBytes = newBatchBytes.get(hostDot);
 			if (hostBytes == null) continue;
-			byte[] updated = unionNestMembers(hostBytes, entry.getValue());
+			byte[] updated = unionNestMembers(hostBytes, entry.getValue(), renamedAwayInternal);
 			if (updated != hostBytes) newBatchBytes.put(hostDot, updated);
 		}
 	}
@@ -2068,8 +2159,11 @@ final class BatchHotswapExecutor {
 		return host[0];
 	}
 
-	private static byte[] unionNestMembers(byte[] hostBytes, Set<String> requiredInternalNames) {
-		if (hostBytes == null || requiredInternalNames == null || requiredInternalNames.isEmpty()) {
+	private static byte[] unionNestMembers(byte[] hostBytes, Set<String> requiredInternalNames,
+	                                       Set<String> renamedAwayInternal) {
+		Set<String> required = requiredInternalNames == null ? Set.of() : requiredInternalNames;
+		boolean mayPrune = renamedAwayInternal != null && !renamedAwayInternal.isEmpty();
+		if (hostBytes == null || (required.isEmpty() && !mayPrune)) {
 			return hostBytes;
 		}
 		ClassNode host = new ClassNode();
@@ -2079,9 +2173,23 @@ final class BatchHotswapExecutor {
 			return hostBytes;
 		}
 		if (host.nestMembers == null) host.nestMembers = new ArrayList<>();
-		Set<String> present = new HashSet<>(host.nestMembers);
 		boolean changed = false;
-		for (String member : requiredInternalNames) {
+		if (mayPrune) {
+			// 剪掉"被本批改名掉、但又不在新批次/孤儿集合、且当前未加载"的旧磁盘名。
+			// required 已包含新批次与孤儿集合，因此 required.contains 足以覆盖那两个豁免。
+			Iterator<String> it = host.nestMembers.iterator();
+			while (it.hasNext()) {
+				String member = it.next();
+				if (member == null) { it.remove(); changed = true; continue; }
+				if (required.contains(member)) continue;
+				if (!renamedAwayInternal.contains(member)) continue;
+				if (loadedClassesMap.containsKey(Names.external(member))) continue;
+				it.remove();
+				changed = true;
+			}
+		}
+		Set<String> present = new HashSet<>(host.nestMembers);
+		for (String member : required) {
 			if (present.add(member)) {
 				host.nestMembers.add(member);
 				changed = true;
@@ -2253,7 +2361,8 @@ final class BatchHotswapExecutor {
 	                                                Map<String, Path> classToPath,
 	                                                Map<String, AlignmentTransaction> transactions,
 	                                                RoundSkips skips,
-	                                                Map<Class<?>, ClassDiffUtil.ClassDiff> diffByHost) {
+	                                                Map<Class<?>, ClassDiffUtil.ClassDiff> diffByHost,
+	                                                Map<String, Path> retryCandidates) {
 		if (definitions.isEmpty() || diffByHost.isEmpty()) return;
 		List<ClassDefinition> kept = new ArrayList<>(definitions.size());
 		Set<String> droppedHosts = new LinkedHashSet<>();
@@ -2281,6 +2390,8 @@ final class BatchHotswapExecutor {
 			AlignmentTransaction tx = transactions.remove(hostName);
 			if (tx != null) tx.rollback(true);
 			dropBatchClass(newBatchBytes, classToPath, hostName);
+			// BUG-16：这类失败不会因重试而消失（需要重启），必须从回队表移除，否则每次无关热更都会重试。
+			pruneRetryCandidates(retryCandidates, hostName);
 			// 只丢暂存补丁：这个类根本没进 redefine，记成"redefine failed"债务是误导。
 			InitFix.discardPending(host);
 		}
@@ -2317,6 +2428,7 @@ final class BatchHotswapExecutor {
 				if (tx != null) tx.rollback(true);
 				dropBatchClass(newBatchBytes, classToPath, hostName);
 				droppedHosts.add(hostName);
+				pruneRetryCandidates(retryCandidates, hostName);
 				InitFix.discardPending(host);
 				continue;
 			}
@@ -2325,7 +2437,7 @@ final class BatchHotswapExecutor {
 		// 被踢宿主的匿名类族：它们的构造器/方法签名依赖宿主的新形态，宿主不更新时它们也不能单独更新。
 		// 注意只对真正被踢出的宿主级联，绝不把存活宿主误放进 droppedHosts。
 		for (String dropped : droppedHosts) {
-			dropFamily(survivors, newBatchBytes, classToPath, skips, dropped);
+			dropFamily(survivors, newBatchBytes, classToPath, skips, dropped, retryCandidates);
 		}
 		definitions.clear();
 		definitions.addAll(survivors);
@@ -2344,7 +2456,8 @@ final class BatchHotswapExecutor {
 
 	/** 把 {@code host} 名下的匿名类族（{@code host$...}）一起移出本批，并记录原因。 */
 	private static void dropFamily(List<ClassDefinition> definitions, Map<String, byte[]> newBatchBytes,
-	                               Map<String, Path> classToPath, RoundSkips skips, String hostName) {
+	                               Map<String, Path> classToPath, RoundSkips skips, String hostName,
+	                               Map<String, Path> retryCandidates) {
 		String prefix = hostName + "$";
 		Set<String> family = new LinkedHashSet<>();
 		for (String key : new ArrayList<>(newBatchBytes.keySet())) {
@@ -2363,6 +2476,20 @@ final class BatchHotswapExecutor {
 				"restart to adopt this class"));
 			dropBatchClass(newBatchBytes, classToPath, dot);
 			definitions.removeIf(def -> def.getDefinitionClass().getName().equals(dot));
+			// BUG-16：级联移出的族同样不会因重试而成功，必须从回队表移除。
+			pruneRetryCandidates(retryCandidates, dot);
+		}
+	}
+
+	/**
+	 * 从失败回队表移除"重试也不会成功"的类（门禁拒绝、级联移出、需要重启）。
+	 *
+	 * <p>只删指定名字，绝不整体清空：普通 redefine 失败仍要留在表里供下一次重试。</p>
+	 */
+	static void pruneRetryCandidates(Map<String, Path> retryCandidates, String... classNames) {
+		if (retryCandidates == null || classNames == null) return;
+		for (String name : classNames) {
+			if (name != null) retryCandidates.remove(name);
 		}
 	}
 

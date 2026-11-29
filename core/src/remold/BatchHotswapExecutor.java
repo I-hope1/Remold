@@ -184,42 +184,30 @@ final class BatchHotswapExecutor {
 		// 扫描层的每一条拒绝都必须可报告（C1）：读不出 / 解析不了的变更文件进台账并由 warn 点名，
 		// 绝不再 `catch (Throwable ignored)` 静默丢掉——静默丢掉的类与"这个文件没改过"无法区分。
 		ClassFileScan.Ledger scanLedger = (subject, verdict) -> skips.add(subject, verdict);
-		for (Path p : changedFiles) {
-			byte[] bc = ClassFileScan.read(p, scanLedger);
-			if (bc == null) continue;
-			String cn = ClassFileScan.className(p, bc, scanLedger);
-			if (cn == null) {
-				// 不并进 skippedCount：那个计数只统计"磁盘哈希没变"的类，含义是"本来就没改"。
-				// 读不出类名是"改了但读不了"，属于跳过，进台账由摘要点名。
-				continue;
-			}
-			try {
-				Path existingPath = classToPath.get(cn);
-				if (existingPath != null) {
-					try {
-						FileTime curTime = Files.getLastModifiedTime(p);
-						FileTime oldTime = Files.getLastModifiedTime(existingPath);
-						if (curTime.compareTo(oldTime) <= 0) {
-							if (DEBUG) log("[TIMESTAMP-SKIP] Skipping older class file " + p + " for " + cn + " (existing " + existingPath + " is newer)");
-							continue;
-						}
-					} catch (Throwable t) {
-						// 时间戳读不到不该中断扫描（按"较新"处理），但必须说明，否则"谁更新"的判定无从复核。
-						ClassFileScan.warnOnly(String.valueOf(p), ClassFileScan.TIMESTAMP_UNKNOWN,
-							"could not compare modification time for " + cn + " (" + ClassFileScan.describe(t)
-							+ "), keeping the later file");
+		ClassFileScan.scan(changedFiles, scanLedger, (p, bc, cn) -> {
+			Path existingPath = classToPath.get(cn);
+			if (existingPath != null) {
+				try {
+					FileTime curTime = Files.getLastModifiedTime(p);
+					FileTime oldTime = Files.getLastModifiedTime(existingPath);
+					if (curTime.compareTo(oldTime) <= 0) {
+						if (DEBUG) log("[TIMESTAMP-SKIP] Skipping older class file " + p + " for " + cn + " (existing " + existingPath + " is newer)");
+						return;
 					}
+				} catch (Throwable t) {
+					// 时间戳读不到不该中断扫描（按"较新"处理），但必须说明，否则"谁更新"的判定无从复核。
+					ClassFileScan.warnOnly(String.valueOf(p), ClassFileScan.TIMESTAMP_UNKNOWN,
+						"could not compare modification time for " + cn + " (" + ClassFileScan.describe(t)
+						+ "), keeping the later file");
 				}
-				byte[] prevSource = getSourceBytecode(cn);
-				if (prevSource == null || !Arrays.equals(prevSource, bc)) changedRawNames.add(cn);
-				newBatchBytes.put(cn, bc);
-				classToPath.put(cn, p);
-				rawDiskHashes.put(cn, calculateHash(bc));
-				targetToRawName.put(cn, cn);
-			} catch (Throwable t) {
-				ClassFileScan.failed(p, t, scanLedger);
 			}
-		}
+			byte[] prevSource = getSourceBytecode(cn);
+			if (prevSource == null || !Arrays.equals(prevSource, bc)) changedRawNames.add(cn);
+			newBatchBytes.put(cn, bc);
+			classToPath.put(cn, p);
+			rawDiskHashes.put(cn, calculateHash(bc));
+			targetToRawName.put(cn, cn);
+		});
 
 		// 批次匿名类按**类自身**归属分组：一个类只归一个宿主。不能拿"宿主前缀"去过滤整个批次——
 		// 那会让某个宿主的对齐周期看到并移走别的宿主的类（跨宿主误归属 / 误移出）。

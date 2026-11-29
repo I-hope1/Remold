@@ -37,6 +37,11 @@ public final class ClassFileScan {
 	/** Recompiling is the only action that can make the same path loadable again. */
 	public static final String ACTION = "recompile it and hot-swap again";
 
+	/** Receives every file that survived the scan: it was read and its class name was parsed. */
+	public interface ClassSink {
+		void accept(Path file, byte[] bytes, String className);
+	}
+
 	/** The round's skip ledger sink: production passes the batch ledger, tests pass a collector. */
 	public interface Ledger {
 		/** @param subject file path (the scan layer has no class name yet) */
@@ -47,6 +52,28 @@ public final class ClassFileScan {
 	private static final int MAX_DETAIL = 200;
 
 	private ClassFileScan() {
+	}
+
+	/**
+	 * Scans the round's changed files: reads and parses each one, reports every rejection, and hands the
+	 * survivors to {@code sink}. One bad file never aborts the scan and never reaches the sink.
+	 *
+	 * <p>This is the whole scan-layer contract in one call (read -&gt; parse -&gt; report or hand on), so a test can
+	 * pin "a malformed payload is reported and NOT handed to later stages" without an agent JVM.</p>
+	 */
+	public static void scan(Iterable<Path> changedFiles, Ledger ledger, ClassSink sink) {
+		if (changedFiles == null || sink == null) return;
+		for (Path file : changedFiles) {
+			byte[] bytes = read(file, ledger);
+			if (bytes == null) continue;
+			String name = className(file, bytes, ledger);
+			if (name == null) continue;
+			try {
+				sink.accept(file, bytes, name);
+			} catch (Throwable t) {
+				failed(file, t, ledger);
+			}
+		}
 	}
 
 	/** Reads one changed file; a read failure is reported as {@link #UNREADABLE} and yields {@code null}. */

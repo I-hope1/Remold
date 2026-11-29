@@ -1,5 +1,7 @@
 # 战报 · 战役 battle-20261129154453-fa8d
 
+> **文档类型**：审计记录（战役实证战报；全局实现状态以 [docs/status.md](../status.md) 为准）
+
 > 生成时间 2026-11-29T16:29:41.380Z · 阶段 reported-gaps · 基线 feat/adversarial-hardening-3@6c5448725b00 · 证据 53 条（已作废 1）
 
 ## 1. 目标

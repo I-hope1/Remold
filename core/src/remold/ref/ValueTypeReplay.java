@@ -1208,6 +1208,21 @@ public final class ValueTypeReplay {
 		return newFound && ctorFound;
 	}
 
+	/**
+	 * All non-static, non-synthetic fields the data class declares. kotlinc's generated
+	 * {@code equals}/{@code hashCode} read every one of them; a hand-written override that skips a
+	 * component (e.g. {@code equals} comparing only {@code id}) must not be accepted as generated.
+	 */
+	private static Set<String> declaredInstanceFieldNames(ClassNode type) {
+		Set<String> names = new LinkedHashSet<>();
+		for (FieldNode field : type.fields) {
+			if ((field.access & Opcodes.ACC_STATIC) != 0) continue;
+			if ((field.access & Opcodes.ACC_SYNTHETIC) != 0) continue;
+			names.add(field.name);
+		}
+		return names;
+	}
+
 	private static boolean looksLikeKotlinEquals(ClassNode type, MethodNode method) {
 		List<AbstractInsnNode> nodes = realInstructions(method);
 		if (nodes.size() < 10) return false;
@@ -1229,6 +1244,7 @@ public final class ValueTypeReplay {
 		boolean castFound = false;
 		boolean storeFound = false;
 		boolean getFieldFound = false;
+		Set<String> readFields = new LinkedHashSet<>();
 		for (AbstractInsnNode insn : nodes) {
 			int opcode = insn.getOpcode();
 			if (insn instanceof TypeInsnNode cast && opcode == Opcodes.CHECKCAST) {
@@ -1243,6 +1259,7 @@ public final class ValueTypeReplay {
 			if (insn instanceof FieldInsnNode field) {
 				if (opcode != Opcodes.GETFIELD || !field.owner.equals(type.name)) return false;
 				getFieldFound = true;
+				readFields.add(field.name);
 				continue;
 			}
 			if (insn instanceof MethodInsnNode call) {
@@ -1253,7 +1270,8 @@ public final class ValueTypeReplay {
 			if (isAllowedKotlinEqualsOpcode(opcode)) continue;
 			return false;
 		}
-		return castFound && storeFound && getFieldFound;
+		return castFound && storeFound && getFieldFound
+		       && readFields.containsAll(declaredInstanceFieldNames(type));
 	}
 
 	/**
@@ -1283,11 +1301,13 @@ public final class ValueTypeReplay {
 		if (!isVarLoad(nodes.get(0), 0)) return false;
 		if (nodes.get(nodes.size() - 1).getOpcode() != Opcodes.IRETURN) return false;
 		boolean getFieldFound = false;
+		Set<String> readFields = new LinkedHashSet<>();
 		for (AbstractInsnNode insn : nodes) {
 			int opcode = insn.getOpcode();
 			if (insn instanceof FieldInsnNode field) {
 				if (opcode != Opcodes.GETFIELD || !field.owner.equals(type.name)) return false;
 				getFieldFound = true;
+				readFields.add(field.name);
 				continue;
 			}
 			if (insn instanceof MethodInsnNode call) {
@@ -1306,7 +1326,7 @@ public final class ValueTypeReplay {
 			if (isAllowedKotlinHashOpcode(opcode)) continue;
 			return false;
 		}
-		return getFieldFound;
+		return getFieldFound && readFields.containsAll(declaredInstanceFieldNames(type));
 	}
 
 	private static boolean isKotlinHashCall(MethodInsnNode call) {

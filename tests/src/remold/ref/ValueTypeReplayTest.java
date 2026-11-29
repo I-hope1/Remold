@@ -283,6 +283,26 @@ class ValueTypeReplayTest {
 	}
 
 	@Test
+	void kotlinDataClassWithPartialEqualsIsRejected() {
+		// Regression (BUG-08): a hand-written equals comparing only a subset of the components
+		// still passes the kotlinc prologue shape. It must not be mistaken for the generated method.
+		String stub = "package kx;\nclass Partial { Partial(int id, String payload) {} }\n";
+		String hostV1 = "package kx;\nclass Host { final Partial v = new Partial(1, \"a\"); }\n";
+		String hostV2 = "package kx;\nclass Host { final Partial v = new Partial(1, \"b\"); }\n";
+		Map<String, byte[]> v1 = compile(Map.of("kx/Partial.java", stub, "kx/Host.java", hostV1));
+		Map<String, byte[]> v2 = compile(Map.of("kx/Partial.java", stub, "kx/Host.java", hostV2));
+		byte[] partial = kotlinPartialEqualsDataClass();
+
+		ClassDiff diff = ClassDiffUtil.diff(v1.get("kx/Host"), v2.get("kx/Host"));
+		ValueTypeReplay.Plan plan = ValueTypeReplay.plan(diff,
+			name -> "kx/Partial".equals(name) ? partial : v2.get(name), name -> false, false);
+
+		assertEquals(ValueTypeReplay.Reason.EQ_CUSTOM, plan.rejected().get("v"),
+			"a partial custom equals must be rejected; detail=" + plan.details().get("v"));
+		assertTrue(plan.fields().isEmpty());
+	}
+
+	@Test
 	void compositeComponentIsRejected() {
 		String dep = "package fx;\nclass Dep {}\n";
 		String vec = "package fx;\npublic record Vec(Dep d) {\n  public Vec(int x) { this(new Dep()); }\n}\n";
@@ -1091,6 +1111,121 @@ class ValueTypeReplayTest {
 		mv.visitInsn(Opcodes.IRETURN);
 		mv.visitMaxs(0, 0);
 		mv.visitEnd();
+	}
+
+	/**
+	 * Synthetic Kotlin data class whose hand-written {@code equals} follows the kotlinc prologue but
+	 * compares only {@code id}, silently ignoring {@code payload}. {@code hashCode} still reads both
+	 * fields, isolating the equals completeness gate.
+	 */
+	private static byte[] kotlinPartialEqualsDataClass() {
+		String name = "kx/Partial";
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL | Opcodes.ACC_SUPER, name, null,
+			"java/lang/Object", null);
+		AnnotationVisitor metadata = cw.visitAnnotation("Lkotlin/Metadata;", true);
+		metadata.visit("k", 1);
+		metadata.visitEnd();
+		int access = Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL;
+		cw.visitField(access, "id", "I", null, null).visitEnd();
+		cw.visitField(access, "payload", "Ljava/lang/String;", null, null).visitEnd();
+
+		MethodVisitor ctor = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "(ILjava/lang/String;)V", null, null);
+		ctor.visitCode();
+		ctor.visitVarInsn(Opcodes.ALOAD, 0);
+		ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+		ctor.visitVarInsn(Opcodes.ALOAD, 0);
+		ctor.visitVarInsn(Opcodes.ILOAD, 1);
+		ctor.visitFieldInsn(Opcodes.PUTFIELD, name, "id", "I");
+		ctor.visitVarInsn(Opcodes.ALOAD, 0);
+		ctor.visitVarInsn(Opcodes.ALOAD, 2);
+		ctor.visitFieldInsn(Opcodes.PUTFIELD, name, "payload", "Ljava/lang/String;");
+		ctor.visitInsn(Opcodes.RETURN);
+		ctor.visitMaxs(0, 0);
+		ctor.visitEnd();
+
+		MethodVisitor component1 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, "component1", "()I", null, null);
+		component1.visitCode();
+		component1.visitVarInsn(Opcodes.ALOAD, 0);
+		component1.visitFieldInsn(Opcodes.GETFIELD, name, "id", "I");
+		component1.visitInsn(Opcodes.IRETURN);
+		component1.visitMaxs(0, 0);
+		component1.visitEnd();
+
+		MethodVisitor component2 = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, "component2",
+			"()Ljava/lang/String;", null, null);
+		component2.visitCode();
+		component2.visitVarInsn(Opcodes.ALOAD, 0);
+		component2.visitFieldInsn(Opcodes.GETFIELD, name, "payload", "Ljava/lang/String;");
+		component2.visitInsn(Opcodes.ARETURN);
+		component2.visitMaxs(0, 0);
+		component2.visitEnd();
+
+		MethodVisitor copy = cw.visitMethod(Opcodes.ACC_PUBLIC, "copy",
+			"(ILjava/lang/String;)L" + name + ";", null, null);
+		copy.visitCode();
+		copy.visitTypeInsn(Opcodes.NEW, name);
+		copy.visitInsn(Opcodes.DUP);
+		copy.visitVarInsn(Opcodes.ILOAD, 1);
+		copy.visitVarInsn(Opcodes.ALOAD, 2);
+		copy.visitMethodInsn(Opcodes.INVOKESPECIAL, name, "<init>", "(ILjava/lang/String;)V", false);
+		copy.visitInsn(Opcodes.ARETURN);
+		copy.visitMaxs(0, 0);
+		copy.visitEnd();
+
+		MethodVisitor equals = cw.visitMethod(Opcodes.ACC_PUBLIC, "equals", "(Ljava/lang/Object;)Z", null, null);
+		equals.visitCode();
+		Label notSame = new Label();
+		Label isType = new Label();
+		Label allEqual = new Label();
+		equals.visitVarInsn(Opcodes.ALOAD, 0);
+		equals.visitVarInsn(Opcodes.ALOAD, 1);
+		equals.visitJumpInsn(Opcodes.IF_ACMPNE, notSame);
+		equals.visitInsn(Opcodes.ICONST_1);
+		equals.visitInsn(Opcodes.IRETURN);
+		equals.visitLabel(notSame);
+		equals.visitVarInsn(Opcodes.ALOAD, 1);
+		equals.visitTypeInsn(Opcodes.INSTANCEOF, name);
+		equals.visitJumpInsn(Opcodes.IFNE, isType);
+		equals.visitInsn(Opcodes.ICONST_0);
+		equals.visitInsn(Opcodes.IRETURN);
+		equals.visitLabel(isType);
+		equals.visitVarInsn(Opcodes.ALOAD, 1);
+		equals.visitTypeInsn(Opcodes.CHECKCAST, name);
+		equals.visitVarInsn(Opcodes.ASTORE, 2);
+		equals.visitVarInsn(Opcodes.ALOAD, 0);
+		equals.visitFieldInsn(Opcodes.GETFIELD, name, "id", "I");
+		equals.visitVarInsn(Opcodes.ALOAD, 2);
+		equals.visitFieldInsn(Opcodes.GETFIELD, name, "id", "I");
+		equals.visitJumpInsn(Opcodes.IF_ICMPEQ, allEqual);
+		equals.visitInsn(Opcodes.ICONST_0);
+		equals.visitInsn(Opcodes.IRETURN);
+		equals.visitLabel(allEqual);
+		equals.visitInsn(Opcodes.ICONST_1);
+		equals.visitInsn(Opcodes.IRETURN);
+		equals.visitMaxs(0, 0);
+		equals.visitEnd();
+
+		MethodVisitor hash = cw.visitMethod(Opcodes.ACC_PUBLIC, "hashCode", "()I", null, null);
+		hash.visitCode();
+		hash.visitVarInsn(Opcodes.ALOAD, 0);
+		hash.visitFieldInsn(Opcodes.GETFIELD, name, "id", "I");
+		hash.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Integer", "hashCode", "(I)I", false);
+		hash.visitVarInsn(Opcodes.ISTORE, 1);
+		hash.visitVarInsn(Opcodes.ILOAD, 1);
+		hash.visitIntInsn(Opcodes.BIPUSH, 31);
+		hash.visitInsn(Opcodes.IMUL);
+		hash.visitVarInsn(Opcodes.ALOAD, 0);
+		hash.visitFieldInsn(Opcodes.GETFIELD, name, "payload", "Ljava/lang/String;");
+		hash.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/String", "hashCode", "()I", false);
+		hash.visitInsn(Opcodes.IADD);
+		hash.visitVarInsn(Opcodes.ISTORE, 1);
+		hash.visitVarInsn(Opcodes.ILOAD, 1);
+		hash.visitInsn(Opcodes.IRETURN);
+		hash.visitMaxs(0, 0);
+		hash.visitEnd();
+		cw.visitEnd();
+		return cw.toByteArray();
 	}
 
 	/**

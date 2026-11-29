@@ -76,6 +76,21 @@ bash tests/adversarial/runtimecache/build.sh                        # 只编译
 `proxy-control-noop` / `lambda-control-noop`——去触发与换无关输入两类都齐（`*control-noop` 为去触发，
 `fields-control-unrelated` 为换无关输入；`classsig-detect` 内建成员级灵敏度对照）。
 
+### 4.1 反空转（B2）实测
+
+去触发与换无关输入两类对照都在 `run.sh` 的固定场景集里（不是注释里的声明）。另做一次**手工变异**证明
+断言真的咬得住：在 `/tmp` 的一次性副本里删掉 V2 追加的两个字段后重跑，`fields-declared` 立刻变红并
+点名唯一失败的断言——
+
+```
+CHECK FAIL getDeclaredFields() name/type set equals the V2 declaration
+  [expected=[a:int, b:java.lang.Object, c:long, d:java.lang.Object] actual=[a:int, b:java.lang.Object]]
+```
+
+同时 `methods-cache` / `enum-constants` 保持绿（变异只打在被测目标上）。`battle_mutation` 会拒绝改
+`tests/**` 下的路径（变异必须打在被测实现上），本批次按 BRIEF 声明 `require_mutation:false`：探针是
+纯新增的测试载体，不改产品代码，故以"内建负对照 + 一次性副本手工变异"作为反空转证据。
+
 ## 5. 关键读数（JBR 21.0.8 一次完整运行，逐字取自 `build/logs/all.log`）
 
 | 观测 | 读数 |

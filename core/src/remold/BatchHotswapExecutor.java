@@ -1306,11 +1306,14 @@ final class BatchHotswapExecutor {
 		// 只报不改判 —— 本行不参与任何 PASS/REJECT 判定，也不改变缓存驱逐范围。
 		reportMemberMetadataDrift(appliedForDrift, driftOldBytes);
 		// 陈旧反射视图：字段增/删/重排本身不算漂移（热更常态，不报噪音），只有运行时 getDeclaredFields()
-		// 仍停留在旧元数据时才点名。同样只报不改判。
+		// 仍停留在旧元数据时才点名。参照物必须是**真正送进 JVM 的字节**（`def.getDefinitionClassFile()`，
+		// 已含对齐/织入/InitFix 改写），而不是磁盘来源字节 —— 否则改写产生的合成成员会误报成"陈旧"。
+		// 同样只报不改判。
 		for (ClassDefinition def : successfulDefinitions) {
-			Class<?> clazz = def.getDefinitionClass();
-			byte[] applied = appliedForDrift.getOrDefault(clazz.getName(), def.getDefinitionClassFile());
-			for (String line : ReflectionCacheManager.describeStaleDeclaredFieldView(clazz, applied)) warn(line);
+			for (String line : ReflectionCacheManager
+				.describeStaleDeclaredFieldView(def.getDefinitionClass(), def.getDefinitionClassFile())) {
+				warn(line);
+			}
 		}
 		long evictStartNanos = PERF_LOG ? System.nanoTime() : 0L;
 		boolean schemaOrMetadataChanged = false;

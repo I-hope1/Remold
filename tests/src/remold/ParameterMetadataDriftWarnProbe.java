@@ -1,7 +1,6 @@
 package remold;
 
 import java.io.ByteArrayOutputStream;
-import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.lang.reflect.Field;
@@ -48,9 +47,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * <p>分两半，缺一不可：</p>
  * <ol>
- *   <li><b>JUnit 半（本文件的 {@code @Test}）</b>：直接对两版字节调
- *       {@link ReflectionCacheManager#detectMemberMetadataDrift} / {@link RemoldAgent#reportMemberMetadataDrift}，
- *       锁定"这类漂移能被点名"以及"无关变化不得误报"（去触发 + 换无关输入两类对照）。
+ *   <li><b>JUnit 半（本文件的 {@code @Test}）</b>：对两版字节调
+ *       {@link ReflectionCacheManager#detectMemberMetadataDrift} / {@link RemoldAgent#reportMemberMetadataDrift}
+ *       锁定类级泛型 {@code Signature} 能被点名；对"运行时视图 vs 已生效字节"调
+ *       {@link ReflectionCacheManager#describeStaleDeclaredFieldView} 锁定<b>陈旧视图</b>能被点名，
+ *       并配两组对照：去触发（同一份字节/一致视图 → 不报）与换无关输入（纯加字段的字节差异 → 不报）。
  *       随 {@code :tests:test} 跑，不需要 {@code -javaagent}、不需要 DCEVM。</li>
  *   <li><b>真实批次半（本文件的 {@code main}）</b>：起真实 {@code processChanges} 批次，证明检测在流水线里
  *       真的发出 {@code [SIG-DRIFT]} WARN；declared fields 场景还要在真实重定义后读

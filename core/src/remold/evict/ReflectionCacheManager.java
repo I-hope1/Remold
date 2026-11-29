@@ -272,9 +272,7 @@ public final class ReflectionCacheManager {
 		lines.add("[SIG-DRIFT] " + (className == null ? "?" : className)
 			+ ": reflection handles resolved BEFORE this redefine are UNSAFE —"
 			+ " treat their readings as unreliable and do not keep using them."
-			+ " Handles held by user code are not repaired."
-			+ " Physical field offsets may have moved; cached VarHandle/Unsafe/Atomic*FieldUpdater"
-			+ " offsets are not repaired either.");
+			+ " Handles held by user code are not repaired.");
 		return lines;
 	}
 
@@ -309,7 +307,13 @@ public final class ReflectionCacheManager {
 			return Collections.emptyList();
 		}
 		Map<String, String> runtime = new LinkedHashMap<>();
-		for (Field f : clazz.getDeclaredFields()) runtime.put(f.getName(), f.getType().getTypeName());
+		try {
+			for (Field f : clazz.getDeclaredFields()) runtime.put(f.getName(), f.getType().getTypeName());
+		} catch (Throwable t) {
+			// 反射读取失败同样不能打断热更：诊断路径 fail-open（不报），且不伪装成"已一致"。
+			if (RemoldAgent.DEBUG) RemoldAgent.log("[SIG-DRIFT] Cannot read the runtime field view: " + t);
+			return Collections.emptyList();
+		}
 		List<String> lines = new ArrayList<>();
 		String className = clazz.getName();
 		for (Map.Entry<String, String> e : declared.entrySet()) {

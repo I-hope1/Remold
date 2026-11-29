@@ -109,7 +109,21 @@ non-default value)`（`og.Slot` ×2、`og.Slot2` ×1），不可赋值那格命�
 - **可复现**：随机图形固定 `seed`（默认 20261129，`SEED=<n>` 覆盖，每个 JVM 打印 `OBS ... .seed`），
   `run.sh` 用同一 seed 跑两遍并比较 `identity.v1` 签名，要求逐字相同（A3）。
 
-## 5. 边界（未覆盖 / 不属本批次）
+## 5. 变异 / 守卫证据
+
+本批次只新增探针与文档、不改产品实现，因此 `require_mutation=false`（没有"修复"可回退）。真正需要证明的是
+**断言不会空转**，用两种手段落地：
+
+- **文案回归守卫的击杀**（唯一直接打在产品代码上的变异，自动恢复、不提交）：把退役文案
+  `"will be reset from the new constructor initializer"` 重新塞回 `core/src/remold/LayoutReinitLog.java`，
+  守卫按预期变红：`WORDING GATE FAILED: the retired claim ... is back in core/src|api/src (1 hit(s))`，
+  变异 `mut-20261129141305-7dc3` → **killed 1/1**。
+- **值 Oracle 的敏感性**：由本目录 12 个 `irrelevant`（换无关输入）与 `no-trigger`（去触发）对照承担——
+  12/12 去触发全红、12/12 换无关输入主断言不成立（`run.sh` 逐条判定，任一不满足即整轮失败）。
+  夹具层面的变异（改 `v2` 新初值让值断言变红）被 `battle_mutation` 拒绝（"变异必须打在被测实现上"），
+  故未作为击杀证据登记，改由上述对照覆盖同一目的。
+
+## 6. 边界（未覆盖 / 不属本批次）
 
 - 只跑 JBR 21.0.8（`/opt/idea/jbr`）；未覆盖 JBR 25、stock HotSpot（无增强重定义）、DCEVM 11。
 - 读者 JIT 陈旧值（`Reader` 被 C2 内联后的可见性）属批次 D 的运行时缓存域：本探针刻意用

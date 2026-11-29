@@ -1,7 +1,5 @@
 package remold.util;
 
-import remold.RemoldAgent;
-
 import java.nio.file.Files;
 import java.nio.file.Path;
 
@@ -16,9 +14,14 @@ import java.nio.file.Path;
  * the failure mode this class removes.</p>
  *
  * <p><b>Contract.</b> A file that cannot be read or parsed is <b>never dropped silently</b>: every rejection
- * (1) enters the round's skip ledger with a code and the root cause, and (2) is emitted as one English warn
- * line naming the file. Callers treat a {@code null} return as "not a class file for this round" and must not
- * feed the bytes to any later stage. Reporting never throws: a broken logger must not abort the scan.</p>
+ * (1) enters the round's skip ledger with a code and the root cause, and (2) is handed to the caller's
+ * {@link Warner} as one English line naming the file. Callers treat a {@code null} return as "not a class
+ * file for this round" and must not feed the bytes to any later stage. Reporting never throws: a broken
+ * logger must not abort the scan.</p>
+ *
+ * <p><b>Dependency direction.</b> This is a bottom-layer utility: it must not know about the agent. The log
+ * sink is injected ({@code Warner}) exactly like {@link Ledger} and {@link ClassSink}, so this package keeps
+ * no reverse dependency on the driver.</p>
  */
 public final class ClassFileScan {
 
@@ -48,8 +51,13 @@ public final class ClassFileScan {
 	/** The round's skip ledger sink: production passes the batch ledger, tests pass a collector. */
 	public interface Ledger {
 		/** @param subject file path (the scan layer has no class name yet) */
-		/** @param verdict {@code CODE: detail — action} */
+		/** @param verdict {@code CODE: detail - action} */
 		void add(String subject, String verdict);
+	}
+
+	/** Log sink for one rejection line; production passes the agent's warn channel. */
+	public interface Warner {
+		void warn(String message);
 	}
 
 	private static final int MAX_DETAIL = 200;
@@ -64,27 +72,27 @@ public final class ClassFileScan {
 	 * <p>This is the whole scan-layer contract in one call (read -&gt; parse -&gt; report or hand on), so a test can
 	 * pin "a malformed payload is reported and NOT handed to later stages" without an agent JVM.</p>
 	 */
-	public static void scan(Iterable<Path> changedFiles, Ledger ledger, ClassSink sink) {
+	public static void scan(Iterable<Path> changedFiles, Ledger ledger, Warner warner, ClassSink sink) {
 		if (changedFiles == null || sink == null) return;
 		for (Path file : changedFiles) {
-			byte[] bytes = read(file, ledger);
+			byte[] bytes = read(file, ledger, warner);
 			if (bytes == null) continue;
-			String name = className(file, bytes, ledger);
+			String name = className(file, bytes, ledger, warner);
 			if (name == null) continue;
 			try {
 				sink.accept(file, bytes, name);
 			} catch (Throwable t) {
-				failed(file, t, ledger);
+				failed(file, t, ledger, warner);
 			}
 		}
 	}
 
 	/** Reads one changed file; a read failure is reported as {@link #UNREADABLE} and yields {@code null}. */
-	public static byte[] read(Path file, Ledger ledger) {
+	public static byte[] read(Path file, Ledger ledger, Warner warner) {
 		try {
 			return Files.readAllBytes(file);
 		} catch (Throwable t) {
-			report(String.valueOf(file), UNREADABLE, describe(t), ledger);
+			report(String.valueOf(file), UNREADABLE, describe(t), ledger, warner);
 			return null;
 		}
 	}
@@ -94,40 +102,40 @@ public final class ClassFileScan {
 	 *
 	 * @return the binary name (dot separated), or {@code null} when the file was rejected and reported
 	 */
-	public static String className(Path file, byte[] bytes, Ledger ledger) {
+	public static String className(Path file, byte[] bytes, Ledger ledger, Warner warner) {
 		String subject = String.valueOf(file);
 		String name;
 		try {
 			name = Utils.getClassNameASM(bytes);
 		} catch (Throwable t) {
 			// 解析器抛出的越界/非法项：fail-closed，绝不把"没解析完"当成"没有这个文件"。
-			report(subject, MALFORMED, describe(t), ledger);
+			report(subject, MALFORMED, describe(t), ledger, warner);
 			return null;
 		}
 		if (name == null || name.isEmpty()) {
 			report(subject, NO_CLASS_NAME,
-			 "not a valid class file (magic, version or constant pool could not be read)", ledger);
+			 "not a valid class file (magic, version or constant pool could not be read)", ledger, warner);
 			return null;
 		}
 		return name;
 	}
 
 	/** Reports any other failure that aborts the per-file scan step. */
-	public static void failed(Path file, Throwable t, Ledger ledger) {
-		report(String.valueOf(file), MALFORMED, describe(t), ledger);
+	public static void failed(Path file, Throwable t, Ledger ledger, Warner warner) {
+		report(String.valueOf(file), MALFORMED, describe(t), ledger, warner);
 	}
 
 	/** Warn-only variant for scan sites that have no round ledger (jar / init-sync scans). */
-	public static void warnOnly(String subject, String code, String detail) {
-		emit(line(subject, code, detail));
+	public static void warnOnly(String subject, String code, String detail, Warner warner) {
+		emit(line(subject, code, detail), warner);
 	}
 
 	/** Emits the warn and records the ledger entry; both sides are unconditional by contract. */
-	public static void report(String subject, String code, String detail, Ledger ledger) {
-		emit(line(subject, code, detail));
+	public static void report(String subject, String code, String detail, Ledger ledger, Warner warner) {
+		emit(line(subject, code, detail), warner);
 		if (ledger != null) {
 			try {
-				ledger.add(subject, code + ": " + detail + " — " + ACTION);
+				ledger.add(subject, code + ": " + detail + " - " + ACTION);
 			} catch (Throwable ignored) {
 				// 台账是诊断用；它坏了也不能让扫描中断（warn 已在上一行发出，不会变成静默）。
 			}
@@ -145,12 +153,13 @@ public final class ClassFileScan {
 	}
 
 	private static String line(String subject, String code, String detail) {
-		return "[SCAN] " + code + " " + subject + ": " + detail + " — the file is skipped, " + ACTION;
+		return "[SCAN] " + code + " " + subject + ": " + detail + " - the file is skipped, " + ACTION;
 	}
 
-	private static void emit(String text) {
+	private static void emit(String text, Warner warner) {
+		if (warner == null) return;
 		try {
-			RemoldAgent.warn(text);
+			warner.warn(text);
 		} catch (Throwable ignored) {
 			// 日志实现不可用时不升级为扫描失败；调用方仍有台账与返回值两条判据。
 		}

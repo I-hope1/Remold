@@ -184,7 +184,8 @@ final class BatchHotswapExecutor {
 		// 扫描层的每一条拒绝都必须可报告（C1）：读不出 / 解析不了的变更文件进台账并由 warn 点名，
 		// 绝不再 `catch (Throwable ignored)` 静默丢掉——静默丢掉的类与"这个文件没改过"无法区分。
 		ClassFileScan.Ledger scanLedger = (subject, verdict) -> skips.add(subject, verdict);
-		ClassFileScan.scan(changedFiles, scanLedger, (p, bc, cn) -> {
+		ClassFileScan.Warner scanWarn = RemoldAgent::warn;
+		ClassFileScan.scan(changedFiles, scanLedger, scanWarn, (p, bc, cn) -> {
 			Path existingPath = classToPath.get(cn);
 			if (existingPath != null) {
 				try {
@@ -198,7 +199,7 @@ final class BatchHotswapExecutor {
 					// 时间戳读不到不该中断扫描（按"较新"处理），但必须说明，否则"谁更新"的判定无从复核。
 					ClassFileScan.warnOnly(String.valueOf(p), ClassFileScan.TIMESTAMP_UNKNOWN,
 						"could not compare modification time for " + cn + " (" + ClassFileScan.describe(t)
-						+ "), keeping the later file");
+						+ "), keeping the later file", scanWarn);
 				}
 			}
 			byte[] prevSource = getSourceBytecode(cn);

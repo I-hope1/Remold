@@ -79,7 +79,7 @@ final class AgentWatchCoordinator {
 						try {
 							if (!entry.isDirectory() && entry.getName().endsWith(".class")) {
 								byte[] diskBytes = zis.readAllBytes();
-								String cName     = ClassFileScan.className(Path.of(entry.getName()), diskBytes, null);
+								String cName     = ClassFileScan.className(Path.of(entry.getName()), diskBytes, null, RemoldAgent::warn);
 								if (cName == null) continue;   // already reported (warn + reason) by the scan layer
 								if (isBlacklisted(cName)) continue;
 								long diskHash = calculateHash(diskBytes);
@@ -99,7 +99,7 @@ final class AgentWatchCoordinator {
 						} catch (Throwable t) {
 							// 单个 zip 条目读不出来：点名后继续下一个，绝不静默丢（C1）。
 							ClassFileScan.warnOnly(jar + "!/" + entry.getName(), ClassFileScan.UNREADABLE,
-								ClassFileScan.describe(t));
+								ClassFileScan.describe(t), RemoldAgent::warn);
 						} finally {
 							zis.closeEntry();
 						}
@@ -137,7 +137,7 @@ final class AgentWatchCoordinator {
 									try {
 										if (!entry.isDirectory() && entry.getName().endsWith(".class")) {
 											byte[] diskBytes = zis.readAllBytes();
-											String cName     = ClassFileScan.className(Path.of(entry.getName()), diskBytes, null);
+											String cName     = ClassFileScan.className(Path.of(entry.getName()), diskBytes, null, RemoldAgent::warn);
 											if (cName == null) continue;   // already reported by the scan layer
 											if (isBlacklisted(cName)) continue;
 											long diskHash = calculateHash(diskBytes);
@@ -157,7 +157,7 @@ final class AgentWatchCoordinator {
 										}
 									} catch (Throwable t) {
 										ClassFileScan.warnOnly(absJar + "!/" + entry.getName(), ClassFileScan.UNREADABLE,
-											ClassFileScan.describe(t));
+											ClassFileScan.describe(t), RemoldAgent::warn);
 									} finally {
 										zis.closeEntry();
 									}
@@ -167,15 +167,15 @@ final class AgentWatchCoordinator {
 							if (!outOfSync.isEmpty()) pendingChanges.addAll(outOfSync);
 						} catch (IOException e) {
 							ClassFileScan.warnOnly(String.valueOf(absJar), ClassFileScan.UNREADABLE,
-								"could not scan jar: " + ClassFileScan.describe(e));
+								"could not scan jar: " + ClassFileScan.describe(e), RemoldAgent::warn);
 						}
 						return;
 					}
 					// 原始 .class 文件逻辑：按类名聚合，并取最后修改时间最新者。
 					// 读不出 / 解析不了的文件必须点名（C1）：启动扫描把它们静默丢掉，等于"这个类从没存在过"。
-					byte[] diskBytes = ClassFileScan.read(path, null);
+					byte[] diskBytes = ClassFileScan.read(path, null, RemoldAgent::warn);
 					if (diskBytes == null) return;
-					String cName = ClassFileScan.className(path, diskBytes, null);
+					String cName = ClassFileScan.className(path, diskBytes, null, RemoldAgent::warn);
 					if (cName == null) return;   // already reported by the scan layer
 					if (isBlacklisted(cName)) return;
 					try {
@@ -188,18 +188,18 @@ final class AgentWatchCoordinator {
 							} catch (Throwable t) {
 								ClassFileScan.warnOnly(String.valueOf(path), ClassFileScan.TIMESTAMP_UNKNOWN,
 									"could not compare modification time for " + cName + " ("
-									+ ClassFileScan.describe(t) + "), keeping the later file");
+									+ ClassFileScan.describe(t) + "), keeping the later file", RemoldAgent::warn);
 							}
 						}
 						latestClassPaths.put(cName, path);
 						latestClassBytes.put(cName, diskBytes);
 					} catch (Throwable t) {
-						ClassFileScan.failed(path, t, null);
+						ClassFileScan.failed(path, t, null, RemoldAgent::warn);
 					}
 				});
 			} catch (IOException e) {
 				ClassFileScan.warnOnly(String.valueOf(root), ClassFileScan.UNREADABLE,
-					"could not walk watch directory: " + ClassFileScan.describe(e));
+					"could not walk watch directory: " + ClassFileScan.describe(e), RemoldAgent::warn);
 			}
 		}
 
@@ -226,7 +226,7 @@ final class AgentWatchCoordinator {
 			} catch (Throwable t) {
 				// 这个类既没入队也没落指纹：静默吞掉就等于"它没被扫描到"，必须点名（C1）。
 				ClassFileScan.warnOnly(String.valueOf(path), ClassFileScan.SYNC_FAILED,
-					"could not queue " + cName + " for initial sync: " + ClassFileScan.describe(t));
+					"could not queue " + cName + " for initial sync: " + ClassFileScan.describe(t), RemoldAgent::warn);
 			}
 		}
 		// 入参 classes 是调用方在 FileWatcherService.restart 之前取的快照，此刻可能已过期

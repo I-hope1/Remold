@@ -1,11 +1,8 @@
 package remold.adversarial;
 
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-import remold.RemoldAgent;
 import remold.util.ClassFileScan;
 
 import java.io.ByteArrayOutputStream;
@@ -16,7 +13,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -30,11 +29,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * dropped by a bare {@code catch (Throwable ignored)}.
  *
  * <p>Why this is the right seam: the batch loop feeds every changed file through
- * {@link ClassFileScan#read(Path, ClassFileScan.Ledger)} and
- * {@link ClassFileScan#className(Path, byte[], ClassFileScan.Ledger)} before any gate can see it, so the
- * helper's contract is exactly the "scan layer" contract. A truncated class file used to throw
- * {@code ArrayIndexOutOfBoundsException} out of the ASM parser into the loop's silent catch — the class
+ * {@link ClassFileScan#read(Path, ClassFileScan.Ledger, ClassFileScan.Warner)} and
+ * {@link ClassFileScan#className(Path, byte[], ClassFileScan.Ledger, ClassFileScan.Warner)} before any gate
+ * can see it, so the helper's contract is exactly the "scan layer" contract. A truncated class file used to
+ * throw {@code ArrayIndexOutOfBoundsException} out of the ASM parser into the loop's silent catch — the class
  * simply never appeared in the round, indistinguishable from "this file was not part of the save".</p>
+ *
+ * <p>The warn channel is injected (the same shape as {@code Ledger} and {@code ClassSink}), so the tests drive
+ * it directly instead of swapping the agent's logger.</p>
  *
  * <p>Two controls, as required: (a) the <b>de-trigger</b> side is a valid class file — it must produce no
  * ledger entry and no warn, so an "always report" implementation cannot pass; (b) the <b>unrelated input</b>
@@ -44,39 +46,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class MalformedScanReportTest {
 
 	private final List<String> warns = new ArrayList<>();
-	private RemoldAgent.Logger previousLogger;
-
-	@BeforeEach
-	void captureWarns() {
-		previousLogger = RemoldAgent.logger;
-		RemoldAgent.logger = new RemoldAgent.Logger() {
-			@Override
-			public void log(String msg) {
-			}
-
-			@Override
-			public void info(String msg) {
-			}
-
-			@Override
-			public void warn(String msg) {
-				warns.add(msg);
-			}
-
-			@Override
-			public void error(String msg) {
-			}
-
-			@Override
-			public void error(String msg, Throwable t) {
-			}
-		};
-	}
-
-	@AfterEach
-	void restoreLogger() {
-		RemoldAgent.logger = previousLogger;
-	}
+	private final ClassFileScan.Warner warner = warns::add;
 
 	/** Collects the round skip ledger exactly as the batch loop's lambda does. */
 	private static final class RecordingLedger implements ClassFileScan.Ledger {
@@ -132,9 +102,10 @@ class MalformedScanReportTest {
 		Files.write(file, validClassBytes());
 		RecordingLedger ledger = new RecordingLedger();
 
-		byte[] bytes = ClassFileScan.read(file, ledger);
+		byte[] bytes = ClassFileScan.read(file, ledger, warner);
 		assertNotNull(bytes, "a readable class file must be handed on");
-		assertEquals("remold.adversarial.MalformedScanReportTest", ClassFileScan.className(file, bytes, ledger));
+		assertEquals("remold.adversarial.MalformedScanReportTest",
+		 ClassFileScan.className(file, bytes, ledger, warner));
 
 		assertEquals(0, ledger.size(), "a valid class file must not enter the skip ledger");
 		assertEquals(List.of(), warns, "a valid class file must not emit a scan warn");
@@ -148,11 +119,11 @@ class MalformedScanReportTest {
 		Files.write(good, validClassBytes());
 		RecordingLedger ledger = new RecordingLedger();
 
-		ClassFileScan.className(bad, Files.readAllBytes(bad), ledger);
+		ClassFileScan.className(bad, Files.readAllBytes(bad), ledger, warner);
 		assertEquals(1, ledger.size(), "the malformed payload must be reported");
 		assertTrue(warns.size() >= 1, "the malformed payload must emit a warn");
 
-		assertNotNull(ClassFileScan.className(good, Files.readAllBytes(good), ledger));
+		assertNotNull(ClassFileScan.className(good, Files.readAllBytes(good), ledger, warner));
 		assertEquals(1, ledger.size(), "the unrelated valid class must not add a second rejection");
 		assertEquals(1, warns.size(), "the unrelated valid class must not add a second warn");
 	}
@@ -166,7 +137,7 @@ class MalformedScanReportTest {
 		RecordingLedger ledger = new RecordingLedger();
 
 		// Pre-fix this call threw ArrayIndexOutOfBoundsException into the loop's `catch (Throwable ignored)`.
-		String name = ClassFileScan.className(file, Files.readAllBytes(file), ledger);
+		String name = ClassFileScan.className(file, Files.readAllBytes(file), ledger, warner);
 
 		assertNull(name, "an unparsable class file must not be handed to later stages");
 		assertEquals(1, ledger.size(), "the rejection must be recorded in the round ledger");
@@ -192,7 +163,7 @@ class MalformedScanReportTest {
 		Files.write(file, "definitely not a class file".getBytes(StandardCharsets.UTF_8));
 		RecordingLedger ledger = new RecordingLedger();
 
-		String name = ClassFileScan.className(file, Files.readAllBytes(file), ledger);
+		String name = ClassFileScan.className(file, Files.readAllBytes(file), ledger, warner);
 
 		assertNull(name, "garbage bytes must not produce a class name");
 		assertEquals(1, ledger.size(), "garbage bytes must enter the ledger");
@@ -207,7 +178,7 @@ class MalformedScanReportTest {
 		Path missing = tmp.resolve("vanished.class");
 		RecordingLedger ledger = new RecordingLedger();
 
-		assertNull(ClassFileScan.read(missing, ledger), "an unreadable file must not be handed on");
+		assertNull(ClassFileScan.read(missing, ledger, warner), "an unreadable file must not be handed on");
 		assertEquals(1, ledger.size(), "the read failure must enter the ledger");
 		assertTrue(ledger.verdict(0).startsWith(ClassFileScan.UNREADABLE + ":"),
 		 "a read failure must be reported as UNREADABLE-CLASS, actual: " + ledger.verdict(0));
@@ -220,7 +191,7 @@ class MalformedScanReportTest {
 		Path dir = Files.createDirectory(tmp.resolve("a-directory.class"));
 		RecordingLedger ledger = new RecordingLedger();
 
-		assertNull(ClassFileScan.read(dir, ledger), "a directory is not a class file");
+		assertNull(ClassFileScan.read(dir, ledger, warner), "a directory is not a class file");
 		assertEquals(1, ledger.size(), "a directory must enter the ledger");
 		assertTrue(ledger.verdict(0).startsWith(ClassFileScan.UNREADABLE + ":"),
 		 "a directory must be reported as UNREADABLE-CLASS, actual: " + ledger.verdict(0));
@@ -230,15 +201,17 @@ class MalformedScanReportTest {
 	void warnOnlyScanSiteReportsWithoutALedger(@TempDir Path tmp) {
 		// Jar / init-sync scans have no round ledger; they must still be visible in the log.
 		String subject = tmp.resolve("mod.jar") + "!/broken/Entry.class";
-		ClassFileScan.warnOnly(subject, ClassFileScan.UNREADABLE, "java.util.zip.ZipException: bad entry");
+		ClassFileScan.warnOnly(subject, ClassFileScan.UNREADABLE, "java.util.zip.ZipException: bad entry", warner);
 
 		assertEquals(1, warns.size(), "the warn-only site must emit exactly one line");
 		assertTrue(warns.get(0).startsWith("[SCAN] " + ClassFileScan.UNREADABLE + " " + subject),
 		 "the warn-only line must name the code and the entry, actual: " + warns.get(0));
 
-		RecordingLedger ledger = new RecordingLedger();
-		ClassFileScan.warnOnly(subject, ClassFileScan.UNREADABLE, "java.util.zip.ZipException: bad entry");
-		assertEquals(0, ledger.size(), "warn-only must not invent a ledger entry");
+		List<String> collected = new ArrayList<>();
+		ClassFileScan.warnOnly(subject, ClassFileScan.UNREADABLE, "java.util.zip.ZipException: bad entry",
+		 collected::add);
+		assertEquals(1, collected.size(), "the injected warner owns the log sink");
+		assertEquals(1, warns.size(), "a different warner must not leak into the previous collector");
 	}
 
 	/**
@@ -257,7 +230,7 @@ class MalformedScanReportTest {
 
 		List<String> handedOn = new ArrayList<>();
 		RecordingLedger ledger = new RecordingLedger();
-		ClassFileScan.scan(List.of(good, truncated, garbage, missing), ledger,
+		ClassFileScan.scan(List.of(good, truncated, garbage, missing), ledger, warner,
 		 (file, bytes, name) -> handedOn.add(name));
 
 		assertEquals(List.of("remold.adversarial.MalformedScanReportTest"), handedOn,
@@ -265,7 +238,7 @@ class MalformedScanReportTest {
 		assertEquals(3, ledger.size(), "each rejected file must enter the ledger, actual: " + ledger.verdicts());
 		assertEquals(3, warns.size(), "each rejected file must emit exactly one warn, actual: " + warns);
 
-		java.util.Map<String, String> codeByFile = new java.util.HashMap<>();
+		Map<String, String> codeByFile = new HashMap<>();
 		for (int i = 0; i < ledger.size(); i++) {
 			codeByFile.put(ledger.subject(i), ledger.verdict(i));
 		}
@@ -284,7 +257,7 @@ class MalformedScanReportTest {
 		Files.write(good, validClassBytes());
 		RecordingLedger ledger = new RecordingLedger();
 
-		ClassFileScan.scan(List.of(good), ledger, (file, bytes, name) -> {
+		ClassFileScan.scan(List.of(good), ledger, warner, (file, bytes, name) -> {
 			throw new IllegalStateException("downstream stage exploded");
 		});
 

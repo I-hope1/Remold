@@ -246,11 +246,29 @@ public final class ParameterMetadataDriftWarnProbe {
 			// Native heap walk is not needed here: this probe only asserts reported drift + reflection readings.
 		}
 
+		runByteLevelSelfChecks();
 		classLevelSignatureScenario();
 		declaredFieldsScenario();
 
-		System.out.println("[PASS] metadata drift sink probe: both scenarios asserted");
+		System.out.println("[PASS] metadata drift sink probe: byte-level checks + both scenarios asserted");
 		System.exit(0);
+	}
+
+	/**
+	 * 字节级自检：直接复用 JUnit 半的断言方法，让独立探针 JVM 也把检测逻辑跑一遍。
+	 *
+	 * <p>为什么要重复：{@code check} 里的探针与 {@code :tests:test} 是两个 JVM；字节级用例在测试 JVM 里绿，
+	 * 不代表探针 JVM 的检测路径也走到了同一分支。这里只调用同一份断言，不复制逻辑。</p>
+	 */
+	private static void runByteLevelSelfChecks() throws Exception {
+		ParameterMetadataDriftWarnProbe self = new ParameterMetadataDriftWarnProbe();
+		self.classLevelSignatureChangeIsNamed();
+		self.memberOnlySignatureChangeIsNotClassLevel();
+		self.classLevelSignatureWarnIsEmitted();
+		self.declaredFieldAddedIsNamed();
+		self.declaredFieldRemovedAndTypeChangedAreNamed();
+		self.bodyOnlyAndIdenticalBytesAreNotReportedForFields();
+		System.out.println("[ok] byte-level self-checks passed (same assertions JUnit runs)");
 	}
 
 	/**

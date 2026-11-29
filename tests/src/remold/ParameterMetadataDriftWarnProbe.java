@@ -61,6 +61,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * <p><b>只报不拦（战役不变量 C4）</b>：本探针不改变任何 PASS/REJECT 判定；它只断言"漂移能被报出来"
  * 与"业务终局未被观测机制破坏"（字段值保留、类仍可用、检测没有变成拒绝）。</p>
  *
+ * <p><b>declared fields 的口径是"陈旧"而不是"变化"</b>：真实热更里加字段是常态，按字节差每轮发 WARN
+ * 只会变成噪音；只有运行时 {@code getDeclaredFields()} 视图与已生效字节码不一致时才报（见
+ * {@link ReflectionCacheManager#describeStaleDeclaredFieldView}）。</p>
+ *
  * <p>相关口径见 {@code docs/offset/01-offset-and-reflection-cache.md} §2.2（受害者边界）与 §5.6
  * （类级泛型签名此前的检测缺位）；实现状态唯一真相源是 {@code docs/status.md}。</p>
  */
@@ -74,6 +78,12 @@ public final class ParameterMetadataDriftWarnProbe {
 
 	private static final String SIG_HOST = "sample.SigHost";
 	private static final String FIELD_HOST = "sample.FieldHost";
+
+	/** 字节级用例专用的宿主：与真实批次用的 {@code sample.FieldHost} 分开，避免同一 JVM 内重复定义。 */
+	private static final String VIEW_HOST = "sample.ViewHost";
+
+	/** "视图已刷新"对照用的宿主：与上面的陈旧正例再分开，避免探针 JVM 里出现 DUP-LOAD 噪音。 */
+	private static final String FRESH_HOST = "sample.FreshHost";
 
 	//region JUnit 半：类级泛型 Signature
 
@@ -161,51 +171,34 @@ public final class ParameterMetadataDriftWarnProbe {
 	//region JUnit 半：declared fields 口径（name/type 集合）
 
 	@Test
-	@DisplayName("declared fields 新增：点名新字段（存量字段偏移可能已移动）")
-	public void declaredFieldAddedIsNamed() throws Exception {
-		byte[] v1 = compileOne("sample.Host", "package sample; public class Host { private int a; }");
-		byte[] v2 = compileOne("sample.Host",
-			"package sample; public class Host { private int a; private long c; private Object d; }");
-
-		String all = String.join("\n", ReflectionCacheManager.detectMemberMetadataDrift(v1, v2));
-		assertTrue(all.contains("declared field added"), "An added field must be named: " + all);
-		assertTrue(all.contains("c: long"), "The added field must be named readably: " + all);
-		assertTrue(all.contains("d: java.lang.Object"), "Every added field must be named: " + all);
-		assertFalse(all.contains("a: int"), "The unchanged field must not be named: " + all);
+	@DisplayName("陈旧反射视图：运行时字段视图与新字节码声明不一致时必须点名")
+	public void staleRuntimeFieldViewIsNamed() throws Exception {
+		Map<String, byte[]> v1 = compile(Map.of(VIEW_HOST, viewHostSource(VIEW_HOST, false)));
+		Map<String, byte[]> v2 = compile(Map.of(VIEW_HOST, viewHostSource(VIEW_HOST, true)));
+		// 运行时是 V1 视图而拿到 V2 字节：这就是"重定义生效但反射元数据没跟上"的形态。
+		Class<?> loaded = new FixtureLoader(v1, VIEW_HOST).loadClass(VIEW_HOST);
+		List<String> stale = ReflectionCacheManager.describeStaleDeclaredFieldView(loaded, v2.get(VIEW_HOST));
+		String all = String.join("\n", stale);
+		assertFalse(stale.isEmpty(), "the mismatching runtime view must be reported: " + all);
+		assertTrue(all.contains("STALE"), "the finding must be marked STALE: " + all);
+		assertTrue(all.contains(".c"), "each field missing from the runtime view must be named: " + all);
+		// 去触发对照：同一份（当前运行时）字节必须不报。
+		assertTrue(ReflectionCacheManager.describeStaleDeclaredFieldView(loaded, v1.get(VIEW_HOST)).isEmpty(),
+			"a consistent runtime view must not be reported");
 	}
 
 	@Test
-	@DisplayName("declared fields 删除与同名异型：都要点名")
-	public void declaredFieldRemovedAndTypeChangedAreNamed() throws Exception {
-		byte[] removedBefore = compileOne("sample.Host",
-			"package sample; public class Host { private int a; private Object gone; }");
-		byte[] removedAfter = compileOne("sample.Host", "package sample; public class Host { private int a; }");
-		String removed = String.join("\n",
-			ReflectionCacheManager.detectMemberMetadataDrift(removedBefore, removedAfter));
-		assertTrue(removed.contains("declared field removed"), "A removed field must be named: " + removed);
-		assertTrue(removed.contains("gone: java.lang.Object"), "The removed field must be named: " + removed);
-
-		byte[] typeBefore = compileOne("sample.Host", "package sample; public class Host { private Object t; }");
-		byte[] typeAfter = compileOne("sample.Host", "package sample; public class Host { private String t; }");
-		String typeChanged = String.join("\n",
-			ReflectionCacheManager.detectMemberMetadataDrift(typeBefore, typeAfter));
-		assertTrue(typeChanged.contains("field type"), "A descriptor change must be named: " + typeChanged);
-		assertTrue(typeChanged.contains("t: java.lang.Object -> java.lang.String"),
-			"The type transition must be readable: " + typeChanged);
-	}
-
-	@Test
-	@DisplayName("对照组（换无关输入）：方法体变化与同一份字节都不得点名 declared fields")
-	public void bodyOnlyAndIdenticalBytesAreNotReportedForFields() throws Exception {
-		byte[] v1 = compileOne("sample.Host",
-			"package sample; public class Host { private int a; public String tag() { return \"v1\"; } }");
-		byte[] v2 = compileOne("sample.Host",
-			"package sample; public class Host { private int a; public String tag() { return \"v2\"; } }");
-
-		assertTrue(ReflectionCacheManager.detectMemberMetadataDrift(v1, v1).isEmpty(),
-			"Identical bytes must report no drift");
-		String bodyOnly = String.join("\n", ReflectionCacheManager.detectMemberMetadataDrift(v1, v2));
-		assertFalse(bodyOnly.contains("declared field"), "A body-only change must not touch field drift: " + bodyOnly);
+	@DisplayName("对照组（换无关输入）：纯加字段的字节差异本身不算漂移，零噪音")
+	public void fieldAdditionAloneIsNotDrift() throws Exception {
+		Map<String, byte[]> v1 = compile(Map.of(FRESH_HOST, viewHostSource(FRESH_HOST, false)));
+		Map<String, byte[]> v2 = compile(Map.of(FRESH_HOST, viewHostSource(FRESH_HOST, true)));
+		// 运行时视图已刷新到 V2：字节里多了字段，但视图与字节一致 → 不得报（热更常态）。
+		Class<?> refreshed = new FixtureLoader(v2, FRESH_HOST).loadClass(FRESH_HOST);
+		assertTrue(ReflectionCacheManager.describeStaleDeclaredFieldView(refreshed, v2.get(FRESH_HOST)).isEmpty(),
+			"a field addition whose runtime view is fresh must not be reported as drift");
+		// 字节级比较也不得因为字段增删而点名（噪音来源已移除）。
+		assertTrue(ReflectionCacheManager.detectMemberMetadataDrift(v1.get(FRESH_HOST), v2.get(FRESH_HOST)).isEmpty(),
+			"byte-level comparison must not report a plain field addition");
 	}
 
 	//endregion
@@ -262,12 +255,11 @@ public final class ParameterMetadataDriftWarnProbe {
 	 */
 	private static void runByteLevelSelfChecks() throws Exception {
 		ParameterMetadataDriftWarnProbe self = new ParameterMetadataDriftWarnProbe();
+		self.staleRuntimeFieldViewIsNamed();
+		self.fieldAdditionAloneIsNotDrift();
 		self.classLevelSignatureChangeIsNamed();
 		self.memberOnlySignatureChangeIsNotClassLevel();
 		self.classLevelSignatureWarnIsEmitted();
-		self.declaredFieldAddedIsNamed();
-		self.declaredFieldRemovedAndTypeChangedAreNamed();
-		self.bodyOnlyAndIdenticalBytesAreNotReportedForFields();
 		System.out.println("[ok] byte-level self-checks passed (same assertions JUnit runs)");
 	}
 
@@ -372,9 +364,10 @@ public final class ParameterMetadataDriftWarnProbe {
 				+ target.getMethod("a").invoke(instance));
 		check("keep".equals(target.getMethod("b").invoke(instance)),
 			"terminal: the pre-existing reference field must survive (b()==keep)");
-		check(WARNINGS.stream().anyMatch(w -> w.contains("[SIG-DRIFT]") && w.contains(FIELD_HOST)
-			&& w.contains("declared field added")),
-			"terminal: the declared-field drift must be reported for " + FIELD_HOST + ", captured=" + WARNINGS);
+		check(WARNINGS.stream().noneMatch(w -> w.contains("[SIG-DRIFT]") && w.contains(FIELD_HOST)
+			&& w.contains("STALE")),
+			"noise control: a plain field addition must NOT be reported as drift when the runtime view is fresh"
+				+ " (captured=" + WARNINGS + ")");
 		checkNoReportOnlyViolation(FIELD_HOST);
 
 		// 偏移口径：只报读数；判据只有"预存 Field 报的偏移不得陈旧于新建 Field"。
@@ -446,6 +439,11 @@ public final class ParameterMetadataDriftWarnProbe {
 	private static String sigHostSource(String element, String tag) {
 		return "package sample; public class SigHost extends java.util.ArrayList<" + element + "> {"
 			+ " public String tag() { return \"" + tag + "\"; } }";
+	}
+
+	private static String viewHostSource(String dotName, boolean withAddedFields) {
+		String simple = dotName.substring(dotName.lastIndexOf('.') + 1);
+		return fieldHostSource(withAddedFields).replace("class FieldHost", "class " + simple);
 	}
 
 	private static String fieldHostSource(boolean withAddedFields) {

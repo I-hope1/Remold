@@ -1301,10 +1301,17 @@ final class BatchHotswapExecutor {
 		for (ClassDefinition def : successfulDefinitions) {
 			successfulClasses.add(def.getDefinitionClass());
 		}
-		// 参数注解 / 泛型签名 / declared fields 漂移：WARN 点名（显式登记"用户自持旧句柄不安全"）。
-		// 点名覆盖类级 Signature（getGenericSuperclass）、declared fields 集合与成员级 Signature/参数注解；
+		// 参数注解 / 泛型签名漂移：WARN 点名（显式登记"用户自持旧句柄不安全"）。
+		// 点名覆盖类级 Signature（getGenericSuperclass）与成员级 Signature/参数注解；
 		// 只报不改判 —— 本行不参与任何 PASS/REJECT 判定，也不改变缓存驱逐范围。
 		reportMemberMetadataDrift(appliedForDrift, driftOldBytes);
+		// 陈旧反射视图：字段增/删/重排本身不算漂移（热更常态，不报噪音），只有运行时 getDeclaredFields()
+		// 仍停留在旧元数据时才点名。同样只报不改判。
+		for (ClassDefinition def : successfulDefinitions) {
+			Class<?> clazz = def.getDefinitionClass();
+			byte[] applied = appliedForDrift.getOrDefault(clazz.getName(), def.getDefinitionClassFile());
+			for (String line : ReflectionCacheManager.describeStaleDeclaredFieldView(clazz, applied)) warn(line);
+		}
 		long evictStartNanos = PERF_LOG ? System.nanoTime() : 0L;
 		boolean schemaOrMetadataChanged = false;
 		for (ClassDefinition def : successfulDefinitions) {

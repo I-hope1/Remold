@@ -221,8 +221,6 @@ public final class ReflectionCacheManager {
 	 * <ul>
 	 *   <li><b>类级</b> {@code Signature}（{@code getGenericSuperclass()} / {@code getGenericInterfaces()}
 	 *       的元数据来源）——按类本身点名，不带成员后缀；</li>
-	 *   <li><b>declared fields 集合</b>：字段 name/type 的增、删与同名异型（这类变化会移动存量字段的
-	 *       物理偏移，已解析的 {@code VarHandle} / {@code Unsafe} 偏移不会自愈）；</li>
 	 *   <li><b>两版都存在、且 {@code name + descriptor} 相同</b>的成员的 {@code Signature} 属性
 	 *       （字段泛型类型、方法/构造器的泛型参数、返回类型与 throws）；</li>
 	 *   <li>参数注解：{@code RuntimeVisibleParameterAnnotations} 与
@@ -231,6 +229,10 @@ public final class ReflectionCacheManager {
 	 * </ul>
 	 *
 	 * <p><b>只报不改判</b>：本检测不参与任何 PASS/REJECT 判定，放行/拒绝仍由布局门决定。</p>
+	 *
+	 * <p><b>declared fields 不在这里比</b>：字段的增/删/重排是真实热更的常态，按字节差每次发 WARN 只会变成噪音。
+	 * 这类变化只在<b>运行时反射视图与已生效字节码不一致</b>时才报 —— 见
+	 * {@link #describeStaleDeclaredFieldView}。</p>
 	 *
 	 * <p><b>不覆盖</b>：方法级注解、{@code AnnotationDefault}、{@code MethodParameters} 名字、
 	 * 注解在类内其它成员上的重排。这些属于各自的批次。</p>
@@ -276,6 +278,62 @@ public final class ReflectionCacheManager {
 		return lines;
 	}
 
+	/**
+	 * 运行时反射视图 vs 已生效字节码声明：只报<b>陈旧</b>形态。
+	 *
+	 * <p>判据是<b>不一致</b>，不是"变化"：重定义已经生效，但 {@link Class#getDeclaredFields()} 仍报旧集合
+	 * /旧类型（或报了字节码已不再声明的字段），那说明反射元数据没跟上新版本 —— 基于它派生的缓存
+	 * （序列化、字段映射）会按旧契约工作。反之，"本轮加了几个字段"本身<b>不</b>算漂移：真实热更里加字段
+	 * 是常态，每轮都发 WARN 只会把真正需要看的告警淹掉。</p>
+	 *
+	 * <p>为什么偏移不在本判据里：偏移是运行期布局事实，字节码里没有对应声明可对；探针侧只把
+	 * 偏移当读数登记（见 {@code :tests:metadataDriftSinkProbe}）。</p>
+	 *
+	 * <p><b>只报不改判</b>：本方法不参与任何 PASS/REJECT 判定；也不缓存 {@code Class} 引用（比较完即弃）。</p>
+	 *
+	 * @param clazz    本轮重定义成功的类（须与 {@code newBytes} 对应）
+	 * @param newBytes 本轮生效的字节码
+	 * @return 每个陈旧条目一行；一致时返回空列表（最常见的正常路径）
+	 */
+	public static List<String> describeStaleDeclaredFieldView(Class<?> clazz, byte[] newBytes) {
+		if (clazz == null || newBytes == null || newBytes.length == 0) return Collections.emptyList();
+		Map<String, String> declared = new LinkedHashMap<>();
+		try {
+			ClassNode node = parse(newBytes);
+			if (node.fields != null) {
+				for (FieldNode f : node.fields) declared.put(f.name, Type.getType(f.desc).getClassName());
+			}
+		} catch (Throwable t) {
+			// 诊断只有告警价值：解析失败既不能打断热更，也不能伪装成"已一致"以外的结论。
+			if (RemoldAgent.DEBUG) RemoldAgent.log("[SIG-DRIFT] Cannot compare the runtime field view: " + t);
+			return Collections.emptyList();
+		}
+		Map<String, String> runtime = new LinkedHashMap<>();
+		for (Field f : clazz.getDeclaredFields()) runtime.put(f.getName(), f.getType().getTypeName());
+		List<String> lines = new ArrayList<>();
+		String className = clazz.getName();
+		for (Map.Entry<String, String> e : declared.entrySet()) {
+			String seen = runtime.get(e.getKey());
+			if (seen == null) {
+				lines.add("[SIG-DRIFT] " + className + "." + e.getKey()
+					+ ": reflection view is STALE — the applied bytecode declares " + e.getValue()
+					+ " but getDeclaredFields() does not report it.");
+			} else if (!seen.equals(e.getValue())) {
+				lines.add("[SIG-DRIFT] " + className + "." + e.getKey()
+					+ ": reflection view is STALE — getDeclaredFields() reports " + seen
+					+ " while the applied bytecode declares " + e.getValue() + ".");
+			}
+		}
+		for (Map.Entry<String, String> e : runtime.entrySet()) {
+			if (!declared.containsKey(e.getKey())) {
+				lines.add("[SIG-DRIFT] " + className + "." + e.getKey()
+					+ ": reflection view is STALE — getDeclaredFields() reports " + e.getValue()
+					+ " which the applied bytecode no longer declares.");
+			}
+		}
+		return lines;
+	}
+
 	/** 成员显示名 -> 漂移种类（有序：声明顺序）。解析失败时返回空（不让诊断路径打断热更）。 */
 	private static Map<String, List<String>> collectMemberMetadataDrift(byte[] oldBytes, byte[] newBytes) {
 		if (oldBytes == null || newBytes == null || oldBytes.length == 0 || newBytes.length == 0) {
@@ -291,8 +349,6 @@ public final class ReflectionCacheManager {
 			if (!Objects.equals(oldNode.signature, newNode.signature)) {
 				addDrift(drift, CLASS_LEVEL, "class generic signature");
 			}
-			collectDeclaredFieldSetDrift(drift, oldNode, newNode);
-
 			Map<String, FieldNode> oldFields = new LinkedHashMap<>();
 			if (oldNode.fields != null) {
 				for (FieldNode f : oldNode.fields) oldFields.put(f.name + ":" + f.desc, f);
@@ -329,61 +385,6 @@ public final class ReflectionCacheManager {
 			return Collections.emptyMap();
 		}
 		return drift;
-	}
-
-	/**
-	 * declared fields 口径：字段 name/type 集合的增、删与同名异型。
-	 *
-	 * <p>为什么这类变化要单独点名：它既不改变类名，也不一定改变已存在字段的描述符，但会让存量字段的
-	 * 物理偏移漂移 —— 已解析的 {@code VarHandle} / {@code Unsafe} / {@code Atomic*FieldUpdater}
-	 * 偏移不会自愈（{@code docs/offset/01-offset-and-reflection-cache.md} §2.2），继续读会落到相邻槽位。
-	 * 这里<b>只报不改判</b>：是否放行由布局门决定（本方法不参与任何 PASS/REJECT 判定）。</p>
-	 *
-	 * <p><b>边界</b>：跳过 {@code ACC_SYNTHETIC} 字段（编译器合成槽位不属于用户声明的字段口径，
-	 * 且会在匿名类/Kotlin 宿主上造成大量无关告警）；只比较本类自身声明的字段，
-	 * 祖先类新增字段造成的子类偏移漂移不在本条目内（祖先自己的条目会点名）。</p>
-	 *
-	 * @param drift 漂移累积表（成员显示名 -> 漂移种类）
-	 */
-	private static void collectDeclaredFieldSetDrift(Map<String, List<String>> drift,
-	                                                 ClassNode oldNode, ClassNode newNode) {
-		Map<String, FieldNode> oldByName = new LinkedHashMap<>();
-		Map<String, FieldNode> newByName = new LinkedHashMap<>();
-		List<String> oldOrder = new ArrayList<>();
-		List<String> newOrder = new ArrayList<>();
-		if (oldNode.fields != null) {
-			for (FieldNode f : oldNode.fields) {
-				if ((f.access & Opcodes.ACC_SYNTHETIC) != 0) continue;
-				oldByName.put(f.name, f);
-				oldOrder.add(f.name + ":" + f.desc);
-			}
-		}
-		if (newNode.fields != null) {
-			for (FieldNode f : newNode.fields) {
-				if ((f.access & Opcodes.ACC_SYNTHETIC) != 0) continue;
-				newByName.put(f.name, f);
-				newOrder.add(f.name + ":" + f.desc);
-			}
-		}
-		for (Map.Entry<String, FieldNode> e : newByName.entrySet()) {
-			FieldNode before = oldByName.get(e.getKey());
-			if (before == null) {
-				addDrift(drift, fieldLabel(e.getValue()), "declared field added");
-			} else if (!Objects.equals(before.desc, e.getValue().desc)) {
-				addDrift(drift, e.getKey() + ": " + Type.getType(before.desc).getClassName()
-					+ " -> " + Type.getType(e.getValue().desc).getClassName(), "field type");
-			}
-		}
-		for (Map.Entry<String, FieldNode> e : oldByName.entrySet()) {
-			if (!newByName.containsKey(e.getKey())) {
-				addDrift(drift, fieldLabel(e.getValue()), "declared field removed");
-			}
-		}
-		// 集合相同但声明顺序变了：槽位分配可能整体互换（同一尺寸组内按声明顺序落位），
-		// 已缓存的偏移同样会失效。
-		if (oldByName.keySet().equals(newByName.keySet()) && !oldOrder.equals(newOrder)) {
-			addDrift(drift, "<declared fields>", "declared field order");
-		}
 	}
 
 	private static void addDrift(Map<String, List<String>> drift, String member, String aspect) {

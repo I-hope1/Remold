@@ -17,6 +17,8 @@ import remold.vcs.ChangesetLog;
 import remold.vcs.VcsCommitGate;
 import remold.util.*;
 import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldNode;
@@ -529,6 +531,11 @@ final class BatchHotswapExecutor {
 			}
 			transactions.put(hostName, tx);
 		}
+
+		// 对齐可能把嵌套匿名类改名到顶层 NestHost 字节里并不存在的槽位（Outer$2$1 -> Outer$1$1）。
+		// 每个宿主组只改写自己的即时包围类，顶层 NestHost 的 NestMembers 因而不含改名后的成员，
+		// 存活实例一旦访问 nest-private 成员就抛 IllegalAccessError。这里按顶层 NestHost 做一次并集。
+		refreshTopLevelNestMembers(newBatchBytes, allOrphanClasses, dot -> getRuntimeBytecode(dot));
 
 		// 全批宿主对齐完成后再汇总搬移读数：逐宿主上报会让跨嵌套宿主的搬移退化成 [ANON-ORPHAN]。
 		reportAnonMoves(anonMoveHosts);
@@ -2000,6 +2007,90 @@ final class BatchHotswapExecutor {
 		if (name.equals(rawDot)) return targetDot;
 		String prefix = rawDot + "$";
 		return name.startsWith(prefix) ? targetDot + name.substring(rawDot.length()) : name;
+	}
+
+	/**
+	 * Rebuild the top-level {@code NestHost} {@code NestMembers} as the union of (a) its current
+	 * entries, (b) every batch class that declares it as {@code NestHost}, and (c) kept orphan classes
+	 * whose {@code NestHost} is that same host.
+	 *
+	 * <p>Anonymous alignment renames nested anonymous classes (e.g. {@code Outer$2$1 -> Outer$1$1}) in
+	 * their own bytes and in the immediate enclosing host only. The top-level class is not part of any
+	 * per-nest-host group, so its compiled {@code NestMembers} still lists the pre-rename names. When it
+	 * is redefined, the surviving shifted anon is no longer a nest member and the first nest-private
+	 * access throws {@code IllegalAccessError}. Nest membership is a set, so the union is valid even
+	 * when it keeps old names alongside the new ones; duplicates are suppressed.</p>
+	 */
+	static void refreshTopLevelNestMembers(Map<String, byte[]> newBatchBytes,
+	                                       Set<String> orphanDotNames,
+	                                       Function<String, byte[]> oldResolver) {
+		if (newBatchBytes == null || newBatchBytes.isEmpty()) return;
+		Map<String, Set<String>> membersByHost = new LinkedHashMap<>();
+		for (Map.Entry<String, byte[]> entry : newBatchBytes.entrySet()) {
+			String selfInternal = Names.internal(entry.getKey());
+			String host = nestHostOf(entry.getValue());
+			if (host == null || host.isEmpty() || host.equals(selfInternal)) continue;
+			membersByHost.computeIfAbsent(host, ignored -> new LinkedHashSet<>()).add(selfInternal);
+		}
+		if (orphanDotNames != null && !orphanDotNames.isEmpty() && oldResolver != null) {
+			for (String orphanDot : orphanDotNames) {
+				if (orphanDot == null) continue;
+				byte[] bytes = oldResolver.apply(orphanDot);
+				if (bytes == null) continue;
+				String selfInternal = Names.internal(orphanDot);
+				String host = nestHostOf(bytes);
+				if (host == null || host.isEmpty() || host.equals(selfInternal)) continue;
+				membersByHost.computeIfAbsent(host, ignored -> new LinkedHashSet<>()).add(selfInternal);
+			}
+		}
+		for (Map.Entry<String, Set<String>> entry : membersByHost.entrySet()) {
+			String hostDot = Names.external(entry.getKey());
+			byte[] hostBytes = newBatchBytes.get(hostDot);
+			if (hostBytes == null) continue;
+			byte[] updated = unionNestMembers(hostBytes, entry.getValue());
+			if (updated != hostBytes) newBatchBytes.put(hostDot, updated);
+		}
+	}
+
+	private static String nestHostOf(byte[] bytes) {
+		if (bytes == null || bytes.length == 0) return null;
+		final String[] host = new String[1];
+		try {
+			new ClassReader(bytes).accept(new ClassVisitor(Opcodes.ASM9) {
+				@Override
+				public void visitNestHost(String nestHost) {
+					host[0] = nestHost;
+				}
+			}, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+		} catch (Throwable ignored) {
+			return null;
+		}
+		return host[0];
+	}
+
+	private static byte[] unionNestMembers(byte[] hostBytes, Set<String> requiredInternalNames) {
+		if (hostBytes == null || requiredInternalNames == null || requiredInternalNames.isEmpty()) {
+			return hostBytes;
+		}
+		ClassNode host = new ClassNode();
+		try {
+			new ClassReader(hostBytes).accept(host, 0);
+		} catch (Throwable ignored) {
+			return hostBytes;
+		}
+		if (host.nestMembers == null) host.nestMembers = new ArrayList<>();
+		Set<String> present = new HashSet<>(host.nestMembers);
+		boolean changed = false;
+		for (String member : requiredInternalNames) {
+			if (present.add(member)) {
+				host.nestMembers.add(member);
+				changed = true;
+			}
+		}
+		if (!changed) return hostBytes;
+		ClassWriter writer = new ClassWriter(0);
+		host.accept(writer);
+		return writer.toByteArray();
 	}
 
 	/**

@@ -1120,7 +1120,13 @@ public class InitFix {
 		}
 
 		/** apply 重放同样是"只跑一次"的静态任务：没有实例可枚举时也必须执行。 */
-		public boolean hasStatic() { return !staticTasks.isEmpty() || !applyFields.isEmpty(); }
+		public boolean hasStatic() {
+			if (!staticTasks.isEmpty() || !applyFields.isEmpty()) return true;
+			for (ValueReplayTask task : valueReplayTasks) {
+				if (task.isStatic()) return true;
+			}
+			return false;
+		}
 		public boolean hasInstance() { return !instanceTasks.isEmpty(); }
 
 		/**
@@ -2273,17 +2279,35 @@ public class InitFix {
 	 * <p>命中即触发 A2 的 fail-closed 拒绝：{@code rebuildOld()} 在 redefine 之后跑的是新构造器，
 	 * 构造链一旦在本批变化，重建出的"旧值"不可信。</p>
 	 */
-	private static boolean valueReplayBatchCandidate(ClassLoader loader, String internalName,
-	                                                 Set<String> applyTargetClasses) {
+	static boolean valueReplayBatchCandidate(ClassLoader loader, String internalName,
+	                                         Set<String> applyTargetClasses) {
 		if (applyTargetClasses.contains(internalName)) return true;
 		BatchContext context = BATCH_CONTEXT.get();
 		if (context == null) return false;
 		String dotted = Names.external(internalName);
+		// A loaded class whose diff is empty is byte-identical to its runtime baseline: a no-op redefine
+		// does not change the constructor chain, so rebuilding the old value stays trustworthy.
+		// Missing bytes / newly injected classes / genuinely changed classes keep failing closed.
+		if (unchangedBatchInput(context, loader, dotted)) return false;
 		for (String key : context.candidateFields().keySet()) {
 			int colon = key.indexOf(':');
 			if (colon >= 0 && key.substring(colon + 1).equals(dotted)) return true;
 		}
 		return batchCandidateMissing(loader, internalName);
+	}
+
+	private static boolean unchangedBatchInput(BatchContext context, ClassLoader loader, String dotted) {
+		boolean found = false;
+		for (BatchInput input : context.inputs()) {
+			if (input.host() == null) continue;
+			if (input.host().getClassLoader() != loader) continue;
+			if (!input.host().getName().equals(dotted)) continue;
+			found = true;
+			ClassDiff diff = input.diff();
+			// Unknown or genuinely changed input wins: only all-no-op inputs count as byte-identical.
+			if (diff == null || diff.hasChange()) return false;
+		}
+		return found;
 	}
 
 	/** 分析期把值类型重放的"被拒"计数注册进批次报告（运行期 outcome 由驱动补齐）。 */
@@ -2755,6 +2779,7 @@ public class InitFix {
 			new ClassReader(newBytes).accept(newClass, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
 		}
 		int hostVersion = newClass.version;
+		SameClassMethods sameClassMethods = new SameClassMethods(newClass, className);
 
 		Map<String, FieldNode> fieldNodes = new HashMap<>();
 		for (FieldNode fn : newClass.fields) {
@@ -3276,7 +3301,7 @@ public class InitFix {
 					String reason = depReason(
 					 f, instanceExtracts.get(f), className,
 					 acceptedInstance, acceptedStatic,
-					 depInstance, depStatic);
+					 depInstance, depStatic, sameClassMethods);
 					if (reason != null) {
 						log("Field '" + f + "' refused (dependency): " + reason);
 						acceptedInstance.remove(f);
@@ -3289,7 +3314,7 @@ public class InitFix {
 					String reason = depReason(
 					 f, staticExtracts.get(f), className,
 					 null, acceptedStatic,
-					 null, depStatic);
+					 null, depStatic, sameClassMethods);
 					if (reason != null) {
 						log("Static field '" + f + "' refused (dependency): " + reason);
 						acceptedStatic.remove(f);
@@ -3309,7 +3334,8 @@ public class InitFix {
 				// 与环无关的字段因此得以保留 —— 整组拒绝虽安全，却白白损失热更覆盖面。
 				// 安全性由闭包保证：环成员出局后，依赖它们的字段会在下一轮 depReason
 				// 被连带拒绝；出口后置闭合校验（阶段 2.6）还会再兜一道底。
-				Set<String> membersInstance = cycleMembers(acceptedInstance, instanceExtracts, className);
+				Set<String> membersInstance = cycleMembers(acceptedInstance, instanceExtracts, className,
+				 sameClassMethods);
 				if (!membersInstance.isEmpty()) {
 					String desc = describeMembers(membersInstance);
 					log("Cyclic dependency among instance fields of " + className
@@ -3323,7 +3349,8 @@ public class InitFix {
 					changed = true;
 				}
 
-				Set<String> membersStatic = cycleMembers(acceptedStatic, staticExtracts, className);
+				Set<String> membersStatic = cycleMembers(acceptedStatic, staticExtracts, className,
+				 sameClassMethods);
 				if (!membersStatic.isEmpty()) {
 					String desc = describeMembers(membersStatic);
 					log("Cyclic dependency among static fields of " + className
@@ -3345,7 +3372,7 @@ public class InitFix {
 			// 同类的漏网。违反即整类拒绝并打 error，宁可少补也不静默写入过期值。
 			String closureViolation = closureViolation(
 			 acceptedInstance, acceptedStatic, instanceExtracts, staticExtracts,
-			 depInstance, depStatic, className);
+			 depInstance, depStatic, className, sameClassMethods);
 			if (closureViolation != null) {
 				RemoldAgent.error("Field init patch refused for the whole class " + className
 				                   + ": dependency closure violated: " + closureViolation);
@@ -3370,7 +3397,7 @@ public class InitFix {
 		 forceWriteFields, selfOnlyFields, instanceExtracts, staticExtracts, instanceDecisions, staticDecisions,
 		 acceptedInstance, acceptedStatic, acceptedReplay, replayFields, replayDecisions, applyFields,
 		 applyDecisions, reinitFields, reinitKeys, crossDependencies, generational, shadowAncestors,
-		 valueReplay));
+		 valueReplay, sameClassMethods));
 		//endregion
 	}
 
@@ -3384,15 +3411,15 @@ public class InitFix {
 	 Map<String, String> applyDecisions, Map<String, ReinitField> reinitFields, Map<String, String> reinitKeys,
 	 Map<String, Set<InitFixBatchGraph.FieldKey>> crossDependencies,
 	 Map<String, GenerationalReplay> generational, Map<String, String> shadowAncestors,
-	 ValueReplayRound valueReplay) {
+	 ValueReplayRound valueReplay, SameClassMethods same) {
 		//region 阶段 2.5：拓扑排序
 		// 到这里成环已被排除（阶段 2 的固定点），排序必定成功。
 		List<String> orderedInstance = acceptedInstance.isEmpty()
 		 ? List.of()
-		 : topoSortFields(acceptedInstance, instanceExtracts, className);
+		 : topoSortFields(acceptedInstance, instanceExtracts, className, same);
 		List<String> orderedStatic = acceptedStatic.isEmpty()
 		 ? List.of()
-		 : topoSortFields(acceptedStatic, staticExtracts, className);
+		 : topoSortFields(acceptedStatic, staticExtracts, className, same);
 		if (orderedInstance == null || orderedStatic == null) {
 			// 理论上不可达：成环已在阶段 2 清空。真到了这里说明检测与排序口径不一致，
 			// 属于实现缺陷，宁可整类拒绝也不发射依赖未闭合的补丁。
@@ -3492,9 +3519,9 @@ public class InitFix {
 			// （静态任务先于实例任务执行，其失败已落入共享的 failedFields，
 			//  因此这里只要把边记全，跳过与记账就会自动发生。）
 			Set<String> instanceDeps = new LinkedHashSet<>(
-			 dependencyOf(fieldName, instanceExtracts, className, acceptedInstance));
+			 dependencyOf(fieldName, instanceExtracts, className, acceptedInstance, same));
 			instanceDeps.addAll(
-			 dependencyOf(fieldName, instanceExtracts, className, acceptedStatic));
+			 dependencyOf(fieldName, instanceExtracts, className, acceptedStatic, same));
 			hasInstanceDeps |= !instanceDeps.isEmpty();
 			Set<InitFixBatchGraph.FieldKey> batchDeps = crossDependencies.getOrDefault(fieldName, Set.of());
 			for (InitFixBatchGraph.FieldKey dep : batchDeps) instanceDeps.add(batchFailureToken(dep));
@@ -3529,7 +3556,7 @@ public class InitFix {
 			patch.methods.add(InitFixPatchEmitter.straightLineMethod(method, "()", body));
 			Set<InitFixBatchGraph.FieldKey> batchDeps = crossDependencies.getOrDefault(fieldName, Set.of());
 			Set<String> staticDeps = new LinkedHashSet<>(
-			 dependencyOf(fieldName, staticExtracts, className, acceptedStatic));
+			 dependencyOf(fieldName, staticExtracts, className, acceptedStatic, same));
 			for (InitFixBatchGraph.FieldKey dep : batchDeps) staticDeps.add(batchFailureToken(dep));
 			staticTasks.add(new FieldPatchTask(method, fieldName, true, staticDeps, batchDeps));
 		}
@@ -4049,21 +4076,130 @@ public class InitFix {
 		return Optional.of(deps);
 	}
 
+	/**
+	 * Same-class helper-call expansion for field initializer dependency discovery.
+	 *
+	 * <p>Direct field instructions in the initializer slice miss values produced by same-class helper
+	 * methods (e.g. {@code first = computeSecond()}). Following those calls transitively makes the
+	 * topological order and the dependency/cycle gates see the fields the helper actually reads.</p>
+	 *
+	 * <p>Only calls whose owner is the class being patched are followed. Recursion is bounded by a
+	 * visited set and a depth cap. A same-class method declared without a body (abstract/native)
+	 * marks the result {@code unresolved}; callers fail closed only when there are candidate fields
+	 * other than the field itself.</p>
+	 */
+	private static final class SameClassMethods {
+		private static final int MAX_DEPTH = 16;
+
+		private final String className;
+		private final Map<String, MethodNode> byKey;
+
+		SameClassMethods(ClassNode newClass, String className) {
+			this.className = className;
+			Map<String, MethodNode> map = new HashMap<>();
+			for (MethodNode method : newClass.methods) {
+				map.put(method.name + method.desc, method);
+			}
+			this.byKey = map;
+		}
+
+		SameClassReads reads(List<AbstractInsnNode> insns) {
+			SameClassReads out = new SameClassReads();
+			collect(insns, new HashSet<>(), 0, out);
+			return out;
+		}
+
+		private void collect(Iterable<AbstractInsnNode> insns, Set<String> visited, int depth,
+		                     SameClassReads out) {
+			if (insns == null) return;
+			if (depth > MAX_DEPTH) {
+				out.unresolved = true;
+				return;
+			}
+			for (AbstractInsnNode insn : insns) {
+				if (insn instanceof FieldInsnNode field) {
+					if (!field.owner.equals(className)) continue;
+					int opcode = field.getOpcode();
+					if (opcode == Opcodes.GETFIELD) {
+						out.instance.add(field.name);
+						out.all.add(field.name);
+					} else if (opcode == Opcodes.GETSTATIC) {
+						out.staticReads.add(field.name);
+						out.all.add(field.name);
+					}
+					continue;
+				}
+				if (!(insn instanceof MethodInsnNode call)) continue;
+				int opcode = call.getOpcode();
+				if (opcode != Opcodes.INVOKEVIRTUAL && opcode != Opcodes.INVOKESPECIAL
+				    && opcode != Opcodes.INVOKESTATIC) continue;
+				if (!call.owner.equals(className)) continue;
+				// Constructors are not helpers: following a same-class <init> would scan the whole
+				// constructor and turn every field into a false mutual dependency.
+				if ("<init>".equals(call.name) || "<clinit>".equals(call.name)) continue;
+				String key = call.name + call.desc;
+				MethodNode callee = byKey.get(key);
+				if (callee == null) {
+					// Owner is this class but the body is inherited/not declared here: its field reads
+					// cannot be proven. Callers fail closed when there are candidate fields beyond self.
+					out.unresolved = true;
+					continue;
+				}
+				if (callee.instructions == null || callee.instructions.size() == 0) {
+					out.unresolved = true;      // declared abstract/native same-class method
+					continue;
+				}
+				if (!visited.add(key)) continue;   // self/mutual recursion guard
+				collect(callee.instructions, visited, depth + 1, out);
+			}
+		}
+	}
+
+	private static final class SameClassReads {
+		final Set<String> all = new LinkedHashSet<>();
+		final Set<String> instance = new LinkedHashSet<>();
+		final Set<String> staticReads = new LinkedHashSet<>();
+		boolean unresolved;
+	}
+
+	private static SameClassReads readsOf(FieldExtract extract, String className, SameClassMethods same) {
+		if (same != null) return same.reads(extract.instructions());
+		SameClassReads out = new SameClassReads();
+		for (AbstractInsnNode insn : extract.instructions()) {
+			if (!(insn instanceof FieldInsnNode field) || !field.owner.equals(className)) continue;
+			int opcode = field.getOpcode();
+			if (opcode == Opcodes.GETFIELD) {
+				out.instance.add(field.name);
+				out.all.add(field.name);
+			} else if (opcode == Opcodes.GETSTATIC) {
+				out.staticReads.add(field.name);
+				out.all.add(field.name);
+			}
+		}
+		return out;
+	}
+
+	private static boolean hasOtherCandidate(Set<String> pool, String self) {
+		if (pool == null) return false;
+		for (String field : pool) {
+			if (!field.equals(self)) return true;
+		}
+		return false;
+	}
+
 	/** 该字段切片读取的、同样在本轮受补的其它字段（docs/initfix/03-runtime-driver.md §2 的依赖失败传播用）。 */
 	private static Set<String> dependencyOf(
 	 String fieldName, Map<String, List<FieldExtract>> extracts,
-	 String className, Set<String> acceptedFields) {
+	 String className, Set<String> acceptedFields, SameClassMethods same) {
 
 		Set<String>        deps   = new LinkedHashSet<>();
 		List<FieldExtract> feList = extracts.get(fieldName);
 		if (feList == null) return deps;
 		for (FieldExtract fe : feList) {
-			for (AbstractInsnNode n : fe.instructions()) {
-				if (!(n instanceof FieldInsnNode fld)) continue;
-				if (!fld.owner.equals(className)) continue;
-				if (fld.name.equals(fieldName) || !acceptedFields.contains(fld.name)) continue;
-				int op = fld.getOpcode();
-				if (op == Opcodes.GETFIELD || op == Opcodes.GETSTATIC) deps.add(fld.name);
+			SameClassReads reads = readsOf(fe, className, same);
+			for (String name : reads.all) {
+				if (name.equals(fieldName) || !acceptedFields.contains(name)) continue;
+				deps.add(name);
 			}
 		}
 		return deps;
@@ -4079,7 +4215,8 @@ public class InitFix {
 	private static List<String> topoSortFields(
 	 Set<String> fields,
 	 Map<String, List<FieldExtract>> extracts,
-	 String className) {
+	 String className,
+	 SameClassMethods same) {
 
 		Map<String, Set<String>> deps = new LinkedHashMap<>();
 		for (String f : fields) {
@@ -4087,15 +4224,10 @@ public class InitFix {
 			List<FieldExtract> feList = extracts.get(f);
 			if (feList != null) {
 				for (FieldExtract fe : feList) {
-					for (AbstractInsnNode n : fe.instructions()) {
-						if (!(n instanceof FieldInsnNode fld)) continue;
-						if (!fld.owner.equals(className)) continue;
-						if (fld.name.equals(f)) continue;
-						if (!fields.contains(fld.name)) continue;
-						int op = fld.getOpcode();
-						if (op == Opcodes.GETFIELD || op == Opcodes.GETSTATIC) {
-							d.add(fld.name);
-						}
+					SameClassReads reads = readsOf(fe, className, same);
+					for (String name : reads.all) {
+						if (name.equals(f) || !fields.contains(name)) continue;
+						d.add(name);
 					}
 				}
 			}
@@ -4122,9 +4254,10 @@ public class InitFix {
 	 * @return 环成员集合；无环返回空集
 	 */
 	private static Set<String> cycleMembers(
-	 Set<String> fields, Map<String, List<FieldExtract>> extracts, String className) {
+	 Set<String> fields, Map<String, List<FieldExtract>> extracts, String className,
+	 SameClassMethods same) {
 
-		Map<String, Set<String>> deps = dependencyGraph(fields, extracts, className);
+		Map<String, Set<String>> deps = dependencyGraph(fields, extracts, className, same);
 
 		Map<String, Integer> index   = new HashMap<>();
 		Map<String, Integer> lowlink = new HashMap<>();
@@ -4203,7 +4336,8 @@ public class InitFix {
 
 	/** 依赖图：字段 -> 它在本轮受补集合内读到的其它字段（与拓扑排序同一口径）。 */
 	private static Map<String, Set<String>> dependencyGraph(
-	 Set<String> fields, Map<String, List<FieldExtract>> extracts, String className) {
+	 Set<String> fields, Map<String, List<FieldExtract>> extracts, String className,
+	 SameClassMethods same) {
 
 		Map<String, Set<String>> deps = new LinkedHashMap<>();
 		for (String f : fields) {
@@ -4211,13 +4345,10 @@ public class InitFix {
 			List<FieldExtract> feList = extracts.get(f);
 			if (feList != null) {
 				for (FieldExtract fe : feList) {
-					for (AbstractInsnNode n : fe.instructions()) {
-						if (!(n instanceof FieldInsnNode fld)) continue;
-						if (!fld.owner.equals(className)) continue;
-						if (fld.name.equals(f)) continue;
-						if (!fields.contains(fld.name)) continue;
-						int op = fld.getOpcode();
-						if (op == Opcodes.GETFIELD || op == Opcodes.GETSTATIC) d.add(fld.name);
+					SameClassReads reads = readsOf(fe, className, same);
+					for (String name : reads.all) {
+						if (name.equals(f) || !fields.contains(name)) continue;
+						d.add(name);
 					}
 				}
 			}
@@ -4242,7 +4373,8 @@ public class InitFix {
 	 Set<String> acceptedInstance, Set<String> acceptedStatic,
 	 Map<String, List<FieldExtract>> instanceExtracts,
 	 Map<String, List<FieldExtract>> staticExtracts,
-	 Set<String> depInstance, Set<String> depStatic, String className) {
+	 Set<String> depInstance, Set<String> depStatic, String className,
+	 SameClassMethods same) {
 
 		// 跨组依赖必须可见：实例切片可以读静态字段，静态 <clinit> 也可以读实例字段吗？
 		// 后者不需要（<clinit> 无 this），但统一用并集不会有副作用 ——
@@ -4251,7 +4383,17 @@ public class InitFix {
 		depAll.addAll(depStatic);
 
 		for (String f : acceptedInstance) {
-			for (String dep : dependencyOf(f, instanceExtracts, className, depAll)) {
+			List<FieldExtract> feList = instanceExtracts.get(f);
+			if (feList != null) {
+				for (FieldExtract fe : feList) {
+					SameClassReads reads = readsOf(fe, className, same);
+					if (reads.unresolved && hasOtherCandidate(depAll, f)) {
+						return "instance field '" + f
+						       + "' calls a same-class method whose body cannot be analyzed";
+					}
+				}
+			}
+			for (String dep : dependencyOf(f, instanceExtracts, className, depAll, same)) {
 				// 依赖可以在实例侧或静态侧被放行（跨组依赖是合法的）
 				if (!acceptedInstance.contains(dep) && !acceptedStatic.contains(dep)) {
 					return "instance field '" + f + "' reads '" + dep
@@ -4261,7 +4403,17 @@ public class InitFix {
 		}
 
 		for (String f : acceptedStatic) {
-			for (String dep : dependencyOf(f, staticExtracts, className, depAll)) {
+			List<FieldExtract> feList = staticExtracts.get(f);
+			if (feList != null) {
+				for (FieldExtract fe : feList) {
+					SameClassReads reads = readsOf(fe, className, same);
+					if (reads.unresolved && hasOtherCandidate(depAll, f)) {
+						return "static field '" + f
+						       + "' calls a same-class method whose body cannot be analyzed";
+					}
+				}
+			}
+			for (String dep : dependencyOf(f, staticExtracts, className, depAll, same)) {
 				if (!acceptedInstance.contains(dep) && !acceptedStatic.contains(dep)) {
 					return "static field '" + f + "' reads '" + dep
 					       + "' which is not patched (and not zero-value equivalent)";
@@ -4597,33 +4749,32 @@ public class InitFix {
 	 Set<String> acceptedInstance,
 	 Set<String> acceptedStatic,
 	 Set<String> allNewInstance,
-	 Set<String> allNewStatic) {
+	 Set<String> allNewStatic,
+	 SameClassMethods same) {
 
 		if (feList == null) return null;
+		boolean failClosedOnUnresolved =
+		 hasOtherCandidate(allNewInstance, self) || hasOtherCandidate(allNewStatic, self);
 
 		for (FieldExtract fe : feList) {
-			for (AbstractInsnNode n : fe.instructions()) {
-				if (!(n instanceof FieldInsnNode fld)) continue;
-				if (!fld.owner.equals(className)) continue;
-
-				int op = fld.getOpcode();
-				if (op == Opcodes.GETFIELD
-				    && allNewInstance != null
-				    && acceptedInstance != null
-				    && allNewInstance.contains(fld.name)
-				    && !fld.name.equals(self)
-				    && !acceptedInstance.contains(fld.name)) {
-					return "reads new instance field '" + fld.name
-					       + "' which is not patched";
+			SameClassReads reads = readsOf(fe, className, same);
+			if (reads.unresolved && failClosedOnUnresolved) {
+				return "calls a same-class method whose body cannot be analyzed";
+			}
+			if (allNewInstance != null && acceptedInstance != null) {
+				for (String name : reads.instance) {
+					if (allNewInstance.contains(name) && !name.equals(self)
+					    && !acceptedInstance.contains(name)) {
+						return "reads new instance field '" + name + "' which is not patched";
+					}
 				}
-				if (op == Opcodes.GETSTATIC
-				    && allNewStatic != null
-				    && acceptedStatic != null
-				    && allNewStatic.contains(fld.name)
-				    && !fld.name.equals(self)
-				    && !acceptedStatic.contains(fld.name)) {
-					return "reads new static field '" + fld.name
-					       + "' which is not patched";
+			}
+			if (allNewStatic != null && acceptedStatic != null) {
+				for (String name : reads.staticReads) {
+					if (allNewStatic.contains(name) && !name.equals(self)
+					    && !acceptedStatic.contains(name)) {
+						return "reads new static field '" + name + "' which is not patched";
+					}
 				}
 			}
 		}

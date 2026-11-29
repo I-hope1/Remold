@@ -136,6 +136,60 @@ class ValueTypeReplayRuntimeTest {
 		assertEquals(0, built.get(), "W3 must not construct a new value when W2 fails");
 	}
 
+	// ==================== nullable constant values (ACONST_NULL) ====================
+
+	@Test
+	void nullOldValueIsReplacedByANonNullString() throws Throwable {
+		HotswapBridge.ReferenceFieldSlot slot = instanceSlot("ref");
+		ProbeFixture probe = new ProbeFixture();
+		probe.ref = null;
+
+		HotswapBridge.ReferenceReplayOutcome outcome = HotswapBridge.replayReferenceField(
+		 slot, probe, null, () -> "ok", 1, NO_HOOK);
+
+		assertEquals(HotswapBridge.ReferenceReplayOutcome.WRITTEN, outcome);
+		assertEquals("ok", probe.ref);
+	}
+
+	@Test
+	void nonNullStringIsReplacedByNull() throws Throwable {
+		HotswapBridge.ReferenceFieldSlot slot = instanceSlot("ref");
+		ProbeFixture probe = new ProbeFixture();
+		probe.ref = "old";
+
+		HotswapBridge.ReferenceReplayOutcome outcome = HotswapBridge.replayReferenceField(
+		 slot, probe, "old", () -> null, 1, NO_HOOK);
+
+		assertEquals(HotswapBridge.ReferenceReplayOutcome.WRITTEN, outcome);
+		assertNull(probe.ref, "an initializer that now constructs null must write null");
+	}
+
+	@Test
+	void nullOldValueIsReplacedByANonNullBoxedInteger() throws Throwable {
+		HotswapBridge.ReferenceFieldSlot slot = instanceSlot("ref");
+		ProbeFixture probe = new ProbeFixture();
+		probe.ref = null;
+
+		HotswapBridge.ReferenceReplayOutcome outcome = HotswapBridge.replayReferenceField(
+		 slot, probe, null, () -> Integer.valueOf(7), 1, NO_HOOK);
+
+		assertEquals(HotswapBridge.ReferenceReplayOutcome.WRITTEN, outcome);
+		assertEquals(Integer.valueOf(7), probe.ref);
+	}
+
+	@Test
+	void nonNullBoxedIntegerIsReplacedByNull() throws Throwable {
+		HotswapBridge.ReferenceFieldSlot slot = instanceSlot("ref");
+		ProbeFixture probe = new ProbeFixture();
+		probe.ref = Integer.valueOf(3);
+
+		HotswapBridge.ReferenceReplayOutcome outcome = HotswapBridge.replayReferenceField(
+		 slot, probe, Integer.valueOf(3), () -> null, 1, NO_HOOK);
+
+		assertEquals(HotswapBridge.ReferenceReplayOutcome.WRITTEN, outcome);
+		assertNull(probe.ref);
+	}
+
 	// ==================== W1-W4 success / skip / exhaustion ====================
 
 	@Test

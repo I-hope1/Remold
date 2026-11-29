@@ -1,6 +1,10 @@
 package remold.ref;
 
 import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.ConstantDynamic;
+import org.objectweb.asm.Handle;
+import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldNode;
@@ -463,6 +467,79 @@ public final class RemovedMemberReaders {
 		return List.copyOf(out);
 	}
 
+	/**
+	 * 从类的 {@code invokedynamic} / {@code ConstantDynamic} 引导参数中提取 {@code Handle} 目标引用。
+	 *
+	 * <p>用于捕捉运行期由 {@code LambdaMetafactory} 等生成的隐藏类（例如方法引用 {@code this::foo}）：
+	 * 隐藏类在宿主重定义后仍存活于堆上，但宿主的“新”字节码已经删掉了原 {@code BootstrapMethods} 条目，
+	 * 只能从宿主“旧”字节码的引导参数里还原这些隐式读者。</p>
+	 */
+	public static List<Ref> bootstrapMethodHandleRefs(byte[] classBytes) {
+		if (classBytes == null || classBytes.length == 0) return List.of();
+		Set<Ref> out = new LinkedHashSet<>();
+		new ClassReader(classBytes).accept(new ClassVisitor(Opcodes.ASM9) {
+			@Override
+			public MethodVisitor visitMethod(int access, String name, String descriptor,
+			                                 String signature, String[] exceptions) {
+				return new MethodVisitor(Opcodes.ASM9) {
+					@Override
+					public void visitInvokeDynamicInsn(String indyName, String indyDesc,
+					                                   Handle bsm, Object... bsmArgs) {
+						collectHandleArgs(bsmArgs, out);
+					}
+
+					@Override
+					public void visitLdcInsn(Object value) {
+						if (value instanceof ConstantDynamic) {
+							collectConstantDynamic((ConstantDynamic) value, out);
+						}
+					}
+				};
+			}
+		}, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+		return List.copyOf(out);
+	}
+
+	private static void collectConstantDynamic(ConstantDynamic condy, Set<Ref> out) {
+		int count = condy.getBootstrapMethodArgumentCount();
+		for (int i = 0; i < count; i++) {
+			Object arg = condy.getBootstrapMethodArgument(i);
+			if (arg instanceof Handle) {
+				addHandleRef((Handle) arg, out);
+			} else if (arg instanceof ConstantDynamic) {
+				collectConstantDynamic((ConstantDynamic) arg, out);
+			}
+		}
+	}
+
+	private static void collectHandleArgs(Object[] bsmArgs, Set<Ref> out) {
+		if (bsmArgs == null) return;
+		for (Object arg : bsmArgs) {
+			if (arg instanceof Handle) {
+				addHandleRef((Handle) arg, out);
+			} else if (arg instanceof ConstantDynamic) {
+				collectConstantDynamic((ConstantDynamic) arg, out);
+			}
+		}
+	}
+
+	private static void addHandleRef(Handle h, Set<Ref> out) {
+		int tag = h.getTag();
+		String kind;
+		if (tag == Opcodes.H_GETFIELD || tag == Opcodes.H_PUTFIELD
+		    || tag == Opcodes.H_GETSTATIC || tag == Opcodes.H_PUTSTATIC) {
+			kind = KIND_FIELD;
+		} else if (tag == Opcodes.H_INVOKEINTERFACE) {
+			kind = KIND_INTERFACE_METHOD;
+		} else if (tag == Opcodes.H_INVOKEVIRTUAL || tag == Opcodes.H_INVOKESPECIAL
+		           || tag == Opcodes.H_INVOKESTATIC || tag == Opcodes.H_NEWINVOKESPECIAL) {
+			kind = KIND_METHOD;
+		} else {
+			return;
+		}
+		out.add(new Ref(kind, h.getOwner(), h.getName(), h.getDesc()));
+	}
+
 	private static int u2(byte[] b, int offset) {
 		if (offset < 0 || offset + 1 >= b.length) {
 			throw new IllegalArgumentException("truncated class file at " + offset);
@@ -697,6 +774,17 @@ public final class RemovedMemberReaders {
 	                          Map<String, TypeInfo> postWorld,
 	                          Map<String, byte[]> postChangeBytes,
 	                          Collection<RemovedMember> removed) {
+		return find(preWorld, postWorld, postChangeBytes, Map.of(), removed);
+	}
+
+	/**
+	 * 带额外隐式读者（如旧字节码 {@code BootstrapMethods} 派生的运行期隐藏 lambda 类）的扫描入口。
+	 */
+	public static Result find(Map<String, TypeInfo> preWorld,
+	                          Map<String, TypeInfo> postWorld,
+	                          Map<String, byte[]> postChangeBytes,
+	                          Map<String, List<Ref>> extraReaderRefs,
+	                          Collection<RemovedMember> removed) {
 		List<Hit> hits = new ArrayList<>();
 		Set<String> inconclusive = new LinkedHashSet<>();
 		Map<String, List<String>> inconclusiveByOwner = new LinkedHashMap<>();
@@ -728,97 +816,120 @@ public final class RemovedMemberReaders {
 				globalInconclusive.add(msg);
 				continue;
 			}
-			for (Ref ref : classRefs) {
-				List<RemovedMember> candidates = byKey.get(ref.name() + ":" + ref.desc());
-				if (candidates == null) continue;
-				boolean refIsField = KIND_FIELD.equals(ref.kind());
-				for (RemovedMember m : candidates) {
-					if (m.isField() != refIsField) continue;
-					// 解析之前就能证明无关的引用直接跳过：否则会用一个不属于工程世界的 owner 去解析，
-					// 得到 UNKNOWN，把无关引用当成"判不了"（前线 P0-3c：ArrayList.<init>(I)V 撞上
-					// 被删的 Hot.<init>(I)V，同 name+desc 使整轮扫描 inconclusive → 全量 fail-closed 拒绝）。
-					// 证明不了无关时一律保持原来的 resolve → UNKNOWN → inconclusive 路径。
-					if (provablyUnrelated(ref, m)) continue;
-					String where = reader + " -> " + ref.owner() + "." + ref.name() + ref.desc();
+			checkReaderRefs(reader, e.getValue(), classRefs, preWorld, postWorld, byKey, descendantsByOwner,
+			                hits, inconclusive, inconclusiveByOwner, retargeted, abstractMissing,
+			                dispatchShifted, incompatibleAccess);
+		}
 
-					if (m.isPrivate()) {
-						// private 成员的引用 owner 恒为声明类（JLS §6.6 + 强转），不需要解析。
-						if (ref.owner().equals(m.owner())) {
-							TypeInfo t = typeOf(postWorld, m.owner());
-							if (t == null) {
-								addInconclusive(inconclusive, inconclusiveByOwner, m.owner(), where + " (post)");
-							} else {
-								String key = m.name() + ":" + m.desc();
-								boolean exists = m.isField() ? t.fields().contains(key) : t.methods().contains(key);
-								if (!exists) {
-									hits.add(new Hit(m, reader, ref.owner(), ref.kind()));
-								} else if (isAccessKindMismatch(postWorld, m.owner(), m)) {
-									if (hasMatchingStaleInstruction(e.getValue(), ref, m.isField(), m.isStatic())) {
-										incompatibleAccess.add(new Hit(m, reader, ref.owner(), ref.kind(),
-											describeAccessMismatch(postWorld, m.owner(), m)));
-									}
+		if (extraReaderRefs != null && !extraReaderRefs.isEmpty()) {
+			for (Map.Entry<String, List<Ref>> e : extraReaderRefs.entrySet()) {
+				List<Ref> classRefs = e.getValue();
+				if (classRefs == null || classRefs.isEmpty()) continue;
+				checkReaderRefs(e.getKey(), null, classRefs, preWorld, postWorld, byKey, descendantsByOwner,
+				                hits, inconclusive, inconclusiveByOwner, retargeted, abstractMissing,
+				                dispatchShifted, incompatibleAccess);
+			}
+		}
+
+		return new Result(hits, new ArrayList<>(inconclusive), retargeted,
+		                  abstractMissing, dispatchShifted, incompatibleAccess,
+		                  inconclusiveByOwner, !globalInconclusive.isEmpty());
+	}
+
+	private static void checkReaderRefs(String reader,
+	                                    byte[] readerBytes,
+	                                    List<Ref> classRefs,
+	                                    Map<String, TypeInfo> preWorld,
+	                                    Map<String, TypeInfo> postWorld,
+	                                    Map<String, List<RemovedMember>> byKey,
+	                                    Map<String, Set<String>> descendantsByOwner,
+	                                    List<Hit> hits,
+	                                    Set<String> inconclusive,
+	                                    Map<String, List<String>> inconclusiveByOwner,
+	                                    List<Hit> retargeted,
+	                                    List<Hit> abstractMissing,
+	                                    List<Hit> dispatchShifted,
+	                                    List<Hit> incompatibleAccess) {
+		for (Ref ref : classRefs) {
+			List<RemovedMember> candidates = byKey.get(ref.name() + ":" + ref.desc());
+			if (candidates == null) continue;
+			boolean refIsField = KIND_FIELD.equals(ref.kind());
+			for (RemovedMember m : candidates) {
+				if (m.isField() != refIsField) continue;
+				if (provablyUnrelated(ref, m)) continue;
+				String where = reader + " -> " + ref.owner() + "." + ref.name() + ref.desc();
+
+				if (m.isPrivate()) {
+					// private 成员的引用 owner 恒为声明类（JLS §6.6 + 强转），不需要解析。
+					if (ref.owner().equals(m.owner())) {
+						TypeInfo t = typeOf(postWorld, m.owner());
+						if (t == null) {
+							addInconclusive(inconclusive, inconclusiveByOwner, m.owner(), where + " (post)");
+						} else {
+							String key = m.name() + ":" + m.desc();
+							boolean exists = m.isField() ? t.fields().contains(key) : t.methods().contains(key);
+							if (!exists) {
+								hits.add(new Hit(m, reader, ref.owner(), ref.kind()));
+							} else if (isAccessKindMismatch(postWorld, m.owner(), m)) {
+								if (readerBytes == null
+								    || hasMatchingStaleInstruction(readerBytes, ref, m.isField(), m.isStatic())) {
+									incompatibleAccess.add(new Hit(m, reader, ref.owner(), ref.kind(),
+										describeAccessMismatch(postWorld, m.owner(), m)));
 								}
 							}
 						}
+					}
+					continue;
+				}
+
+				if (m.participatesInVirtualDispatch()) {
+					Resolved directAfter = resolve(postWorld, ref, false);
+					if (directAfter.state() == State.FOUND && isAccessKindMismatch(postWorld, directAfter.declaring(), m)) {
+						if (readerBytes == null
+						    || hasMatchingStaleInstruction(readerBytes, ref, false, m.isStatic())) {
+							Hit hit = new Hit(m, reader, ref.owner(), ref.kind(),
+								describeAccessMismatch(postWorld, directAfter.declaring(), m));
+							incompatibleAccess.add(hit);
+						}
 						continue;
 					}
+					classifyDispatch(preWorld, postWorld, ref, m, reader, where,
+					                 descendantsByOwner.computeIfAbsent(m.owner(),
+					                     k -> descendantsOf(preWorld, k)),
+					                 hits, inconclusive, inconclusiveByOwner, abstractMissing, dispatchShifted);
+					continue;
+				}
 
-					if (m.participatesInVirtualDispatch()) {
-						// JVMS 5.4.3.3: 方法解析如果在目标类上找到 static 方法，直接抛 IncompatibleClassChangeError
-						Resolved directAfter = resolve(postWorld, ref, false);
-						if (directAfter.state() == State.FOUND && isAccessKindMismatch(postWorld, directAfter.declaring(), m)) {
-							// 两级漏斗精扫：仅当读者方法体指令中确实使用了陈旧的实例调用指令（invokevirtual等）时才拦截
-							if (hasMatchingStaleInstruction(e.getValue(), ref, false, m.isStatic())) {
+				Resolved before = resolve(preWorld, ref, m.isField());
+				if (before.state() == State.UNKNOWN) {
+					addInconclusive(inconclusive, inconclusiveByOwner, m.owner(), where + " (pre)");
+					continue;
+				}
+				if (before.state() != State.FOUND || !before.declaring().equals(m.owner())) {
+					continue;   // 这个引用本来指的就不是它
+				}
+
+				Resolved after = resolve(postWorld, ref, m.isField());
+				switch (after.state()) {
+					case NOT_FOUND -> hits.add(new Hit(m, reader, ref.owner(), ref.kind()));
+					case UNKNOWN   -> addInconclusive(inconclusive, inconclusiveByOwner, m.owner(), where + " (post)");
+					case FOUND     -> {
+						if (isAccessKindMismatch(postWorld, after.declaring(), m)) {
+							if (readerBytes == null
+							    || hasMatchingStaleInstruction(readerBytes, ref, m.isField(), m.isStatic())) {
 								Hit hit = new Hit(m, reader, ref.owner(), ref.kind(),
-									describeAccessMismatch(postWorld, directAfter.declaring(), m));
+									describeAccessMismatch(postWorld, after.declaring(), m));
 								incompatibleAccess.add(hit);
 							}
-							// 无论陈旧与否，该方法引用都已经解析为 static 方法，不参与实例虚分派，直接结束该引用的检查
-							continue;
-						}
-						classifyDispatch(preWorld, postWorld, ref, m, reader, where,
-						                 descendantsByOwner.computeIfAbsent(m.owner(),
-						                     k -> descendantsOf(preWorld, k)),
-						                 hits, inconclusive, inconclusiveByOwner, abstractMissing, dispatchShifted);
-						continue;
-					}
-
-					Resolved before = resolve(preWorld, ref, m.isField());
-					if (before.state() == State.UNKNOWN) {
-						addInconclusive(inconclusive, inconclusiveByOwner, m.owner(), where + " (pre)");
-						continue;
-					}
-					if (before.state() != State.FOUND || !before.declaring().equals(m.owner())) {
-						continue;   // 这个引用本来指的就不是它
-					}
-
-					Resolved after = resolve(postWorld, ref, m.isField());
-					switch (after.state()) {
-						case NOT_FOUND -> hits.add(new Hit(m, reader, ref.owner(), ref.kind()));
-						case UNKNOWN   -> addInconclusive(inconclusive, inconclusiveByOwner, m.owner(), where + " (post)");
-						case FOUND     -> {
-							// 静态性翻转（无论在自身还是父类）均会抛出 ICCE，必须记录为 incompatibleAccess
-							if (isAccessKindMismatch(postWorld, after.declaring(), m)) {
-								// 两级漏斗精扫：仅当读者方法体中确实使用了与旧静态性匹配的旧指令时才拦截
-								if (hasMatchingStaleInstruction(e.getValue(), ref, m.isField(), m.isStatic())) {
-									Hit hit = new Hit(m, reader, ref.owner(), ref.kind(),
-										describeAccessMismatch(postWorld, after.declaring(), m));
-									incompatibleAccess.add(hit);
-								}
-							} else if (!after.declaring().equals(m.owner())) {
-								// 同静态性只是"回退到父类的同名字段/方法"，旧字节码本来就能正确解析，属于合法回退
-								Hit hit = new Hit(m, reader, ref.owner(), ref.kind(),
-									describeFieldRetarget(postWorld, after.declaring(), m));
-								retargeted.add(hit);
-							}
+						} else if (!after.declaring().equals(m.owner())) {
+							Hit hit = new Hit(m, reader, ref.owner(), ref.kind(),
+								describeFieldRetarget(postWorld, after.declaring(), m));
+							retargeted.add(hit);
 						}
 					}
 				}
 			}
 		}
-		return new Result(hits, new ArrayList<>(inconclusive), retargeted,
-		                  abstractMissing, dispatchShifted, incompatibleAccess,
-		                  inconclusiveByOwner, !globalInconclusive.isEmpty());
 	}
 
 	/** 记录一条既进入汇总视图、又按被删成员 owner 归属的 {@code inconclusive}。 */

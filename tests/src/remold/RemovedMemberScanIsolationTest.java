@@ -1,6 +1,11 @@
 package remold;
 
 import org.junit.jupiter.api.Test;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Handle;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
 import remold.RemoldAgent.LayoutAction;
 import remold.RemoldAgent.LayoutDecision;
 import remold.RemoldAgent.Liveness;
@@ -139,5 +144,134 @@ class RemovedMemberScanIsolationTest {
 			Liveness.LIVE, Set.of(CLASS_B), out.get(CLASS_B));
 		assertEquals(LayoutAction.REJECT, rejectB.action(),
 			"a real out-of-batch reader must still refuse the removal");
+	}
+
+	@Test
+	void bootstrapMethodsMethodRefTargetBlocksMethodRemovalWhenHostIsLoaded() {
+		String hostInternal = "example/MethodRefHub";
+		String hostDot = "example.MethodRefHub";
+		byte[] v1 = buildHubWithMethodRefAndLambda(hostInternal, true);
+		byte[] v2 = buildHubWithMethodRefAndLambda(hostInternal, false);
+
+		List<RemovedMemberReaders.Ref> bsmRefs = RemovedMemberReaders.bootstrapMethodHandleRefs(v1);
+		assertTrue(bsmRefs.stream().anyMatch(r -> "formatFixed".equals(r.name()) && hostInternal.equals(r.owner())),
+			"bootstrapMethodHandleRefs must extract this::formatFixed Handle: " + bsmRefs);
+		assertTrue(bsmRefs.stream().anyMatch(r -> "lambda$make$0".equals(r.name())),
+			"bootstrapMethodHandleRefs must also see synthetic lambda Handle before filtering");
+
+		// Unloaded host cannot have spawned runtime hidden lambda classes.
+		RemoldAgent.loadedClassesMap.remove(hostDot);
+		assertTrue(RemovedMemberScanner.collectBootstrapMethodReaders(Map.of(hostInternal, v1)).isEmpty(),
+			"unloaded host must not produce synthetic hidden-lambda readers");
+
+		// Loaded host may have live Hub$$Lambda instances on the heap.
+		RemoldAgent.loadedClassesMap.put(hostDot, RemovedMemberScanIsolationTest.class);
+		try {
+			Map<String, List<RemovedMemberReaders.Ref>> extra =
+				RemovedMemberScanner.collectBootstrapMethodReaders(Map.of(hostInternal, v1));
+			assertTrue(extra.containsKey(hostInternal + "$$Lambda"));
+			List<RemovedMemberReaders.Ref> filtered = extra.get(hostInternal + "$$Lambda");
+			assertTrue(filtered.stream().anyMatch(r -> "formatFixed".equals(r.name())),
+				"method-ref target must remain as implicit hidden-lambda reader");
+			assertFalse(filtered.stream().anyMatch(r -> "lambda$make$0".equals(r.name())),
+				"host's own lambda$... synthetic method is owned by LambdaAligner and must be filtered");
+
+			RemovedMember removedFormatFixed = new RemovedMember(
+				hostInternal, "formatFixed", "()Ljava/lang/String;", false, true, false);
+			Map<String, byte[]> pre = Map.of(hostInternal, v1);
+			Map<String, byte[]> post = Map.of(hostInternal, v2);
+			RemovedMemberReaders.Result result = RemovedMemberReaders.find(
+				RemovedMemberReaders.universe(pre),
+				RemovedMemberReaders.universe(post),
+				post,
+				extra,
+				List.of(removedFormatFixed));
+
+			assertTrue(result.hasReaders(),
+				"deleting formatFixed() while v1 had this::formatFixed must be flagged");
+			assertEquals(hostInternal + "$$Lambda", result.hits().get(0).reader());
+
+			Map<String, List<RemovedMember>> removedByClass = Map.of(hostDot, List.of(removedFormatFixed));
+			Map<String, RemovedMemberScan> out = unscannedFor(removedByClass);
+			RemovedMemberScanner.applyScanResult(removedByClass, result, out);
+
+			LayoutDecision decision = LayoutDecisionEngine.decide(
+				hostDot, List.of(), "reject", Liveness.LIVE, Set.of(hostDot), out.get(hostDot));
+			assertEquals(LayoutAction.REJECT, decision.action(),
+				"removing method referenced by old BootstrapMethods must be rejected");
+			assertTrue(decision.reason() != null && decision.reason().contains("MethodRefHub$$Lambda"),
+				"rejection reason should name the implicit hidden-lambda reader: " + decision.reason());
+		} finally {
+			RemoldAgent.loadedClassesMap.remove(hostDot);
+		}
+	}
+
+	private static byte[] buildHubWithMethodRefAndLambda(String internalName, boolean v1) {
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS);
+		cw.visit(Opcodes.V11, Opcodes.ACC_PUBLIC, internalName, null, "java/lang/Object", null);
+
+		MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+		init.visitCode();
+		init.visitVarInsn(Opcodes.ALOAD, 0);
+		init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+		init.visitInsn(Opcodes.RETURN);
+		init.visitMaxs(0, 0);
+		init.visitEnd();
+
+		if (v1) {
+			MethodVisitor fmt = cw.visitMethod(Opcodes.ACC_PRIVATE, "formatFixed", "()Ljava/lang/String;", null, null);
+			fmt.visitCode();
+			fmt.visitLdcInsn("fixed");
+			fmt.visitInsn(Opcodes.ARETURN);
+			fmt.visitMaxs(0, 0);
+			fmt.visitEnd();
+
+			MethodVisitor lam = cw.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
+				"lambda$make$0", "()Ljava/lang/String;", null, null);
+			lam.visitCode();
+			lam.visitLdcInsn("lam");
+			lam.visitInsn(Opcodes.ARETURN);
+			lam.visitMaxs(0, 0);
+			lam.visitEnd();
+
+			Handle metafactory = new Handle(
+				Opcodes.H_INVOKESTATIC,
+				"java/lang/invoke/LambdaMetafactory",
+				"metafactory",
+				"(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;"
+					+ "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;"
+					+ "Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+				false);
+			MethodVisitor make = cw.visitMethod(Opcodes.ACC_PUBLIC, "make", "()Ljava/util/function/Supplier;", null, null);
+			make.visitCode();
+			make.visitVarInsn(Opcodes.ALOAD, 0);
+			make.visitInvokeDynamicInsn(
+				"get",
+				"(L" + internalName + ";)Ljava/util/function/Supplier;",
+				metafactory,
+				Type.getMethodType("()Ljava/lang/Object;"),
+				new Handle(Opcodes.H_INVOKEVIRTUAL, internalName, "formatFixed", "()Ljava/lang/String;", false),
+				Type.getMethodType("()Ljava/lang/String;"));
+			make.visitInsn(Opcodes.POP);
+			make.visitInvokeDynamicInsn(
+				"get",
+				"()Ljava/util/function/Supplier;",
+				metafactory,
+				Type.getMethodType("()Ljava/lang/Object;"),
+				new Handle(Opcodes.H_INVOKESTATIC, internalName, "lambda$make$0", "()Ljava/lang/String;", false),
+				Type.getMethodType("()Ljava/lang/String;"));
+			make.visitInsn(Opcodes.ARETURN);
+			make.visitMaxs(0, 0);
+			make.visitEnd();
+		} else {
+			MethodVisitor make = cw.visitMethod(Opcodes.ACC_PUBLIC, "make", "()Ljava/util/function/Supplier;", null, null);
+			make.visitCode();
+			make.visitInsn(Opcodes.ACONST_NULL);
+			make.visitInsn(Opcodes.ARETURN);
+			make.visitMaxs(0, 0);
+			make.visitEnd();
+		}
+		cw.visitEnd();
+		return cw.toByteArray();
 	}
 }

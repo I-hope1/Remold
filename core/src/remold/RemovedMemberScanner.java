@@ -200,10 +200,12 @@ final class RemovedMemberScanner {
 				    .map(RemovedMemberReaders.RemovedMember::name).collect(Collectors.toUnmodifiableList())));
 		}
 
+		Map<String, List<RemovedMemberReaders.Ref>> extraReaderRefs = collectBootstrapMethodReaders(oldBatchBytes);
 		RemovedMemberReaders.Result result;
 		try {
 			result = RemovedMemberReaders.find(RemovedMemberReaders.universe(pre),
-			                                   RemovedMemberReaders.universe(post), post, allRemoved);
+			                                   RemovedMemberReaders.universe(post), post,
+			                                   extraReaderRefs, allRemoved);
 		} catch (Throwable t) {
 			warn("[LAYOUT-READERS] reader scan failed (" + t + "); falling back to the liveness check.");
 			return out;
@@ -224,6 +226,39 @@ final class RemovedMemberScanner {
 		     + ", abstract-gaps=" + result.abstractMissing().size()
 		     + ", dispatch-shifts=" + result.dispatchShifted().size());
 		return out;
+	}
+
+	/**
+	 * 从本批已加载类的旧字节码中提取 {@code BootstrapMethods} 引导参数里的 {@code Handle} 目标，
+	 * 作为运行期隐藏类（如方法引用 {@code this::formatFixed} 产生的 {@code Host$$Lambda}）的隐式读者。
+	 *
+	 * <p>跳过宿主自身的 {@code lambda$...} 合成方法：那些由 {@link LambdaAligner} 在后续步骤
+	 * 负责保留/桥接/幽灵化，不应被当作悬空读者。</p>
+	 */
+	static Map<String, List<RemovedMemberReaders.Ref>> collectBootstrapMethodReaders(
+			Map<String, byte[]> oldBatchBytes) {
+		if (oldBatchBytes == null || oldBatchBytes.isEmpty()) return Map.of();
+		Map<String, List<RemovedMemberReaders.Ref>> extra = new LinkedHashMap<>();
+		for (Map.Entry<String, byte[]> e : oldBatchBytes.entrySet()) {
+			String hostInternal = e.getKey();
+			if (hostInternal == null || e.getValue() == null) continue;
+			if (!loadedClassesMap.containsKey(dotted(hostInternal))) continue;
+			List<RemovedMemberReaders.Ref> refs;
+			try {
+				refs = RemovedMemberReaders.bootstrapMethodHandleRefs(e.getValue());
+			} catch (Throwable ignored) {
+				continue;
+			}
+			List<RemovedMemberReaders.Ref> filtered = new ArrayList<>();
+			for (RemovedMemberReaders.Ref ref : refs) {
+				if (ref.owner().equals(hostInternal) && ref.name().startsWith("lambda$")) continue;
+				filtered.add(ref);
+			}
+			if (!filtered.isEmpty()) {
+				extra.put(hostInternal + "$$Lambda", filtered);
+			}
+		}
+		return extra;
 	}
 
 	/**

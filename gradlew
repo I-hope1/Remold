@@ -86,6 +86,21 @@ APP_BASE_NAME=${0##*/}
 # Discard cd standard output in case $CDPATH is set (https://github.com/gradle/gradle/issues/25036)
 APP_HOME=$( cd "${APP_HOME:-./}" > /dev/null && pwd -P ) || exit
 
+# SANDBOX_GRADLE_HOME: agent sandboxes may forbid writes outside the workspace. The wrapper
+# takes an exclusive lock on $GRADLE_USER_HOME/wrapper/dists/*.zip.lck, so it fails with
+# "Permission denied" before any build. Probe $HOME for real writability (test -w lies under
+# such sandboxes) and fall back to a repo-local Gradle home. Explicit env always wins.
+if [ -z "${GRADLE_USER_HOME:-}" ]; then
+    if mkdir -p "${HOME}/.gradle" 2>/dev/null &&
+       ( : > "${HOME}/.gradle/.gradlew-write-probe.$$" ) 2>/dev/null; then
+        rm -f "${HOME}/.gradle/.gradlew-write-probe.$$"
+    else
+        GRADLE_USER_HOME="$APP_HOME/.gradle-user"
+        export GRADLE_USER_HOME
+    fi
+fi
+
+
 # Use the maximum available, or set MAX_FD != -1 to use that value.
 MAX_FD=maximum
 

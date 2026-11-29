@@ -17,3 +17,4 @@ core/libs/tool.lib
 .sources/
 /deploy.bat
 tests/classes/
+.gradle-user/

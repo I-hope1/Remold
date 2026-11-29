@@ -381,6 +381,7 @@ public class InitFix {
 			fields.addAll(input.diff().addedStaticFields);
 			fields.addAll(scanReinitFields(input.diff().newClass).keySet());
 			fields.addAll(ledgerSnapshot(input.host()).keySet());
+			fields.addAll(valueReplayPlannedFields(input));
 			candidates.put(batchHostKey(context, input.host()), fields);
 		}
 		for (ClassDefinition definition : definitions) {
@@ -412,6 +413,7 @@ public class InitFix {
 			fields.addAll(diff.addedStaticFields);
 			fields.addAll(scanReinitFields(diff.newClass).keySet());
 			fields.addAll(ledgerSnapshot(input.host()).keySet());
+			fields.addAll(valueReplayPlannedFields(input));
 			candidates.put(batchHostKey(context, input.host()), fields);
 		}
 		BATCH_CONTEXT.set(new BatchContext(context.bytesByLoader(), candidates, inputs,
@@ -2240,6 +2242,9 @@ public class InitFix {
 			                 + ", this round falls back to the regular InitFix pass only: " + e);
 			return ValueReplayRound.EMPTY;
 		}
+		// A field handed off to another channel (@RemoldReinit / added / type-changed / L1 / ledger)
+		// must not keep an applied record that decides a later round after that channel is removed.
+		for (String claimed : claimedFields) valueReplayAppliedRemove(host, claimed);
 		Map<String, ValueTypeReplay.Field> planned = new LinkedHashMap<>();
 		Map<String, ValueTypeReplay.Carved> carved = new LinkedHashMap<>();
 		for (Map.Entry<String, ValueTypeReplay.Field> entry : detailed.plan().fields().entrySet()) {
@@ -2259,12 +2264,42 @@ public class InitFix {
 		Map<String, ValueTypeReplay.Reason> rejected = new LinkedHashMap<>();
 		Map<String, String> details = new LinkedHashMap<>();
 		for (Map.Entry<String, ValueTypeReplay.Reason> entry : detailed.plan().rejected().entrySet()) {
+			// Analysis-time rejection means the field was NOT written this round. Keeping the
+			// previous applied record would falsely skip a later round that changes the value back.
+			valueReplayAppliedRemove(host, entry.getKey());
 			if (claimedFields.contains(entry.getKey())) continue;
 			rejected.put(entry.getKey(), entry.getValue());
 			String detail = detailed.plan().details().get(entry.getKey());
 			details.put(entry.getKey(), detail == null ? "" : detail);
 		}
 		return new ValueReplayRound(planned, carved, rejected, details);
+	}
+
+	/**
+	 * Value-type replay fields this host is expected to write in the current batch.
+	 *
+	 * <p>The batch dependency graph is built before {@code transformNow} runs for each host, so a
+	 * consumer (e.g. {@code VrA.x = VrB.ORIGIN.x() + 1}) cannot see the provider's replay plan yet.
+	 * Registering the planned fields as batch candidates here lets {@code batchDependencyOf} emit the
+	 * cross-class edge, which orders the provider before the consumer and rejects the consumer when
+	 * the provider is rejected. The real transform still computes its own plan with the exact claim set.</p>
+	 */
+	private static Set<String> valueReplayPlannedFields(BatchInput input) {
+		if (input == null || input.host() == null || !valueReplayEnabled()) return Set.of();
+		ClassDiff diff = input.diff();
+		if (diff == null || diff.oldClass == null || diff.newClass == null) return Set.of();
+		Class<?> host = input.host();
+		Set<String> claimed = new LinkedHashSet<>();
+		claimed.addAll(diff.addedInstanceFields);
+		claimed.addAll(diff.addedStaticFields);
+		if (diff.typeChangedFields != null) claimed.addAll(diff.typeChangedFields);
+		claimed.addAll(scanReinitFields(diff.newClass).keySet());
+		claimed.addAll(ledgerSnapshot(host).keySet());
+		Set<String> applyTargetClasses = new LinkedHashSet<>();
+		for (ApplyInitializerReplay.ReplayField replay : ApplyInitializerReplay.plan(host, diff).fields().values()) {
+			if (replay != null && replay.targetClass() != null) applyTargetClasses.add(replay.targetClass());
+		}
+		return planValueReplay(host, diff, claimed, applyTargetClasses).planned().keySet();
 	}
 
 	/** 拒绝原因统一带 §6 判决码（英文，进 PatchReport 与 transform 的 warn 出口）。 */
@@ -2779,7 +2814,6 @@ public class InitFix {
 			new ClassReader(newBytes).accept(newClass, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
 		}
 		int hostVersion = newClass.version;
-		SameClassMethods sameClassMethods = new SameClassMethods(newClass, className);
 
 		Map<String, FieldNode> fieldNodes = new HashMap<>();
 		for (FieldNode fn : newClass.fields) {
@@ -2813,6 +2847,7 @@ public class InitFix {
 		// 宿主 Nest 视图：docs/initfix/01-safety-gate.md §3 的"全 Nest 单写证明"与 §1 T0 的"无写入"判定都基于它。
 		// 全程只读字节码，不调用 Class.forName，避免在 transform 线程上触发类加载死锁。
 		HierarchyTreeOracle oracle = new HierarchyTreeOracle(host == null ? null : host.getClassLoader(), newClass);
+		SameClassMethods sameClassMethods = new SameClassMethods(newClass, className, oracle);
 		InitFixSafetyGate.NestView nest = InitFixSafetyGate.NestView.of(host, newClass, oracle);
 
 		//region docs/initfix/03-runtime-driver.md §4 存量重置扩展：候选集
@@ -3237,7 +3272,8 @@ public class InitFix {
 			if (BATCH_CONTEXT.get() != null) {
 				for (String field : new ArrayList<>(acceptedInstance)) {
 					Optional<Set<InitFixBatchGraph.FieldKey>> deps =
-					 batchDependencyOf(field, instanceExtracts, className, host.getClassLoader(), oracle);
+					 batchDependencyOf(field, instanceExtracts, className, host.getClassLoader(), oracle,
+					  sameClassMethods);
 					if (deps.isEmpty()) {
 						instanceDecisions.put(field, FieldDecision.rejected(
 						 "cross-class dependency unavailable: batch candidate bytes are missing"));
@@ -3248,7 +3284,8 @@ public class InitFix {
 				}
 				for (String field : new ArrayList<>(acceptedStatic)) {
 					Optional<Set<InitFixBatchGraph.FieldKey>> deps =
-					 batchDependencyOf(field, staticExtracts, className, host.getClassLoader(), oracle);
+					 batchDependencyOf(field, staticExtracts, className, host.getClassLoader(), oracle,
+					  sameClassMethods);
 					if (deps.isEmpty()) {
 						staticDecisions.put(field, FieldDecision.rejected(
 						 "cross-class dependency unavailable: batch candidate bytes are missing"));
@@ -4040,15 +4077,20 @@ public class InitFix {
 	 */
 	private static Optional<Set<InitFixBatchGraph.FieldKey>> batchDependencyOf(
 	 String fieldName, Map<String, List<FieldExtract>> extracts, String className,
-	 ClassLoader loader, HierarchyTreeOracle oracle) {
+	 ClassLoader loader, HierarchyTreeOracle oracle, SameClassMethods same) {
 		Set<InitFixBatchGraph.FieldKey> deps = new LinkedHashSet<>();
 		BatchContext context = BATCH_CONTEXT.get();
 		if (context == null) return Optional.of(deps);
 		List<FieldExtract> fieldExtracts = extracts.get(fieldName);
 		if (fieldExtracts == null) return Optional.of(deps);
 		Map<String, byte[]> batchBytes = context.bytesByLoader().get(loader);
+		boolean otherBatchCandidate = hasOtherBatchCandidate(context, className, loader);
 		for (FieldExtract extract : fieldExtracts) {
-			for (AbstractInsnNode insn : extract.instructions()) {
+			SameClassReads reads = readsOf(extract, className, same);
+			// Same-class helper bodies are expanded by SameClassMethods: an unanalysable body can hide
+			// arbitrary cross-class reads. Fail closed only when another batch candidate could be read.
+			if (reads.unresolved && otherBatchCandidate) return Optional.empty();
+			for (AbstractInsnNode insn : reads.reachable) {
 				if (!(insn instanceof FieldInsnNode access)) continue;
 				int opcode = access.getOpcode();
 				if (opcode != Opcodes.GETFIELD && opcode != Opcodes.GETSTATIC) continue;
@@ -4077,6 +4119,23 @@ public class InitFix {
 	}
 
 	/**
+	 * Whether another host in the batch has candidate fields. Used to decide whether an unanalysable
+	 * helper body can hide a pending cross-class read (same-class candidates are handled by the local
+	 * dependency/closure gates with more specific reasons).
+	 */
+	private static boolean hasOtherBatchCandidate(BatchContext context, String className,
+	                                              ClassLoader loader) {
+		String selfKey = batchHostKey(context, className, loader);
+		String selfDotted = Names.external(className);
+		for (Map.Entry<String, Set<String>> entry : context.candidateFields().entrySet()) {
+			boolean sameHost = entry.getKey().equals(selfKey)
+			 || entry.getKey().endsWith(":" + selfDotted);
+			if (!sameHost && !entry.getValue().isEmpty()) return true;
+		}
+		return false;
+	}
+
+	/**
 	 * Same-class helper-call expansion for field initializer dependency discovery.
 	 *
 	 * <p>Direct field instructions in the initializer slice miss values produced by same-class helper
@@ -4091,16 +4150,30 @@ public class InitFix {
 	private static final class SameClassMethods {
 		private static final int MAX_DEPTH = 16;
 
+		private final ClassNode newClass;
 		private final String className;
 		private final Map<String, MethodNode> byKey;
+		private final Set<String> thisCompatible;
+		private final HierarchyTreeOracle oracle;
 
-		SameClassMethods(ClassNode newClass, String className) {
+		SameClassMethods(ClassNode newClass, String className, HierarchyTreeOracle oracle) {
+			this.newClass = newClass;
 			this.className = className;
+			this.oracle = oracle;
 			Map<String, MethodNode> map = new HashMap<>();
 			for (MethodNode method : newClass.methods) {
 				map.put(method.name + method.desc, method);
 			}
 			this.byKey = map;
+			Set<String> compatible = new LinkedHashSet<>();
+			if (className != null) compatible.add(className);
+			// Object is every class's supertype, but treating every Object parameter as "this" would
+			// turn ordinary pure calls (String.equals, StringBuilder.append) into false positives.
+			if (newClass.superName != null && !"java/lang/Object".equals(newClass.superName)) {
+				compatible.add(newClass.superName);
+			}
+			if (newClass.interfaces != null) compatible.addAll(newClass.interfaces);
+			this.thisCompatible = compatible;
 		}
 
 		SameClassReads reads(List<AbstractInsnNode> insns) {
@@ -4117,6 +4190,7 @@ public class InitFix {
 				return;
 			}
 			for (AbstractInsnNode insn : insns) {
+				out.reachable.add(insn);
 				if (insn instanceof FieldInsnNode field) {
 					if (!field.owner.equals(className)) continue;
 					int opcode = field.getOpcode();
@@ -4129,11 +4203,31 @@ public class InitFix {
 					}
 					continue;
 				}
+				if (insn instanceof InvokeDynamicInsnNode indy) {
+					followIndy(indy, visited, depth, out);
+					continue;
+				}
 				if (!(insn instanceof MethodInsnNode call)) continue;
 				int opcode = call.getOpcode();
+				if (opcode == Opcodes.INVOKEINTERFACE) {
+					// Interface dispatch can land in a lambda / method reference that reads this.
+					// When the receiver type was produced by an invokedynamic whose same-class target
+					// we already followed, the body is accounted for; otherwise fail closed.
+					if (!out.sameClassIndyTypes.contains(call.owner)) out.unresolved = true;
+					continue;
+				}
 				if (opcode != Opcodes.INVOKEVIRTUAL && opcode != Opcodes.INVOKESPECIAL
 				    && opcode != Opcodes.INVOKESTATIC) continue;
-				if (!call.owner.equals(className)) continue;
+				if (!call.owner.equals(className)) {
+					// An external helper receiving this (or a supertype of this) can read any field,
+					// including newly added ones. Follow its body when it is a static helper and the
+					// bytes are available; otherwise fail closed.
+					if (passesThisCompatible(call.desc)
+					    && !followExternalHelper(call, visited, depth, out)) {
+						out.unresolved = true;
+					}
+					continue;
+				}
 				// Constructors are not helpers: following a same-class <init> would scan the whole
 				// constructor and turn every field into a false mutual dependency.
 				if ("<init>".equals(call.name) || "<clinit>".equals(call.name)) continue;
@@ -4149,9 +4243,93 @@ public class InitFix {
 					out.unresolved = true;      // declared abstract/native same-class method
 					continue;
 				}
+				// A non-final instance method on a non-final class can be overridden by a subclass
+				// whose body reads fields this analysis cannot see.
+				if (opcode == Opcodes.INVOKEVIRTUAL
+				    && (newClass.access & Opcodes.ACC_FINAL) == 0
+				    && (callee.access & (Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL | Opcodes.ACC_STATIC)) == 0) {
+					out.unresolved = true;
+				}
 				if (!visited.add(key)) continue;   // self/mutual recursion guard
 				collect(callee.instructions, visited, depth + 1, out);
 			}
+		}
+
+		private void followIndy(InvokeDynamicInsnNode indy, Set<String> visited, int depth,
+		                        SameClassReads out) {
+			if (indy.bsmArgs == null) return;
+			for (Object argument : indy.bsmArgs) {
+				if (!(argument instanceof Handle handle)) continue;
+				if (!callOwnerIsClass(handle.getOwner())) continue;
+				if ("<init>".equals(handle.getName()) || "<clinit>".equals(handle.getName())) continue;
+				String key = handle.getName() + handle.getDesc();
+				MethodNode callee = byKey.get(key);
+				if (callee == null) {
+					out.unresolved = true;
+					continue;
+				}
+				if (callee.instructions == null || callee.instructions.size() == 0) {
+					out.unresolved = true;
+					continue;
+				}
+				Type indyResult = Type.getReturnType(indy.desc);
+				if (indyResult.getSort() == Type.OBJECT) {
+					out.sameClassIndyTypes.add(indyResult.getInternalName());
+				}
+				if (!visited.add(key)) continue;
+				collect(callee.instructions, visited, depth + 1, out);
+			}
+		}
+
+		/**
+		 * Follows a static external helper that receives {@code this}. Its body is scanned with the
+		 * host's class name as the read owner, so {@code Helper.read(host).second} contributes the same
+		 * dependency a direct {@code this.second} read would. Returns {@code false} when the body
+		 * cannot be resolved (missing bytes, missing method, or an unsupported non-static call).
+		 */
+		private boolean followExternalHelper(MethodInsnNode call, Set<String> visited, int depth,
+		                                     SameClassReads out) {
+			if (call.getOpcode() != Opcodes.INVOKESTATIC) return false;
+			if (oracle == null) return false;
+			String key = call.owner + "#" + call.name + call.desc;
+			if (visited.contains(key)) return true;
+			byte[] bytes;
+			try {
+				bytes = oracle.classBytes(call.owner);
+			} catch (RuntimeException failure) {
+				return false;
+			}
+			if (bytes == null) return false;
+			ClassNode helper = new ClassNode();
+			try {
+				new ClassReader(bytes).accept(helper, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+			} catch (RuntimeException failure) {
+				return false;
+			}
+			MethodNode callee = null;
+			for (MethodNode method : helper.methods) {
+				if (method.name.equals(call.name) && method.desc.equals(call.desc)) {
+					callee = method;
+					break;
+				}
+			}
+			if (callee == null || callee.instructions == null || callee.instructions.size() == 0) return false;
+			visited.add(key);
+			collect(callee.instructions, visited, depth + 1, out);
+			return true;
+		}
+
+		private boolean callOwnerIsClass(String owner) {
+			return className != null && className.equals(owner);
+		}
+
+		private boolean passesThisCompatible(String desc) {
+			for (Type argument : Type.getArgumentTypes(desc)) {
+				Type element = argument.getSort() == Type.ARRAY ? argument.getElementType() : argument;
+				if (element.getSort() != Type.OBJECT) continue;
+				if (thisCompatible.contains(element.getInternalName())) return true;
+			}
+			return false;
 		}
 	}
 
@@ -4159,6 +4337,8 @@ public class InitFix {
 		final Set<String> all = new LinkedHashSet<>();
 		final Set<String> instance = new LinkedHashSet<>();
 		final Set<String> staticReads = new LinkedHashSet<>();
+		final Set<String> sameClassIndyTypes = new LinkedHashSet<>();
+		final List<AbstractInsnNode> reachable = new ArrayList<>();
 		boolean unresolved;
 	}
 
@@ -4166,6 +4346,7 @@ public class InitFix {
 		if (same != null) return same.reads(extract.instructions());
 		SameClassReads out = new SameClassReads();
 		for (AbstractInsnNode insn : extract.instructions()) {
+			out.reachable.add(insn);
 			if (!(insn instanceof FieldInsnNode field) || !field.owner.equals(className)) continue;
 			int opcode = field.getOpcode();
 			if (opcode == Opcodes.GETFIELD) {

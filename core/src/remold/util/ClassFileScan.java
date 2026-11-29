@@ -34,6 +34,9 @@ public final class ClassFileScan {
 	/** Two files for the same class could not be ordered by modification time. */
 	public static final String TIMESTAMP_UNKNOWN = "TIMESTAMP-UNKNOWN";
 
+	/** A scanned class could not be recorded/queued by the startup sync (hash or queue failure). */
+	public static final String SYNC_FAILED = "SYNC-FAILED";
+
 	/** Recompiling is the only action that can make the same path loadable again. */
 	public static final String ACTION = "recompile it and hot-swap again";
 

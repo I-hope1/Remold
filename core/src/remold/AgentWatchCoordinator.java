@@ -223,7 +223,11 @@ final class AgentWatchCoordinator {
 				synchronized (fileDiskHashes) {
 					fileDiskHashes.put(CRC64.hashString(cName), diskHash);
 				}
-			} catch (Exception ignored) { }
+			} catch (Throwable t) {
+				// 这个类既没入队也没落指纹：静默吞掉就等于"它没被扫描到"，必须点名（C1）。
+				ClassFileScan.warnOnly(String.valueOf(path), ClassFileScan.SYNC_FAILED,
+					"could not queue " + cName + " for initial sync: " + ClassFileScan.describe(t));
+			}
 		}
 		// 入参 classes 是调用方在 FileWatcherService.restart 之前取的快照，此刻可能已过期
 		// （旧 watcher 排进 scheduler 的任务期间可能又有类被加载）。改走 triggerHotswap()，

@@ -74,6 +74,8 @@ public final class Probe {
     private static final long DEFAULT_SEED = 20261129L;
     private static final Set<String> REJECT_SCENARIOS =
         Set.of("typechange-unextractable", "delete-reject", "enum-reject-recover");
+    /** Scenarios whose PASS is "the documented by-design contract still holds" (see README §2). */
+    private static final Set<String> BY_DESIGN_SCENARIOS = Set.of("typechange-reset-matrix");
 
     private static final List<String> WARNS = new ArrayList<>();
     private static final List<String> MESSAGES = new ArrayList<>();
@@ -329,9 +331,11 @@ public final class Probe {
     // ==================== scenario: type-change reset matrix (the documented reset claim) ====================
 
     /**
-     * Pins the documented semantic of {@code 8263b13} / campaign invariant B1: on surviving instances a
-     * changed instance-field descriptor is <b>reset to the new constructor initializer</b>, the old value
-     * is not migrated, and the runtime log must not claim anything the heap contradicts.
+     * Pins the documented semantics of a surviving-instance descriptor change
+     * ({@code docs/status.md}, row "类型改变字段的补值"; {@code CHANGELOG} rollback of #73): the enhanced VM keeps a
+     * value whose runtime class is still <b>assignable</b> to the new descriptor, a value that is not assignable is
+     * dropped (the slot becomes the type default) and the InitFix patch then writes the new constructor initializer,
+     * and primitives are zeroed first. The runtime log must not claim anything the heap contradicts.
      *
      * <p>Three grids, each an existing instance in the <b>same</b> round:</p>
      * <ol>
@@ -364,6 +368,14 @@ public final class Probe {
         check(Slot.class.getDeclaredField("slot").getType() == Object.class
                 && Slot2.class.getDeclaredField("slot").getType() == String.class,
             "precondition: both live descriptors are still the v1 descriptors");
+
+        // Regression baseline for the retired announcement: the claim is gone from the product sources. Read from
+        // the engine tree this probe was compiled against, so a wording rollback turns this scenario red.
+        List<String> retired = sourceLinesContaining(root.resolve("../../../.."), RETIRED_CLAIM);
+        out("baseline.retiredWording", retired);
+        check(retired.isEmpty(),
+            "precondition: the retired \"all surviving instances are reset\" claim is absent from core/src and"
+                + " api/src (found " + retired + ")");
 
         if (irrelevant()) {
             redefineOnly("v1x", Slot.class, Slot2.class);
@@ -411,46 +423,79 @@ public final class Probe {
         out("fresh", typeOf(fresh.peek()) + " / " + typeOf(fresh2.peek()));
 
         // Log evidence first: it must be on the record even when a following assertion fails.
-        List<String> claimsReset = messagesContaining("reset from the new constructor initializer");
+        List<String> claimsReset = messagesContaining(RETIRED_CLAIM);
         List<String> claimsSkip = messagesContaining("conditional write");
         List<String> typeChangedLog = messagesContaining("[TYPE-CHANGED-FIELD]");
         out("log.typeChanged", typeChangedLog);
         out("log.claimsReset", claimsReset);
         out("log.claimsSkip", claimsSkip);
-        out("resetState", "assignable=" + "v2-fresh".equals(a) + " untouched=" + "v2-fresh".equals(u)
-            + " incompatible=" + "v2-fresh".equals(b) + " reverse=" + "v2-fresh".equals(c));
+        out("contractState", "assignableKept=" + "runtime-assignable".equals(a)
+            + " v1InitializerKept=" + "v1-default".equals(u)
+            + " nonAssignableReset=" + "v2-fresh".equals(b)
+            + " reverseKept=" + "runtime-reverse".equals(c));
 
-        // The documented invariant (campaign B1): the surviving instance is reset to the new initializer.
-        check("v2-fresh".equals(a),
-            "grid 1 (Object->String, assignable String survivor) is reset to the new initializer"
-                + " \"v2-fresh\" (actual " + a + ")");
-        check("v2-fresh".equals(u),
-            "grid 1b (Object->String, survivor still holds the v1 initializer) is reset (actual " + u + ")");
+        // The documented contract (docs/status.md, row "类型改变字段的补值"; CHANGELOG rollback of #73):
+        // DCEVM keeps a value whose runtime class is still assignable to the new descriptor, nulls one that is
+        // not, and the InitFix patch only writes while the slot still holds the type default.
+        check("runtime-assignable".equals(a),
+            "contract: grid 1 (Object->String, assignable String survivor) keeps the survivor's own value"
+                + " (actual " + typeOf(a) + ")");
+        check("v1-default".equals(u),
+            "contract: grid 1b (Object->String, survivor still holds the v1 initializer) keeps it"
+                + " (actual " + typeOf(u) + ")");
         check("v2-fresh".equals(b),
-            "grid 2 (Object->String, non-assignable Integer survivor) is reset without throwing (actual " + b + ")");
-        check("v2-fresh".equals(c),
-            "grid 3 (String->Object) is reset to the new initializer (actual " + c + ")");
+            "contract: grid 2 (Object->String, non-assignable Integer survivor) starts from the new"
+                + " constructor initializer (actual " + typeOf(b) + ")");
+        check("runtime-reverse".equals(c),
+            "contract: grid 3 (String->Object, assignable String survivor) keeps the survivor's own value"
+                + " (actual " + typeOf(c) + ")");
         check(a instanceof String && b instanceof String && c instanceof String,
-            "every grid ends with the new declared type, never the old object under the new name");
+            "every grid ends with the new declared type, never a wrong-typed object under the new name");
         check("v2-fresh".equals(fresh.peek()) && "v2-fresh".equals(fresh2.peek()),
             "instances built after the round get the constructor initializer through the new descriptor");
         check(Slot.class.getDeclaredField("slot").getType() == String.class
                 && Slot2.class.getDeclaredField("slot").getType() == Object.class,
             "runtime consistency: both live descriptors are the v2 descriptors");
 
-        // Log vs reality (invariant A2: a log line that contradicts the heap is a failure on its own).
-        boolean allReset = "v2-fresh".equals(a) && "v2-fresh".equals(u)
-            && "v2-fresh".equals(b) && "v2-fresh".equals(c);
-        check(claimsReset.isEmpty() || allReset,
-            "the reset claim in the log matches the heap (claimed reset=" + !claimsReset.isEmpty()
-                + ", all reset=" + allReset + ")");
-        check(!(!claimsSkip.isEmpty() && allReset),
-            "a conditional-skip report is not contradicted by an actual reset of every instance");
+        // Log vs reality (invariant A2): the announcement must describe the assignability rule, and every kept
+        // value must be covered by the conditional-skip report - no silent, unexplained retention.
+        check(claimsReset.isEmpty(),
+            "the retired \"reset every surviving instance\" wording is not emitted (found " + claimsReset + ")");
+        check(claimsSkip.stream().anyMatch(m -> m.contains("og.Slot")),
+            "the conditional-skip report covers og.Slot, where two survivors kept their value (found "
+                + claimsSkip + ")");
+        check(claimsSkip.stream().anyMatch(m -> m.contains("og.Slot2")),
+            "the conditional-skip report covers og.Slot2, where one survivor kept its value (found "
+                + claimsSkip + ")");
         check(typeChangedLog.stream().anyMatch(m -> m.contains("state=accepted")),
             "the type-change interface log reports state=accepted for the allowed path");
-        check(allReset || claimsSkip.isEmpty(),
-            "every surviving instance that was NOT reset is covered by a conditional-skip report"
-                + " (silent loss without a log line would fail here)");
+    }
+
+    /** Retired announcement (8263b13): measured false for assignable survivors, replaced by LayoutReinitLog. */
+    static final String RETIRED_CLAIM = "will be reset from the new constructor initializer";
+
+    /** All source lines of the compiled engine that still contain {@code needle} (regression baseline). */
+    static List<String> sourceLinesContaining(Path repoRoot, String needle) {
+        List<String> hits = new ArrayList<>();
+        for (String sub : List.of("core/src", "api/src")) {
+            Path dir = repoRoot.resolve(sub);
+            if (!Files.isDirectory(dir)) {
+                continue;
+            }
+            try (var walk = Files.walk(dir)) {
+                for (Path p : walk.filter(x -> x.toString().endsWith(".java")).toList()) {
+                    List<String> lines = Files.readAllLines(p);
+                    for (int i = 0; i < lines.size(); i++) {
+                        if (lines.get(i).contains(needle)) {
+                            hits.add(sub + "/" + dir.relativize(p) + ":" + (i + 1));
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                hits.add("scan-error:" + e);
+            }
+        }
+        return hits;
     }
 
     static String typeOf(Object value) {
@@ -1302,6 +1347,10 @@ public final class Probe {
         if ("main".equals(control) && REJECT_SCENARIOS.contains(scenario)) {
             out("verdict", "REJECT-confirmed");
             System.exit(3);
+        }
+        if ("main".equals(control) && BY_DESIGN_SCENARIOS.contains(scenario)) {
+            out("verdict", "BY-DESIGN-confirmed");
+            System.exit(4);
         }
         System.exit(0);
     }

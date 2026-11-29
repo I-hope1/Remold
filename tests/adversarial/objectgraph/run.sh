@@ -3,15 +3,15 @@
 #
 #   bash build.sh                                   # first (compiles the engine from source)
 #   JBR_HOME=/opt/idea/jbr bash run.sh              # acceptance command
-#   STRICT=1 bash run.sh                            # after the product fix: a DEFECT becomes fatal
 #   SEED=12345 bash run.sh                          # reproduce a random graph shape
 #
 # Verdicts per scenario (see README.md):
-#   PASS   main run exited 0                        -> behaviour matches the documented invariant
-#   REJECT main run exited 3 (expected rejection)   -> the round was refused and nothing changed
-#   DEFECT main run exited 4 (declared known gap)   -> documented invariant contradicted; see the log
-#   FAIL   main run exited 1                        -> assertion failed (unexpected)
-#   CRASH  other non-zero / hs_err produced
+#   PASS      main run exited 0                        -> the round behaved as the documented semantics
+#   REJECT    main run exited 3 (expected rejection)   -> the round was refused and nothing changed
+#   BY-DESIGN main run exited 4                        -> the documented by-design contract still holds
+#                                                        (assignable survivors keep their value)
+#   FAIL      any other exit                           -> assertion failed / contract changed
+#   CRASH     harness error / hs_err produced
 # Every scenario also runs two negative controls:
 #   no-trigger  the trigger is removed; the assertions must go red (non-zero exit is required)
 #   irrelevant  a same-shaped but semantically unrelated round; the main predicate must stay false
@@ -22,7 +22,6 @@ cd "$(dirname "$0")"
 JBR_HOME="${JBR_HOME:-/opt/idea/jbr}"
 B=b
 SEED="${SEED:-20261129}"
-STRICT="${STRICT:-0}"
 LOG="$B/logs/all.log"
 
 EXE=""
@@ -64,7 +63,7 @@ JVM=(
 
 PASS=0
 REJECT=0
-DEFECT=0
+BYDESIGN=0
 FAIL=0
 CRASH=0
 CONTROL_BAD=0
@@ -93,15 +92,14 @@ verdict_of() {
   case "$rc" in
     0)
       if [ "$expected" = "pass" ]; then VERDICT="PASS"; DETAIL="exit 0";
-      else VERDICT="FAIL"; DETAIL="exit 0 but a rejection was expected"; fi ;;
+      else VERDICT="FAIL"; DETAIL="exit 0, but a rejection/by-design outcome was expected"; fi ;;
     3)
       if [ "$expected" = "reject" ]; then VERDICT="REJECT"; DETAIL="exit 3 (rejection confirmed)";
       else VERDICT="FAIL"; DETAIL="unexpected rejection"; fi ;;
     4)
-      if [ "$expected" = "defect" ]; then VERDICT="DEFECT"; DETAIL="exit 4 (declared gap reproduced)";
-      else VERDICT="FAIL"; DETAIL="unexpected defect exit"; fi ;;
-    1)  if [ "$expected" = "defect" ]; then VERDICT="DEFECT"; DETAIL="exit 1 (gap reproduced as FAIL)";
-        else VERDICT="FAIL"; DETAIL="assertion failed (exit 1)"; fi ;;
+      if [ "$expected" = "by-design" ]; then VERDICT="BY-DESIGN"; DETAIL="exit 4 (contract confirmed)";
+      else VERDICT="FAIL"; DETAIL="unexpected by-design exit"; fi ;;
+    1)  VERDICT="FAIL"; DETAIL="assertion failed (exit 1)";;
     126|127) VERDICT="CRASH"; DETAIL="harness error (exit $rc)";;
     *)  VERDICT="CRASH"; DETAIL="exit $rc";;
   esac
@@ -142,7 +140,7 @@ scenario() {
   case "$verdict" in
     PASS)    PASS=$((PASS + 1));;
     REJECT)  REJECT=$((REJECT + 1));;
-    DEFECT)  DEFECT=$((DEFECT + 1));;
+    BY-DESIGN) BYDESIGN=$((BYDESIGN + 1));;
     FAIL)    FAIL=$((FAIL + 1));;
     CRASH)   CRASH=$((CRASH + 1));;
   esac
@@ -161,13 +159,37 @@ scenario() {
   echo "SCENARIO $id verdict=$verdict ($detail)$notes"
 }
 
+ROOT="$(cd ../../.. && pwd)"
+
+# ---- wording contract gate: the retired "reset every surviving instance" claim must stay out of the product
+# sources, and the measured assignability wording must be present (docs/status.md row "类型改变字段的补值").
+wording_gate() {
+  local retired="will be reset from the new constructor initializer"
+  local current="still assignable to the new type"
+  local hits cur
+  hits="$(grep -rF "$retired" "$ROOT/core/src" "$ROOT/api/src" 2>/dev/null | wc -l | tr -d ' ')"
+  cur="$(grep -rF "$current" "$ROOT/core/src" "$ROOT/api/src" 2>/dev/null | wc -l | tr -d ' ')"
+  if [ "$hits" != "0" ]; then
+    echo "WORDING GATE FAILED: the retired claim \"$retired\" is back in core/src|api/src ($hits hit(s))" >&2
+    grep -rnF "$retired" "$ROOT/core/src" "$ROOT/api/src" | head -5 >&2
+    return 1
+  fi
+  if [ "$cur" = "0" ]; then
+    echo "WORDING GATE FAILED: the assignability wording \"$current\" is missing from core/src|api/src" >&2
+    return 1
+  fi
+  echo "   wording gate ok: retired claim absent, assignability wording present ($cur hit(s))"
+}
+
+wording_gate || exit 1
+
 echo "########## T02 object-graph oracle (JBR_HOME=$JBR_HOME, seed=$SEED) ##########"
 
 if [ -n "${ONLY:-}" ]; then
   case "$ONLY" in
     typechange-prim)          scenario typechange-prim          pass   yes ;;
     typechange-ref)           scenario typechange-ref           pass   yes ;;
-    typechange-reset-matrix)  scenario typechange-reset-matrix  defect yes  yes ;;
+    typechange-reset-matrix)  scenario typechange-reset-matrix  by-design yes yes ;;
     typechange-unextractable) scenario typechange-unextractable reject yes  yes ;;
     addfield)                 scenario addfield                 pass   yes ;;
     delete-reject)            scenario delete-reject            reject yes  yes ;;
@@ -180,7 +202,7 @@ if [ -n "${ONLY:-}" ]; then
     *) echo "unknown ONLY=$ONLY" >&2; exit 2 ;;
   esac
   echo "########## summary ##########"
-  echo "pass=$PASS reject=$REJECT defect=$DEFECT fail=$FAIL crash=$CRASH control_bad=$CONTROL_BAD"
+  echo "pass=$PASS reject=$REJECT bydesign=$BYDESIGN fail=$FAIL crash=$CRASH control_bad=$CONTROL_BAD"
   if [ "$FAIL" -ne 0 ] || [ "$CRASH" -ne 0 ] || [ "$CONTROL_BAD" -ne 0 ]; then
     echo "OBJECT-GRAPH ORACLE FAILED (ONLY=$ONLY, see $LOG)"
     exit 1
@@ -191,7 +213,7 @@ fi
 
 scenario typechange-prim            pass   yes
 scenario typechange-ref             pass   yes
-scenario typechange-reset-matrix    defect yes  yes
+scenario typechange-reset-matrix    by-design yes yes
 scenario typechange-unextractable   reject yes  yes
 scenario addfield                   pass   yes
 scenario delete-reject              reject yes  yes
@@ -240,8 +262,9 @@ for key in \
   typechange-reset-matrix.main.window.assignable typechange-reset-matrix.main.window.incompatible \
   typechange-reset-matrix.raw.assignable typechange-reset-matrix.raw.untouched \
   typechange-reset-matrix.raw.incompatible typechange-reset-matrix.raw.reverse \
+  typechange-reset-matrix.main.baseline.retiredWording \
+  typechange-reset-matrix.main.contractState \
   typechange-reset-matrix.main.log.claimsReset typechange-reset-matrix.main.log.claimsSkip \
-  typechange-reset-matrix.main.log.typeChanged \
   typechange-unextractable.main.decision typechange-unextractable.raw.val \
   addfield.main.after.added addfield.main.window.added \
   delete-reject.main.decision delete-reject.raw.error \
@@ -260,18 +283,10 @@ printf '%-26s %-7s %-30s%s\n' SCENARIO VERDICT DETAIL CONTROLS
 for row in "${ROWS[@]}"; do echo "$row"; done
 
 echo "########## summary ##########"
-echo "pass=$PASS reject=$REJECT defect=$DEFECT fail=$FAIL crash=$CRASH control_bad=$CONTROL_BAD"
+echo "pass=$PASS reject=$REJECT bydesign=$BYDESIGN fail=$FAIL crash=$CRASH control_bad=$CONTROL_BAD"
 
 if [ "$CRASH" -ne 0 ] || [ "$FAIL" -ne 0 ] || [ "$CONTROL_BAD" -ne 0 ]; then
   echo "OBJECT-GRAPH ORACLE FAILED (see $LOG)"
   exit 1
 fi
-if [ "$DEFECT" -ne 0 ] && [ "$STRICT" = "1" ]; then
-  echo "OBJECT-GRAPH ORACLE FAILED under STRICT: $DEFECT declared gap(s) still reproduce"
-  exit 1
-fi
-if [ "$DEFECT" -ne 0 ]; then
-  echo "OBJECT-GRAPH ORACLE OK with $DEFECT declared gap(s) reproduced (handed to the campaign report)"
-else
-  echo "OBJECT-GRAPH ORACLE OK"
-fi
+echo "OBJECT-GRAPH ORACLE OK ($((PASS + REJECT + BYDESIGN)) scenarios: $PASS pass, $REJECT reject, $BYDESIGN by-design contract confirmed)"

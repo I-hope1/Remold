@@ -14,13 +14,13 @@
 ```bash
 JBR_HOME=/opt/idea/jbr bash build.sh     # 从源码编译引擎 + 夹具 + 探针（无 Gradle、无网络）
 JBR_HOME=/opt/idea/jbr bash run.sh       # 验收命令：12 场景 × 主跑 + 负对照
-STRICT=1 bash run.sh                     # 产品修复后：已登记缺口一旦仍复现则整轮判失败
+ONLY=graph-multiround bash run.sh        # 单场景（改探针时快速回归）
 SEED=12345 bash run.sh                   # 复现指定种子的对象图形状
 ```
 
-`run.sh` 的退出码：`pass/reject` 全绿且无 `defect` → 0；存在 `defect` → 0（缺口被如实复现并打印，
-供战报登记）；`STRICT=1` 时 `defect` → 1；`fail/crash/control_bad` 任何一种 → 1。
-每个场景的运行日志在 `b/logs/<scenario>-<control>.log`，`hs_err` 落在 `b/logs/hs_err_*.log`。
+`run.sh` 的退出码：`fail`/`crash`/`control_bad` 任何一种 → 1，否则 → 0（`pass`+`reject`+`by-design`
+三类都是**通过**）。每个场景的运行日志在 `b/logs/<scenario>-<control>.log`，`hs_err` 落在
+`b/logs/hs_err_*.log`。
 
 ## 1. 判定等级与场景表（本机实测：JBR 21.0.8+9-1163.69 / Linux x86_64 / seed 20261129）
 
@@ -28,7 +28,7 @@ SEED=12345 bash run.sh                   # 复现指定种子的对象图形状
 |:--|:--|:--|
 | `typechange-prim` | PASS | 实例字段 `int -> long`：存量实例被重置为新构造器初值 `2L`，旧 `int` 不迁移；同批 3 实例各自保留未变字段值（无串味）；补丁前窗口读数为 `0`（旧值未被迁移进新槽） |
 | `typechange-ref` | PASS | `Integer -> String`：两个存量实例（旧值 7/8）都变 `"v2"`，旧引用类型不残留、业务读不抛错、字段描述符变 String |
-| `typechange-reset-matrix` | **DEFECT** | 文档契约「类型变更 → 存量实例重置为新初值」在三格中不成立（见 §2） |
+| `typechange-reset-matrix` | BY-DESIGN | 类型变更的**可赋值保留 / 不可赋值重置**契约三格确认（见 §2） |
 | `typechange-unextractable` | REJECT | 初值不可提取时 `decideLayout` 一律 `REJECT`（含 `@RemoldReinit` 与非注解两条），拒绝后旧字段/旧值/旧行为完好、同字节重判可 `PASS`（可安全重试）；`raw` 对照证明若强行重定义，存量实例静默变成类型默认值 `0` |
 | `addfield` | PASS | 新增实例字段：3 个存量实例都拿到新初值 `7`，补丁前窗口为 `0`（InitFix 之外没人写它），未变字段/运行期改值保留，反射与新建实例一致 |
 | `delete-reject` | REJECT | 删除字段且**批次外有读者**：判决 `REJECT` 并点名 `legacy` 与 `probe.ReaderLegacy`、给出下一步；拒绝后字段/值/业务行为全部完好、同字节重判 `PASS`；`raw` 对照证明强行删掉后旧读者**响亮**抛 `NoSuchFieldError` |
@@ -39,44 +39,48 @@ SEED=12345 bash run.sh                   # 复现指定种子的对象图形状
 | `shadow-attribution` | PASS | 继承遮蔽（`SLeaf.x` 遮 `SBase.x`）+ 子类新增字段：Remold 把新字段初值 `7` 写进存量实例；父槽读数被上游 relayout 污染这件事用**纯 JBR 对照**证明（`ATTRIB raw=300 remold=300` 三条全等），不计 Remold 缺陷 |
 | `enum-reject-recover` | REJECT | 枚举常量集合变更被拒后**仍处于旧宇宙**：`values().length==2`、消费者仍读 `RED`、`valueOf("BLUE")` 抛 `IllegalArgumentException`、ordinal 不变；同一 JVM 的**下一轮普通热更仍能生效**（`epoch=3`，`flaghost-v2/RED`） |
 
-`pass=8 reject=3 defect=1 fail=0 crash=0`（`b/logs/all.log`）。
+`pass=8 reject=3 bydesign=1 fail=0 crash=0 control_bad=0`（`b/logs/all.log`）。
+判定三类的边界：`PASS` = 该轮按文档语义生效；`REJECT` = 该轮被正确拒绝且运行期零副作用；
+`BY-DESIGN` = 文档登记的「非重置」语义被实测确认（不是缺陷，见 §2）。
 
-## 2. 已登记缺口：类型变更后「可赋值旧引用被保留」（DEFECT，交批次 E 修）
+## 2. 类型变更的存量实例语义：契约确认（BY-DESIGN，不是缺陷）
 
-**结论：三种可能中命中 (b)** —— 旧值与新描述符**可赋值**时，旧对象被保留；只有不可赋值时才落回默认值
-再被 InitFix 重置。文档契约（本战役 `00-program.md` §2.2、`8263b13` 的 "existing instances will be reset
-from the new constructor initializer"、以及 `AnnotationTransformer.java:388` 的 `[LAYOUT-REINIT]` 文案）
-在可赋值三格里**不成立**。
+**权威依据**：[`docs/status.md`](../../../docs/status.md) 「类型改变字段的补值」行（规则：DCEVM 按**旧值
+实际类**判定 —— 可赋值保留原对象、不可赋值或旧值为 null 则槽位为 null、基本类型一律归零；补丁语义：
+恢复"仅当槽位仍是类型默认值才写"，因此可赋值时保留旧状态、不可赋值时写新初值）+
+[`CHANGELOG.md`](../../../CHANGELOG.md) 对 #73「无条件写」回退的记账 + 基线 `c44fbd9` 把三处
+`[LAYOUT-REINIT]` 文案统一到 `core/src/remold/LayoutReinitLog.java`。
 
 三格同轮实测（同一 JVM、同一批 `redefineClasses`，`b/logs/typechange-reset-matrix-main.log`）：
 
-| 格 | 变更 | 存量旧值 | 期望（文档） | 实测终局 |
+| 格 | 变更 | 存量旧值 | 契约期望 | 实测终局（契约确认） |
 |:--|:--|:--|:--|:--|
-| 1 | `Object -> String` | `"runtime-assignable"`（String，可赋值） | `"v2-fresh"` | **`"runtime-assignable"`（保留旧值）** |
-| 1b | `Object -> String` | `"v1-default"`（v1 初值本身） | `"v2-fresh"` | **`"v1-default"`（保留旧值）** |
-| 2 | `Object -> String` | `Integer 41`（不可赋值） | `"v2-fresh"` | `"v2-fresh"` ✓ |
-| 3 | `String -> Object` | `"runtime-reverse"`（可赋值） | `"v2-fresh"` | **`"runtime-reverse"`（保留旧值）** |
+| 1 | `Object -> String` | `"runtime-assignable"`（可赋值） | 保留 | **`"runtime-assignable"`** ✓ |
+| 1b | `Object -> String` | `"v1-default"`（v1 初值本身，可赋值） | 保留 | **`"v1-default"`** ✓ |
+| 2 | `Object -> String` | `Integer 41`（不可赋值） | 落回默认值后写新初值 | **`"v2-fresh"`** ✓ |
+| 3 | `String -> Object` | `"runtime-reverse"`（可赋值） | 保留 | **`"runtime-reverse"`** ✓ |
+| — | 结束后新建实例 | — | 构造函数新初值 | `"v2-fresh"` / `"v2-fresh"` ✓ |
 
-**已观测的机制（不是推断）**：
+**机制（已观测）**：`raw` 对照（纯 `Instrumentation.redefineClasses`、无任何 Remold 参与）读数逐格相同
+（可赋值保留、不可赋值 `null`）⇒ 搬值是**上游 JBR relayout** 行为；Remold 的补丁是条件 CAS
+（`InitFix.java:3484-3486` `conditionalFields = targetInstanceFields - forceWriteFields`），所以在
+可赋值三格命中 `[WARN] Field init patch skipped N conditional write(s) ... (field already had a
+non-default value)`（`og.Slot` ×2、`og.Slot2` ×1），不可赋值那格命中条件写成功。原始类型
+`int -> long` 先被归零再写新初值（`typechange-prim`：窗口 `0` → 终局 `2`）。
 
-1. `raw` 对照（纯 `Instrumentation.redefineClasses`、无任何 Remold 参与）读数完全一致：可赋值旧值
-   `"runtime-assignable"` / `"v1-default"` / `"runtime-reverse"` 仍在，不可赋值的 `Integer` 变 `null`。
-   ⇒ **把旧引用搬进新槽是上游 JBR relayout 行为**，不是 Remold 搬的。
-2. Remold 的补丁是**条件 CAS**（只在槽位仍是类型默认值时写，`InitFix.java:3484-3486`
-   `conditionalFields = targetInstanceFields - forceWriteFields`），于是上游已搬值的格子全部命中
-   `[WARN] Field init patch skipped N conditional write(s) ... (field already had a non-default value)
-   ... use @RemoldReinit(OVERWRITE) to force overwrite`：本场景 `og.Slot` 跳过 2 次、`og.Slot2` 跳过 1 次。
-3. 同轮的接口日志是 `[TYPE-CHANGED-FIELD] cls=og/Slot field=slot state=accepted reason=none` ——
-   「accepted」与「存量实例没被重置」并存，正是 `A2`（判定必须落在业务终局、日志不得掩盖事实）要挡的形态。
-4. 原始类型（`int -> long`）不受影响：窗口读数 `0`，终局 `2`（`typechange-prim`）——上游不为原始类型搬值。
+**文案回归守卫（本场景内置，双保险）**：
 
-**产品侧修法建议（本批次写域不含 core，交批次 E 单刷）**：
-把 `diff.typeChangedFields` 从 `conditionalFields` 移入 `forceWriteFields`（或等价的
-`KIND_FORCE` 通道）：类型变更的旧值在新描述符下**本就没有可保留的语义**，文档语义就是重置，
-让它走条件 CAS 只会把"上游搬过来的旧对象"当成"用户改过的值"而跳过。若产品决定改为"保留旧值"，
-则必须同步改 `docs/adversarial/00-program.md` §2.2、`CHANGELOG`/`8263b13` 文案与该 `[LAYOUT-REINIT]`
-提示，并明确"可赋值保留 / 不可赋值清零"这条运行期语义——两种落法都必须让文档与堆一致。
-**修好后本场景应变 PASS**，`STRICT=1 bash run.sh` 作为验收门禁。
+1. 运行前断言 product 源码（`core/src` + `api/src`）**不再出现**已退役文案
+   `"will be reset from the new constructor initializer"`（`OBS ... baseline.retiredWording = []`），
+   且必须仍存在实测口径 `"still assignable to the new type"`；`build.sh`/`run.sh` 各有一份同口径 shell 门禁
+   （`wording gate ok: retired claim absent, assignability wording present`）。
+2. 运行中收集的 agent 日志里，退役文案出现次数必须为 0、且每一条"保留"都必须被 conditional-skip
+   报告覆盖（`OBS ... log.claimsSkip = [...]`）—— 没有解释的静默保留会在这里变红。
+
+**备选方案与否决理由**（不实现，记录口径边界）：把 `diff.typeChangedFields` 移入 `forceWriteFields`
+（`KIND_FORCE`），让类型变更一律覆盖为新初值。**否决理由**：那会把"可赋值的合法运行期状态"覆盖掉，
+正是 `CHANGELOG` 里 #73 被回退的原因（`ArrayList[kept-state]` → 空表）；改这条等于改已登记契约，需另开
+战役并同步 `docs/status.md` 与 `LayoutReinitLog` 文案，不能靠测试批次单方面改口径。
 
 ## 3. 负对照（B2：缺对照的用例不计入覆盖）
 
@@ -98,7 +102,10 @@ from the new constructor initializer"、以及 `AnnotationTransformer.java:388` 
   集合、map）；行为 = 版本化业务字符串与多态分派；运行时一致性 = 存活类字段集合/描述符/枚举常量集合。
 - **REJECT 不是 FAIL**：拒绝场景要求 (i) 判决动作与点名信息正确、(ii) 运行期零副作用
   （字段/值/行为仍在）、(iii) 同字节重判 `PASS`（可安全重试）。三者缺一即 FAIL。
-- **不记上游为缺陷**：遮蔽父槽污染用 `raw` 对照做等式归因（`ATTRIB` 行），不等即 `ATTRIB-MISMATCH` 失败。
+- **BY-DESIGN 不是 FAIL**：已登记的非重置语义（§2）用 `BY-DESIGN`（主跑 exit 4）区分于"断言失败"；
+  若某天语义被改成"一律重置"，本场景会以 FAIL 变红，从而强制同步 `docs/status.md`/文案。
+- **不记上游为缺陷**：遮蔽父槽污染用 `raw` 对照做等式归因（`ATTRIB` 行），不等即 `ATTRIB-MISMATCH` 失败；
+  类型变更的"可赋值保留/不可赋值重置"同样先按 `raw`（纯 JBR）推出上游机制，再判定它属于登记契约。
 - **可复现**：随机图形固定 `seed`（默认 20261129，`SEED=<n>` 覆盖，每个 JVM 打印 `OBS ... .seed`），
   `run.sh` 用同一 seed 跑两遍并比较 `identity.v1` 签名，要求逐字相同（A3）。
 

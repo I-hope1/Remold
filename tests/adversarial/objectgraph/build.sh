@@ -69,6 +69,29 @@ echo "== production engine (api/src + core/src from $ROOT) =="
   }
 echo "   engine classes: $(find "$B/prod" -name '*.class' | wc -l)"
 
+
+# ---- wording contract gate: the retired "reset every surviving instance" claim must stay out of the product
+# sources, and the measured assignability wording must be present (docs/status.md row "类型改变字段的补值").
+wording_gate() {
+  local retired="will be reset from the new constructor initializer"
+  local current="still assignable to the new type"
+  local hits cur
+  hits="$(grep -rF "$retired" "$ROOT/core/src" "$ROOT/api/src" 2>/dev/null | wc -l | tr -d ' ')"
+  cur="$(grep -rF "$current" "$ROOT/core/src" "$ROOT/api/src" 2>/dev/null | wc -l | tr -d ' ')"
+  if [ "$hits" != "0" ]; then
+    echo "WORDING GATE FAILED: the retired claim \"$retired\" is back in core/src|api/src ($hits hit(s))" >&2
+    grep -rnF "$retired" "$ROOT/core/src" "$ROOT/api/src" | head -5 >&2
+    return 1
+  fi
+  if [ "$cur" = "0" ]; then
+    echo "WORDING GATE FAILED: the assignability wording \"$current\" is missing from core/src|api/src" >&2
+    return 1
+  fi
+  echo "   wording gate ok: retired claim absent, assignability wording present ($cur hit(s))"
+}
+
+wording_gate || exit 1
+
 echo "== fixtures =="
 compile_version() { # <version> [extra classpath]
   local v="$1" cp="${2:-}"

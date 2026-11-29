@@ -94,7 +94,31 @@ MISSING=0
 
 echo "########## T12 runtime matrix ##########" | tee -a "$LOG"
 echo "SEED = none (fixed fixture sequence; no randomness)" | tee -a "$LOG"
-echo "PRODUCT target=$(sed -n 's/.*sourceCompatibility = JavaVersion.VERSION_\([0-9]*\).*/\1/p' "$ROOT/build.gradle" | head -1) (agent jar bytecode target from build.gradle; not exercised here)" | tee -a "$LOG"
+# Product artifact reading: measure the shipped agent JAR, never infer it from build files. The root
+# build.gradle sets the compile toolchain to 21 but also runs an annotation processor with
+# -AtargetVersion=11, so the build file alone says nothing about the emitted class-file version.
+agent_jar="$ROOT/core/build/libs/remold-agent.jar"
+if [ -f "$agent_jar" ] && command -v python3 >/dev/null 2>&1; then
+  python3 - "$agent_jar" <<'PYEOF' | tee -a "$LOG"
+import sys, zipfile, collections
+z = zipfile.ZipFile(sys.argv[1])
+majors = collections.Counter()
+spot = {}
+for name in z.namelist():
+    if not name.endswith('.class'):
+        continue
+    head = z.read(name)[:8]
+    major = head[6] << 8 | head[7]
+    majors[major] += 1
+    if name in ('remold/RemoldAgent.class', 'remold/RedefineEntryGate.class'):
+        spot[name] = major
+print("PRODUCT agent-jar=%s classEntries=%d majors=%s spot=%s" %
+      (sys.argv[1], sum(majors.values()), dict(sorted(majors.items())), spot))
+PYEOF
+else
+  echo "PRODUCT agent-jar=ABSENT ($agent_jar not built; this carrier measures the JVM layer only)" | tee -a "$LOG"
+fi
+echo "PROBE artifacts: probe=$(od -An -tu1 -j6 -N2 "$B/probe/matrix/RawProbe.class" | awk '{print $1*256+$2}') fixture=$(od -An -tu1 -j6 -N2 "$B/fixtures/v1/probe/matrix/Host.class" | awk '{print $1*256+$2}') (compiled --release 11 with $("${MATRIX_JDK:-/home/ubuntu/.jdks/temurin-11}")/bin/java)" | tee -a "$LOG"
 
 for entry in "${RUNTIMES[@]}"; do
   env_name="${entry%%|*}"

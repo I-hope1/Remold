@@ -103,9 +103,19 @@ JIT 维度：3 个运行时 × 2 种模式 × 4 场景共 24 行，判定与 fac
    标准 JDK 分别给 `ClassFormatError` / `UnsupportedClassVersionError`。这解释了产品为什么把 major 校验前移到入口门禁（C1），
    也是"不要把 InternalError 当作可归因信号"的直接依据。
 7. **`-Xint`/`-Xcomp` 不改判定**：四个场景在两种执行模式下判定与业务终局与默认模式一致（含 lambda 新体可达）。
-8. **产物目标**：`build.gradle` 的 `sourceCompatibility = VERSION_21`（`run.sh` 打印 `PRODUCT target=21`），
-   意味着打进 JBR 17 的产品 class 文件是 major 65，**JBR 17 无法加载**；而 `AGENTS.md`/`docs/status.md` 声明的运行时下限是 "JBR 17/21+"。
-   本次只做静态读数（未在 17 上实测加载），登记为待确认项（见 §6）。
+8. **产物/探针的 class 文件版本（实测，非推断）**。最初我把仓库根 `build.gradle` 的
+   `sourceCompatibility = VERSION_21` 当成产物版本，结论（"产物 major 65、JBR 17 装不上"）是**错的**，已按一手测量更正：
+
+   | 产物 | 路径 | 实测 major（`od -An -tu1 -j6 -N2` 等价读法） |
+   |:--|:--|:--|
+   | 已发布 agent JAR | `core/build/libs/remold-agent.jar`（主仓库） | 568 个 class 条目：**major 55 × 419，major 49 × 149**；`remold/RemoldAgent.class`=55、`remold/RedefineEntryGate.class`=55 → **无 major 65 条目** |
+   | 本载体的夹具 | `build/fixtures/v1/probe/matrix/Host.class` | 55（Temurin 11 javac `--release 11`） |
+   | 本载体的探针 | `build/probe/matrix/RawProbe.class` | 55（同上） |
+
+   根 `build.gradle` 的 21 是**编译工具链**（`sourceCompatibility/targetCompatibility`），同时给注解处理器传了
+   `-AtargetVersion=11`，产物落地是 major 55 —— 因此 **JBR 17 能加载该 JAR**，文档声明的 "JBR 17/21+" 下限与产物不冲突。
+   `run.sh` 已改为**直接测量 JAR 里的 major 分布**（`PRODUCT agent-jar=… majors=…`）而不是解析构建文件；探针/夹具侧则固定
+   `--release 11`（major 55），若换用更高版本 JDK 编译会打印实际 major，便于发现"探针产物版本抬高"这一类误用。
 
 ## 6. 未覆盖与原因（如实登记，不静默跳过）
 
@@ -115,7 +125,7 @@ JIT 维度：3 个运行时 × 2 种模式 × 4 场景共 24 行，判定与 fac
 | **Trava/DCEVM JDK 11** | 未覆盖 | 本机只有 Temurin 11（无 DCEVM 补丁），`Unsafe.defineAnonymousClass` 路径无法运行；用 Temurin 11 列代替"非增强 JDK 11"读数 |
 | **JBR 25** | 待跑（Lead 放行后） | 第二轮 acceptance：`JBR25_HOME=/home/ubuntu/deopt-study/jbr/ext25 bash run.sh`，与批次 K 的 soak 测速窗口错开 |
 | **JBR 21.0.11（`ext`）** | 未跑 | 与 21.0.8 同族；按并发纪律未在测速窗口内跑，可用 `JBR17_HOME=/home/ubuntu/deopt-study/jbr/ext` 补列（注意它其实不是 17，行 id 会写实际版本） |
-| **产品门禁列**（走 `RemoldAgent.applyRedefinitions`） | 未跑 | 需要先构建 `core/build/libs/remold-agent.jar`（Gradle），本批次受"避免与 soak 测速重叠"约束；产品决策矩阵由批次 G/H/J 的实测覆盖 |
+| **产品门禁列**（走 `RemoldAgent.applyRedefinitions`） | 未跑 | 需要启动带 `-javaagent` 的实机进程（agent JAR 已在主仓库存在且 major 55，可在 JBR 17/21/25 上加载）；本批次按 Lead 的并发纪律限定为"JVM 层矩阵"，产品决策矩阵由批次 G/H/J 的实测覆盖 |
 | **JDK 8** | 未覆盖 | 产品运行时下限不含 8（产物 major 55），夹具也按 11 编译 |
 
 ## 7. 复现与排障

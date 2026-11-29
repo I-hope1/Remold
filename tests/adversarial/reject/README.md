@@ -127,21 +127,26 @@ G 组（`prod` 行是生产路径，`bypass` 行是负对照）：
 |:--|:--|:--|:--|:--|
 | JBR 21.0.8 | `{0x00}` | REJECT（存活） | `InternalError`（未崩） | 该运行时上此输入本身无害 → 门禁效果不可归因（`NO-CRASH-WARN`） |
 | JBR 21.0.8 | 名字不匹配 | REJECT（存活） | `InternalError`（未崩） | 同上 |
-| JBR 21.0.8 | 非法操作码 | **CRASH** | CRASH | 见 FINDING-1 |
+| JBR 21.0.8 | 非法操作码 | REJECT（存活，已修） | CRASH | 见 FINDING-1 |
 | JBR 25.0.4.1 | `{0x00}` | REJECT（存活） | **CRASH**（`do_topological_class_sorting`） | 风险 13 的真机复现 |
 | JBR 25.0.4.1 | 名字不匹配 | REJECT（存活） | **CRASH**（`do_topological_class_sorting`） | 风险 13 的真机复现 |
-| JBR 25.0.4.1 | 非法操作码 | **CRASH** | CRASH | 见 FINDING-1 |
+| JBR 25.0.4.1 | 非法操作码 | REJECT（存活，已修） | CRASH | 见 FINDING-1 |
 
 ## 7. 本探针发现（FINDING / GAP）
 
-- **FINDING-1（严重，已在 corpus 中登记为 KNOWN-DEFECT）**：入口门禁的 ASM 全结构解析**不拒绝非法操作码**
-  `0xCB`（`B01-illegal-opcode`）。在标准 JVM 上该字节被验证器拒绝（`VerifyError`，`REJECT` 正常）；在
-  **JBR 21 / JBR 25 的增强重定义下**，该类被真正应用，随后**调用该方法的瞬间 SIGSEGV**：
-  hs_err 的 Java 栈顶为 `probe.victim.Victim.value()I+0`，进程退出码 134。也就是说 `docs/status.md` 风险 13
-  的"文件结构级"关闭没有覆盖"字节码级"畸形——门禁能挡截断/坏魔数/坏索引，挡不住非法指令。
-  证据：`build/logs/hs_jbr25_B01-illegal-opcode_prod.log`，payload sha256
-  `a78b6498bd32288af902ed51c5c4238d9ba890f27a85a9e3fc94c50ad4710978`。
-  `run.sh` 默认把它记为 `KNOWN-DEFECT`（不吞进 FAIL，也不让绿表掩盖它），修好后用 `--strict` 收紧。
+- **FINDING-1（严重，已修；`--strict` 现在全绿）**：入口门禁的 ASM 结构解析不检查方法体指令流，
+  于是非法操作码 `0xCB`（`B01-illegal-opcode`）能一路走到 JVM：标准 JVM 由验证器拒绝（`VerifyError`），
+  而 **JBR 21 / JBR 25 的增强重定义会真正应用它**，随后调用该方法的瞬间 SIGSEGV（hs_err Java 栈顶
+  `probe.victim.Victim.value()I+0`，退出码 134，payload sha256
+  `a78b6498bd32288af902ed51c5c4238d9ba890f27a85a9e3fc94c50ad4710978`）。
+  **根因**：`ClassReader.accept(new ClassVisitor(){}, 0)` 的 visitor 不返回 `MethodVisitor` 时 ASM 直接跳过
+  `Code`，所以"ASM 全结构解析"从未进入方法体。**修法**：`core/src/remold/BytecodeCodeCheck.java` 在门禁里
+  增加指令流校验（保留操作码 0xCA–0xFF、switch padding/目标表、`wide` 形态、分支目标、局部变量索引上界、
+  异常表区间；栈映射仍交给 JVM 验证器），由 `RemoldAgent.definitionProblem` 在 ASM 结构检查之后调用。
+  **回归**：本目录 `run.sh --strict` 由"2 条 KNOWN-DEFECT"变为 `REJECT=6 / FAIL=0`；`B01` 的生产路径现在
+  `REJECT` 且进程存活、旧类可用，而**故意绕过门禁的对照仍然崩**（`bypass` 行）——这正是"是门禁在挡"的证据。
+  单测：`tests/src/remold/BytecodeCodeCheckTest`（非法操作码拒绝 / 合法流与 switch·wide 放行 / 注入式反例），
+  变异检查：关掉保留操作码范围判定 → 该用例转红（1/1 击杀）。
 - **GAP-1**：`RuntimeVisibleAnnotations` 的 `element_value` tag 被改成 `0x00` 后，门禁放行、JVM 也接受
   （`C02-annotation-value-tag-tolerated`）；类的方法仍然可用，但 `Class.getAnnotations()` 抛
   `AnnotationFormatError`。ASM 的结构解析不进入注解值（visitor 不 visit 内容），**注释里"ASM 全结构"的

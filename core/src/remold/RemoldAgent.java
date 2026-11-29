@@ -2849,7 +2849,11 @@ public class RemoldAgent {
 			// 走查器自己抛的越界/非法项一律收敛成拒绝：fail-closed，绝不让"没读完"变成"放行"。
 			return "unparseable class file: " + e.getMessage();
 		}
-		return asmStructureProblem(bytes);
+		String structural = asmStructureProblem(bytes);
+		if (structural != null) return structural;
+		// ASM 的结构解析不会解码方法体（空 ClassVisitor 下 visitMethod 返回 null，ASM 跳过 Code），
+		// 于是非法操作码能一路走到 JVM：stock JVM 抛 VerifyError，增强重定义则直接应用并崩进程。
+		return BytecodeCodeCheck.problem(bytes);
 	}
 
 	/**

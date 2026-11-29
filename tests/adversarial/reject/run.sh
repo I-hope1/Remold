@@ -185,8 +185,8 @@ run_corpus "$JDK" "jdk21"
 #   G01-truncated-one-byte          jbr25    REJECT            EXPECTED-CRASH
 #   CTRL-name-mismatch              jbr21    REJECT            NO-CRASH-WARN
 #   CTRL-name-mismatch              jbr25    REJECT            EXPECTED-CRASH
-#   B01-illegal-opcode              jbr21    KNOWN-DEFECT      EXPECTED-CRASH
-#   B01-illegal-opcode              jbr25    KNOWN-DEFECT      EXPECTED-CRASH
+#   B01-illegal-opcode              jbr21    REJECT            EXPECTED-CRASH
+#   B01-illegal-opcode              jbr25    REJECT            EXPECTED-CRASH
 declare -A G_TOTAL=() G_PASS=() G_REJECT=() G_FAIL=() G_CRASH=() G_CONTROL=()
 G_LINES=()
 REPORT_LINES=()
@@ -195,7 +195,9 @@ g_matrix() { # g_matrix <runtime> <payload> <mode> -> expectation
   local runtime="$1" payload="$2" mode="$3"
   case "$payload" in
     B01-illegal-opcode)
-      if [ "$mode" = "bypass" ]; then echo "EXPECTED-CRASH"; else echo "KNOWN-DEFECT"; fi;;
+      # Fixed by BytecodeCodeCheck (instruction-stream gate): the production path now refuses the class before
+      # redefineClasses, so only the deliberate gate-bypass control is still expected to kill the VM.
+      if [ "$mode" = "bypass" ]; then echo "EXPECTED-CRASH"; else echo "REJECT"; fi;;
     *)
       if [ "$mode" = "bypass" ]; then
         if [ "$runtime" = "jbr25" ]; then echo "EXPECTED-CRASH"; else echo "NO-CRASH-WARN"; fi

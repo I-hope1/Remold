@@ -195,10 +195,10 @@ public final class CorpusGenerator {
 			"class attributes_count set to 0xFFFF: the attribute table cannot fit");
 
 		// ---- B: constant pool is intact, the bytecode is not --------------------------------
-		addPayload("B01-illegal-opcode", B, "reject", "jvm", "VerifyError", "victim",
+		addPayload("B01-illegal-opcode", B, "reject", "gate", "reserved opcode 0xcb", "victim",
 			patch(v1, b -> RejectBytes.patchU1(b, valueBody.codeOffset, 0xCB)),
 			"value() byte 0 replaced with opcode 0xCB (outside the JVMS instruction set)");
-		addPayload("B02-jump-out-of-range", B, "reject", "jvm", "VerifyError", "victim",
+		addPayload("B02-jump-out-of-range", B, "reject", "gate", "branch target", "victim",
 			patch(v1, b -> {
 				RejectBytes.patchU1(b, addBody.codeOffset, 0xA7);      // goto
 				RejectBytes.patchU2(b, addBody.codeOffset + 1, 0x7FFF); // +32767, far past code_length
@@ -209,12 +209,12 @@ public final class CorpusGenerator {
 		addPayload("B04-max-stack-underflow", B, "reject", "jvm", "VerifyError", "victim",
 			patch(v1, b -> RejectBytes.patchU2(b, valueBody.maxStackOffset, 0)),
 			"value()I declares max_stack=0 but pushes and returns an int");
-		addPayload("B05-local-index-out-of-range", B, "reject", "jvm", "VerifyError", "victim",
+		addPayload("B05-local-index-out-of-range", B, "reject", "gate", "max_locals", "victim",
 			patch(v1, b -> {
 				RejectBytes.patchU1(b, addBody.codeOffset, 0x15);       // iload
 				RejectBytes.patchU1(b, addBody.codeOffset + 1, 0xF0);   // local 240
 			}), "add(II)I loads local 240 while max_locals is 3");
-		addPayload("B06-exception-handler-out-of-range", B, "reject", "jvm", "ClassFormatError", "victim",
+		addPayload("B06-exception-handler-out-of-range", B, "reject", "gate", "exception table range", "victim",
 			patch(v1, b -> RejectBytes.patchU2(b, labelBody.exceptionTableOffset + 2, 0x7FFF)),
 			"label(I) exception_table[0].handler_pc set to 0x7FFF, past code_length");
 		addPayload("B07-code-attribute-length-overflow", B, "reject", "gate", "unparseable class file", "victim",

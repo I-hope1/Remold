@@ -48,8 +48,11 @@ REBUILD=1 bash run.sh           # 强制重建引擎+夹具+探针
 每个场景另跑两条负对照，全部通过才计入判定：`no-trigger`（去掉重定义/去排变更，终局断言必须变红）、
 `irrelevant`（换同形态但无关的类热更，主判据必须仍为假、且诱饵类确实变了）。
 
-本轮汇总：`pass=8 reject=1 hazard=1 fail=0 crash=0 control_bad=0`（10 场景，20 条负对照全绿，
+本轮汇总：`pass=8 reject=1 hazard=1 upstream=0 fail=0 crash=0 control_bad=0`（10 场景，20 条负对照全绿，
 `rw-hotswap` 同 seed 双跑判据一致）。
+
+> 下表读数取自同一轮（10 场景全跑）；停顿/吞吐类数字多轮会浮动，只用于"是否停世界/是否 >2s"的定性判定。
+> `gc-storm` 的 13/20 是另一轮风暴命中样本，不是同一轮数字。
 
 ## 实测读数（同轮）
 
@@ -64,7 +67,7 @@ REBUILD=1 bash run.sh           # 强制重建引擎+夹具+探针
 | `gc-storm`（风暴命中时） | 纯重定义 20 次中 13 次 `InternalError`；Remold 同样失败但终局仍为 v1（未半完成）→ 归因上游 |
 | `concurrent-trigger` | `peak=1`、`reloads=1`、`applied=1`、`gen=gen-v2`；重复请求后仍 1 |
 | `serialization` 旧流 / readObject / 旧 OIS | `b=0`（`rec-v2:1:n1:0`）/ `b=42` / `b=-367429638`（每次不同） |
-| `pause-protocol` | 21129 实例、`twoPhase=true`、补丁 21129/21129、窗口内进度 12572、最大停顿 75ms、校准 300ms |
+| `pause-protocol` | 21129 实例、`twoPhase=true`、补丁 21129/21129、窗口内进度 12572、最大停顿 75ms（多轮 26~75ms）、校准 300ms |
 
 ## 实测到的停顿协议（不是假设）
 
@@ -72,7 +75,7 @@ REBUILD=1 bash run.sh           # 强制重建引擎+夹具+探针
   后由 `InitFix.afterRedefine` 在阶段 A 与阶段 C 之间给存活实例补字段，最后阶段 C 提交终态字节码。
 - **整轮不停世界**：进度线程在整轮里持续推进（`progressDuringRound` 百万级），阶段 A 窗口内也持续推进
   （`progressDuringWindow=12572`），说明补丁窗口是**可被业务线程穿过**的，不是 STW。
-- 观测到的最大应用线程停顿 75ms（校准：注入 300ms 停顿 → 检测器报 300ms，证明检测器有效）；没有 >2s
+- 观测到的最大应用线程停顿 26~75ms（多轮；校准：注入 300ms 停顿 → 检测器报 300ms，证明检测器有效）；没有 >2s
   停顿，也没有死锁（读/写/迭代/反射线程都在 30s 内 join 成功）。
 - **半完成状态未观测到**：读线程只看到 `v1:*` 或 `v2:*:7`；`added=0` 的 v2 观测数为 0——从业务视角，
   阶段 A 期间方法体仍是 v1，`v2` 串只会在补丁之后出现。`gc-storm` 里失败的那次终局是彻底未生效（v1）。

@@ -38,6 +38,12 @@ import java.util.concurrent.ConcurrentHashMap;
  * <p>{@code keySet} / {@code values} / {@code entrySet} 是<b>并集视图</b>（同名的每个副本都在），
  * 供"扫一遍所有已加载类"的读者扫描 / 宿主家族扫描使用：那里要的是"有没有"，不是"哪一个是权威"。</p>
  *
+ * <p><b>抛弃式预测副本不登记</b>：本表持有 {@code Class} <b>强引用</b>，而
+ * {@code LayoutPredictor} 每轮预测都会用一个抛弃式 loader 定义同名副本。若把这种副本登记进来，
+ * 副本既回收不了、又钉住它的 loader，两代互相钉死（{@code docs/status.md} §5 风险 13/15）。
+ * 因此 {@link #put(long, String, Class)} 直接拒绝它们；这也让"预测副本永不参与仲裁"成为入口不变式，
+ * 而不是只靠 {@link #get(Object)} 的降级分支兜底。</p>
+ *
  * <p><b>为什么继承 {@link ConcurrentHashMap}</b>：{@code RemoldAgent.loadedClassesMap} 是 agent 的公开面，
  * 已发布的插件 jar（{@code plugin-fabric} 的就绪探测、{@code plugin-mc-toast} 的宿主类定位）按
  * <b>旧字段描述符</b> {@code Ljava/util/concurrent/ConcurrentHashMap;} 链接它，声明类型一变就是链接期
@@ -72,14 +78,36 @@ public final class LoadedClassIndex extends ConcurrentHashMap<String, Class<?>> 
 	/**
 	 * 按 scope 登记一份副本。scope 必须来自 {@link AlignmentMetaStore#loaderScopeId}。
 	 *
-	 * @return 该 (scope, 类名) 上原有的类（没有则 {@code null}）
+	 * <p><b>抛弃式预测副本一律不登记</b>（{@link LayoutPredictor#isEphemeralLoader}）：本表是<b>强引用</b>
+	 * 表，一旦登记，副本就再也回收不了，而副本又钉住它那个抛弃式 loader —— 每轮预测都会在
+	 * {@code getAllLoadedClasses()} 里留下一份"已经垃圾但还没被回收"的副本，下一轮快照把它登记进来，
+	 * 从此两代互相钉死（{@code docs/status.md} §5 风险 13/15）。实测：100 轮 soak 里
+	 * {@code probe.soak.Host} 的活副本 1 → 11、Metaspace 1000 轮 +4.45 MB，而直调
+	 * {@code Instrumentation.redefineClasses} 的消融档恒为 0 份。
+	 *
+	 * <p>过滤同时把"预测副本永不参与仲裁"落到<b>入口</b>而不是只靠 {@link #get(Object)} 的降级分支：
+	 * 预测副本没有任何实例、不会被初始化，任何路径拿到它都会让热更静默失效。</p>
+	 *
+	 * @return 该 (scope, 类名) 上原有的类（没有则 {@code null}；被拒绝登记时也是 {@code null}）
 	 */
 	public Class<?> put(long scope, String dotClassName, Class<?> type) {
 		if (dotClassName == null || type == null) return null;
+		if (isThrowawayCopy(type)) return null;
 		Class<?> previous = byName.computeIfAbsent(dotClassName, ignored -> new ConcurrentHashMap<>())
 		 .put(scope, type);
 		syncMirror(dotClassName);
 		return previous;
+	}
+
+	/**
+	 * 该副本是否来自 {@link LayoutPredictor} 的抛弃式预测 loader（永不登记，见 {@link #put(long, String, Class)}）。
+	 *
+	 * <p>{@code null} loader（bootstrap 类）永不视为抛弃式：判定完全交给产品自己的登记表
+	 * {@link LayoutPredictor#isEphemeralLoader}，这里不猜。</p>
+	 */
+	private static boolean isThrowawayCopy(Class<?> type) {
+		ClassLoader loader = type.getClassLoader();
+		return loader != null && LayoutPredictor.isEphemeralLoader(loader);
 	}
 
 	/**
@@ -231,6 +259,8 @@ public final class LoadedClassIndex extends ConcurrentHashMap<String, Class<?>> 
 	@Override
 	public Class<?> put(String dotClassName, Class<?> type) {
 		if (dotClassName == null || type == null) return null;
+		// 先过滤再分配 scope：抛弃式副本连一个无用的 scope 号都不该占。
+		if (isThrowawayCopy(type)) return null;
 		long scope = AlignmentMetaStore.INSTANCE.loaderScopeId(type.getClassLoader());
 		return put(scope, dotClassName, type);
 	}

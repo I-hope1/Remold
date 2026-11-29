@@ -170,6 +170,51 @@ class RedefineEntryGateTest {
 		assertTrue(problem.contains("does not match"), "the refusal must name the mismatch: " + problem);
 	}
 
+	// ------------------------------------------------------------ class file major
+
+	/**
+	 * 老于 Java 6 的 class file 一律拒：区间判据只回答"JVM 能解析吗"，不回答"增强重定义能否安全排序"。
+	 * JBR 25 实测把 major 改成 45 后在 {@code do_topological_class_sorting} 直接 SIGSEGV。
+	 */
+	@Test
+	void legacyClassMajorIsRejected() {
+		byte[] bytes = validBytes(INTERNAL);
+		bytes[6] = (byte) 0x00;
+		bytes[7] = (byte) 45;
+		Class<?> target = define(INTERNAL, validBytes(INTERNAL));
+
+		String problem = RemoldAgent.definitionProblem(target, bytes);
+		assertNotNull(problem, "a Java 1.1 class file must not reach redefineClasses on an enhanced VM");
+		assertTrue(problem.contains("older than Java 6"), "the refusal must name the reason: " + problem);
+	}
+
+	/** 与当前运行版本的 major 不一致（降级）也拒：热更永远不改变 class 版本。 */
+	@Test
+	void majorMismatchAgainstTheRunningBytesIsRejected() {
+		byte[] running = validBytes(INTERNAL);
+		Class<?> target = define(INTERNAL, running);
+		RemoldAgent.bytecodeCache.put(DOT, running);
+
+		byte[] downgraded = validBytes(INTERNAL);
+		downgraded[6] = (byte) 0x00;
+		downgraded[7] = (byte) 52; // Java 8 while the running copy is Java 17 (61)
+
+		String problem = RemoldAgent.definitionProblem(target, downgraded);
+		assertNotNull(problem, "a payload whose major differs from the running class must be refused");
+		assertTrue(problem.contains("does not match the running version"), "refusal must name the mismatch: " + problem);
+	}
+
+	/** 同一 major 的合法 payload 照常放行（防"一律拒绝"的假修复）。 */
+	@Test
+	void matchingMajorIsAccepted() {
+		byte[] running = validBytes(INTERNAL);
+		Class<?> target = define(INTERNAL, running);
+		RemoldAgent.bytecodeCache.put(DOT, running);
+
+		assertNull(RemoldAgent.definitionProblem(target, validBytes(INTERNAL)),
+		 "a payload with the same class file major must still pass the gate");
+	}
+
 	// ------------------------------------------------------------ 正向对照
 
 	/**

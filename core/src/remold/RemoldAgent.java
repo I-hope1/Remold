@@ -2788,6 +2788,47 @@ public class RemoldAgent {
 	 */
 	static final int MAX_CLASS_MAJOR = Runtime.version().feature() + 44;
 
+	/** 最老的"可安全热更"class file major（{@code 50} = Java 6，StackMapTable 成为必填的起点）。 */
+	static final int MIN_SAFE_CLASS_MAJOR = 50;
+
+	/**
+	 * {@code major} 的安全判据：过老，或与当前运行版本不一致 → 拒绝。
+	 *
+	 * <p><b>为什么必须单独判</b>：区间判据（{@code 45..MAX}）只回答"JVM 能不能解析这个版本"，不回答
+	 * "增强重定义能不能安全地拿它做拓扑排序"。JBR 25.0.4.1 实测：把一份合法类的 {@code major} 改成
+	 * {@code 45}（Java 1.1，无 {@code StackMapTable}）后送进 {@code redefineClasses}，不是抛
+	 * {@code LinkageError}，而是在 {@code VM_EnhancedRedefineClasses::do_topological_class_sorting} 直接
+	 * SIGSEGV（exit 134）；同一字节在 JBR 21 上由 VM 抛 {@code InternalError}，在标准 JDK 上是
+	 * {@code ClassFormatError}。也就是说"能解析"不等于"能热更"，只能在这里挡。</p>
+	 *
+	 * <p><b>两条判据</b>：① 老于 {@link #MIN_SAFE_CLASS_MAJOR}（无栈映射表，验证器按旧规则走）一律拒；
+	 * ② 若本类的活跃字节还留着（{@code bytecodeCache}），其 {@code major} 与本次 payload 不同也一律拒——
+	 * 热更永远不该改变 class 版本，降级是畸形、升级需要重启。拿不到活跃字节时只做 ①（fail-closed 的边界
+	 * 写在文档里：没有基线可比时不假装比过）。</p>
+	 */
+	static String majorSafetyProblem(Class<?> type, int payloadMajor) {
+		if (payloadMajor < MIN_SAFE_CLASS_MAJOR) {
+			return "class file major " + payloadMajor + " is older than Java 6 (major " + MIN_SAFE_CLASS_MAJOR
+			     + "): such class files carry no StackMapTable, and the enhanced redefinition path cannot"
+			     + " sort them safely (JBR 25 aborts the process in"
+			     + " VM_EnhancedRedefineClasses::do_topological_class_sorting). Recompile with a Java 6+ target.";
+		}
+		if (type == null) return null;
+		byte[] loaded = bytecodeCache.get(type.getName());
+		if (loaded == null || loaded.length < 8) return null;
+		if ((loaded[0] & 0xFF) != 0xCA || (loaded[1] & 0xFF) != 0xFE
+		    || (loaded[2] & 0xFF) != 0xBA || (loaded[3] & 0xFF) != 0xBE) {
+			return null;
+		}
+		int loadedMajor = u2(loaded, 6);
+		if (loadedMajor != payloadMajor) {
+			return "class file major " + payloadMajor + " does not match the running version's major "
+			     + loadedMajor + " for " + type.getName() + ": a hot swap never changes the class file version"
+			     + " (a downgrade is malformed input, an upgrade needs a restart).";
+		}
+		return null;
+	}
+
 	/**
 	 * 廉价硬拦截：判断一份字节能否安全送进 {@code Instrumentation.redefineClasses}。
 	 *
@@ -2842,6 +2883,8 @@ public class RemoldAgent {
 		if (major > MAX_CLASS_MAJOR) {
 			return "class file major " + major + " is newer than this JVM's maximum " + MAX_CLASS_MAJOR;
 		}
+		String majorProblem = majorSafetyProblem(type, major);
+		if (majorProblem != null) return majorProblem;
 		try {
 			String cheap = walkClassFile(type, bytes, major);
 			if (cheap != null) return cheap;

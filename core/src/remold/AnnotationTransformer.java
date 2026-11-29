@@ -370,13 +370,28 @@ public class AnnotationTransformer implements ClassFileTransformer {
 					boolean waiveReinit = false;
 					if (layoutRes.verdict() == LayoutGate.Verdict.CHANGED_FIELD_TYPE) {
 						List<String> typeChanged = LayoutGate.typeChangedFields(diff.changedFields);
-						if (!LayoutGate.hasStaticFieldChange(diff.changedFields) && diff.reinitFields != null && !typeChanged.isEmpty() && diff.reinitFields.containsAll(typeChanged)) {
-							Map<String, String> unextractable = remold.ref.InitFix.unextractableReinitFields(classBeingRedefined, diff.newClass, diff.reinitFields);
-							if (unextractable.isEmpty()) {
+						if (!LayoutGate.hasStaticFieldChange(diff.changedFields) && !typeChanged.isEmpty()) {
+							Set<String> checkFields = new java.util.LinkedHashSet<>(typeChanged);
+							if (diff.reinitFields != null) checkFields.addAll(diff.reinitFields);
+							Map<String, String> unextractable = remold.ref.InitFix.unextractableReinitFields(
+								classBeingRedefined, diff.newClass, checkFields);
+							Map<String, String> blocking = new java.util.LinkedHashMap<>();
+							for (Map.Entry<String, String> e : unextractable.entrySet()) {
+								boolean explicitReinit = diff.reinitFields != null && diff.reinitFields.contains(e.getKey());
+								if (!explicitReinit && "no field initializer found in constructors".equals(e.getValue())) {
+									continue;
+								}
+								blocking.put(e.getKey(), e.getValue());
+							}
+							if (blocking.isEmpty()) {
 								waiveReinit = true;
-								RemoldAgent.info("[LAYOUT-REINIT] " + dotClassName + ": field type change authorized by @RemoldReinit (" + layoutRes.detail() + ")");
+								RemoldAgent.info("[LAYOUT-REINIT] " + dotClassName
+									+ ": field type change allowed (" + layoutRes.detail()
+									+ "); existing instances will be reset from the new constructor initializer");
 							} else {
-								RemoldAgent.warn("[LAYOUT-REINIT] " + dotClassName + ": @RemoldReinit cannot extract an initializer slice (" + unextractable + "); refusing to waive");
+								RemoldAgent.warn("[LAYOUT-REINIT] " + dotClassName
+									+ ": cannot extract initializer slice for field type change ("
+									+ blocking + "); refusing to waive");
 							}
 						}
 					}

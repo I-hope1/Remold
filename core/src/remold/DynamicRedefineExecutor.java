@@ -315,12 +315,12 @@ final class DynamicRedefineExecutor {
 					info("[DYNAMIC-REDEFINE] " + className + ": stage A applied (new shape with old method"
 					     + " bodies); patching live instances before stage C.");
 					long tStageB = System.nanoTime();
+					Set<String> stageBFailed = new LinkedHashSet<>();
 					try {
 						InitFix.afterRedefine(targetClass);
 					} catch (Throwable t) {
-						// 与批次路径一致：补丁失败不阻止阶段 C；未补字段停在默认值并记账。
-						error("[DYNAMIC-REDEFINE] " + className + ": stage B patch failed (" + t + ");"
-						      + " stage C will still be applied, so unpatched fields stay at defaults.", t);
+						// 与批次路径同一出口：补丁失败不阻止阶段 C，但"新代码 + 旧数据"必须可观测。
+						TwoPhaseCoordinator.handleStageBFailure(targetClass, t, stageBFailed);
 					}
 					stageBMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - tStageB);
 					HeapFieldWatch.snapshot("after-field-patch", className);
@@ -364,6 +364,12 @@ final class DynamicRedefineExecutor {
 					}
 					stageCMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - tStageC);
 					HeapFieldWatch.snapshot("after-stage-c", className);
+					String partial = TwoPhaseCoordinator.stageBFailureSummary(stageBFailed);
+					if (!partial.isEmpty()) {
+						// 阶段 B 失败但阶段 C 已提交：新方法体生效、被补字段停在类型默认值。不能静默返回成功。
+						warn(partial);
+						return false;
+					}
 				} else {
 					long tRedef = System.nanoTime();
 					inst.redefineClasses(finalDefinition);

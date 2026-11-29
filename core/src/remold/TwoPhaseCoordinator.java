@@ -221,14 +221,16 @@ final class TwoPhaseCoordinator {
 		// （docs/initfix/05-jvmti-heap.md §「批次实例收集」）。收集点在 redefine 生效之后、
 		// 补丁执行之前——提前收集会漏掉窗口期新建的实例（docs/status.md 风险 6）。
 		InitFix.beginBatchInstanceCollection(patchTargets);
+		// 阶段 B 失败的类：阶段 C 仍会提交新方法体，于是"新代码 + 旧数据"。这批类既不能算干净成功，
+		// 也不能只留一条 per-class error —— 收集起来在事务摘要里点名（见 stageBFailureSummary）。
+		Set<String> stageBFailed = new LinkedHashSet<>();
 		try {
 			for (Class<?> clazz : InitFix.orderBatchHosts(patchTargets)) {
 				try {
 					InitFix.afterRedefine(clazz);
 				} catch (Throwable t) {
 					// afterRedefine 自己已兜住 LinkageError 等致命异常并记账；这里只防御它自身抛错。
-					error("[HOTSWAP-2P] Stage B patch failed for " + clazz.getName()
-					      + "; stage C will still be applied, so unpatched fields stay at defaults.", t);
+					handleStageBFailure(clazz, t, stageBFailed);
 				}
 			}
 		} finally {
@@ -267,12 +269,45 @@ final class TwoPhaseCoordinator {
 		info("[HOTSWAP-2P] Two-phase transaction finished: A=" + stageAOk.size()
 		     + " class(es), patch=" + patchMs + "ms, C=" + outcome.successful().size()
 		     + " class(es), total=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos) + "ms"
+		     + (stageBFailed.isEmpty() ? "" : ", stageBFailed=" + stageBFailed.size())
 		     + (outcome.successful().size() < stageAOk.size()
 		        ? "; " + (stageAOk.size() - outcome.successful().size())
 		          + " class(es) stayed at stage A (old behavior) — RESTART is required for those."
 		        : ".")
 		     );
+		String partial = stageBFailureSummary(stageBFailed);
+		if (!partial.isEmpty()) warn(partial);
 		return outcome;
+	}
+
+	/**
+	 * 阶段 B（真实 InitFix 补丁）抛错的统一出口：<b>既</b>打一条点名类与原因的 error，<b>也</b>把类收进本批
+	 * 的失败集合，供事务摘要点名。
+	 *
+	 * <p><b>为什么必须进集合</b>：阶段 A 已经换了布局、阶段 C 仍会提交新方法体，于是存活实例上被补的字段停在
+	 * 类型默认值（新代码 + 旧数据）。这是唯一"看起来热更成功、业务数据却不对"的形态；只打一行 error 会让它
+	 * 在长日志里消失，而 {@code [HOTSWAP-SKIPPED]}（"本轮没生效"）又不适用——这些类确实生效了一半。
+	 * 因此单独用 {@code [HOTSWAP-PARTIAL]} 口径点名，且不把它们算进干净成功。</p>
+	 */
+	static void handleStageBFailure(Class<?> clazz, Throwable failure, Set<String> failed) {
+		String name = clazz == null ? "<unknown>" : clazz.getName();
+		String reason = failure == null ? "unknown" : failure.getClass().getSimpleName()
+		     + (failure.getMessage() == null ? "" : ": " + failure.getMessage());
+		error("[HOTSWAP-2P] Stage B patch failed for " + name + " (" + reason + "); stage C will still be"
+		      + " applied, so unpatched fields stay at their type defaults on surviving instances."
+		      + " RESTART is required to get correct field values.", failure);
+		if (failed != null) failed.add(name);
+	}
+
+	/** 阶段 B 失败摘要（空集合返回空串，调用方据此决定是否打日志）。 */
+	static String stageBFailureSummary(Set<String> failed) {
+		if (failed == null || failed.isEmpty()) return "";
+		StringBuilder sb = new StringBuilder("[HOTSWAP-PARTIAL] Stage B patch failed for ")
+			.append(failed.size()).append(" class(es): ").append(String.join(", ", failed))
+			.append(" — the NEW method bodies ARE in effect for them, but surviving instances keep type"
+			      + " defaults for the patched fields. These classes are NOT clean successes; RESTART is"
+			      + " required to reinitialize the fields.");
+		return sb.toString();
 	}
 
 	static String batchWatchLabel(List<ClassDefinition> defs) {

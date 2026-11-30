@@ -1,0 +1,5 @@
+LayoutGateWiringTest#removedFieldWithOutOfBatchReaderIsRejected()
+LayoutGateWiringTest#staticFieldRemovalUsesTheSameReaderRule()
+remold.DynamicGateWiringTest#targetInBatchIsNotTreatedAsItsOwnReader()
+remold.DynamicLayoutWaiverTest#removedFieldWithAnOutOfBatchReaderIsStillRejected()
+remold.RemovedMemberScanIsolationTest#aRealReaderOfClassBStillRejectsIt()

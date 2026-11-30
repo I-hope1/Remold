@@ -13,7 +13,8 @@
 | `./gradlew :tests:verifyDocStatusMarkers` | 是 | 检查 `docs/{initfix,topology,offset,ecosystem}` 与各模块 `*/src` 无违规状态标记 |
 | `./gradlew :tests:verifyStatusSingleSource` | 是 | 检查 `docs/**` 文档类型横幅与单一真相源边界（主源码不得出现交付状态散文） |
 | `./gradlew :tests:verifyLogLanguage` | 是 | 检查主源码字符串字面量无 CJK/全角标点 |
-| `./gradlew :tests:rejectCorpusJvm` | 是 | T10 拒绝语料的**纯 JVM 组**（A–F + CTRL，不依赖增强 VM）常驻 PR 门：默认只跑四条代表形态 `B01-illegal-opcode`（0xCB 非法操作码）、`B03-stackmap-inconsistent`、`B08-legacy-class-major`（major < 50）与负向对照 `CTRL-valid-v2`，`-PrejectCorpusFull=true` 跑全部 45 条。判定仍由 `tests/adversarial/reject/run.sh` 给出（`--skip-jbr --once`），G 组与 soak/concurrency/matrix 不在本门 |
+| `./gradlew :tests:rejectCorpusJvm` | 是 | T10 拒绝语料的**纯 JVM 组**（A–F + CTRL，不依赖增强 VM）常驻 PR 门：**分层设计**——`check` 默认只跑四条代表形态，每条对应一类独立失败原因（`B01-illegal-opcode` → 指令流 0xCB；`B03-stackmap-inconsistent` → StackMapTable 结构；`B08-legacy-class-major` → class major < 50），加负向对照 `CTRL-valid-v2`（必须照常生效）；本机约 **9 s**。全量 45 条是 runner + 数据表的覆盖，走 nightly / `ci:adversarial` label，或本地 `-PrejectCorpusFull=true`（语料阶段约 **33 s**）。判定仍由 `tests/adversarial/reject/run.sh` 给出（`--skip-jbr --once`），G 组与 soak/concurrency/matrix 不在本门 |
+| 语料/运行时校准守卫 | 是（隐式） | `rejectCorpusJvm` 内部先过 `corpus/calibration.json`：语料字节绑定 `javacMajor`、期望判定绑定 `runtimeMajor`，**主号不符立即失败**（`corpus calibration drift: ...`）；`--allow-runtime-drift` 只作显式逃离阀并在汇总行打标记，同主号不同构建只打 `note:`。重新校准 = `--update-corpus` + review diff + 更新 `calibration.json`。细则见 `tests/adversarial/reject/README.md` §3.2 |
 | `.github/workflows/ci.yml` | CI | `setup-java` 8/11/17/21 + runner 25（`hstest.requireJdks=true`）+ `test-dcevm`（JBR 21 跑 `liveDcevmTest`）+ `p05-probe`（JBR 17/21）+ `build-native`（`scripts/build-native.sh all-parallel`：6 个目标并行，zig 工具链与编译缓存分别缓存） |
 
 ## 2. 按改动域触发的专项探针与变异检查

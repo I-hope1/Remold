@@ -1,0 +1,2 @@
+-	 Collections.synchronizedMap(new WeakHashMap<>());
++	 Collections.synchronizedMap(new java.util.IdentityHashMap<>());

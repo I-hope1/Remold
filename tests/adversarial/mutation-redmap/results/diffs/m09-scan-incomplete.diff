@@ -1,0 +1,2 @@
+-		if (res.verdict() == LayoutGate.Verdict.REMOVED_FIELD && !scan.scanned()
++		if (res.verdict() == LayoutGate.Verdict.REMOVED_FIELD && false

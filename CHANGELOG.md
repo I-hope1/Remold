@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **语料校准是显式契约，不再靠"CI 的 JDK 恰好没变"**：T10 拒绝语料的字节是 javac 的函数、判定基准绑定 JDK 21，
+  这两件事现在记录在 `corpus/calibration.json`；javac 或判定运行时**主版本**不符时 `run.sh` 在编译夹具之前就失败，
+  并打印两侧版本与两条出路（人工重新校准，或显式 `--allow-runtime-drift`——后者会在汇总行打 `DRIFT ACCEPTED`，
+  标明这次是测量不是判定）。这样升级 CI 的 JDK 时会响亮失败，而不是悄悄换掉判定基准。
+- **`gc-storm` 在慢机器上的假 CRASH**：看门狗从硬编 180s 改为按预算派生（`GC_STORM_BUDGET_MS/1000 + GC_STORM_HEADROOM_S`，
+  默认 60s + 240s = 300s），单轮不可中断的部分有了余量；显式 `RUN_TIMEOUT` 仍压过一切，超时仍如实判 `CRASH`。
 - **门禁检查现在常驻每次 PR**：T10 拒绝语料的纯 JVM 组（0xCB 非法操作码 / StackMapTable 结构 / major<50 +
   负向对照）已挂进 `:tests:check`（`rejectCorpusJvm`，默认 4 条代表形态≈9s，`-PrejectCorpusFull=true` 跑全部
   45 条≈33s）；增强 JBR 崩机回归组（G）与长稳压测仍在 nightly / `ci:adversarial` label。缺 JDK 21 toolchain、

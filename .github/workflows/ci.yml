@@ -358,7 +358,9 @@ jobs:
         env:
           JAVA_HOME: ${{ env.JAVA_HOME_25_X64 }}
           JBR_HOME: ${{ steps.jbr21.outputs.path }}
-          FULL: ${{ (github.event_name == 'schedule' || inputs.full_soak) && '1' || '0' }}
+          # 用 github.event.inputs（dispatch 时是字符串 'true'/'false'）而不是 inputs 上下文：
+          # 后者只在 dispatch/reusable workflow 里可用，且布尔输入若按真值判断会把字符串 'false' 当成真。
+          FULL: ${{ github.event_name == 'schedule' && '1' || (github.event.inputs.full_soak == 'true' && '1' || '0') }}
         run: bash tests/adversarial/soak/run.sh --strict
 
       - name: Concurrency / GC / serialization probe

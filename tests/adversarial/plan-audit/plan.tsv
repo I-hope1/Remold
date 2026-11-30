@@ -32,7 +32,7 @@ TX-X07	两阶段事务	回滚过程中再异常：不得吞掉原始错误	MISSI
 TX-X08	两阶段事务	VM 级不可恢复错误（InternalError/段错误）后的状态	NEEDS_REAL_JBR	tests/src/remold/BytecodeGateTransactionTest.java#emptyRoundRollsBackInsteadOfCommitting	纯 JVM 造不出“redefine 走到 VM 崩”的现场：需要 JBR + AllowEnhancedClassRedefinition，且必须子进程隔离观察退出码/hs_err	JBR
 TX-X09	两阶段事务	重复提交同一 Changeset（幂等）	PARTIAL	tests/src/remold/VcsCommitGateTest.java#commitsOnlyWhenTheWholeBatchApplied;tests/src/remold/CellPropertyLifecycleTest.java#concurrentStatsAndClearsDoNotThrow	提交门判据有断言；同一 Changeset 重复提交的幂等/去重无端到端用例（VCS 层有探针，见 PH-X10）	JBR
 TX-X10	两阶段事务	回滚后再提交同一新版本	MISSING		无“回滚→再提交同一版本”的序列夹具。最小夹具：失败一轮后重提同字节，断言链前进恰一代、无重复 seq	JBR
-TX-CRIT	两阶段事务	核心判据：Stage C 失败后能否区分「旧版本仍可用」与「JVM 已不可信」	MISSING		这正是缺口：仓库没有任何断言把“Stage C 失败后的类可用性”与“VM 可信度”分开。见本文件 §4 的真机验证方案（子进程 + 旧版本调用 + 后续合法热更）	JBR
+TX-CRIT	两阶段事务	核心判据：Stage C 失败后能否区分「旧版本仍可用」与「JVM 已不可信」	EXISTING	tests/adversarial/txcrit/run.sh#real-jvm-reject;tests/adversarial/txcrit/run.sh#injected-stuck	四态判据（RECOVERABLE/POISONED/VM_FATAL/INCONCLUSIVE）落行为终局；注入路只证明事务记账，真实拒绝路 real-jvm-reject 单独报，负控 injected-stuck 必须判 POISONED。见 §4	JBR
 MX-X01	Mixin	@Inject 方法增删	PARTIAL	tests/src/MixinMemberAlignTest.java#methodOrderMatchesBaselineAndNewMembersGoLast;tests/src/MixinMemberAlignTest.java#generatedNamesAreMappedBackAndCallSitesRewrite	成员顺序与生成名映射有断言；@Inject 增删后的注入点集合正确性依赖端到端探针（mixinProbe），单测层未断言注入点	JBR
 MX-X02	Mixin	@At 注入点变更	MISSING		无“@At 目标变更”的夹具。最小夹具：v1 注入 RETURN、v2 注入 HEAD，断言旧调用点行为按新注入点生效且不重复注入	JBR
 MX-X03	Mixin	@Unique 成员增删	PARTIAL	tests/src/MixinMemberAlignTest.java#modifiedBodyIsKeptNotReverted;tests/src/MixinMemberAlignTest.java#reorderedInputWithoutRenameStillGetsOrdered	@Unique 与目标类缓存字段同址的风险由布局门兜底；@Unique 自身增删无专门用例	JBR

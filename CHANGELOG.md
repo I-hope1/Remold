@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Known issues
+
+- **Stage C 失败后打的 "RESTART is required" 在本轮已恢复的情况下仍然出现（日志误导，未修）**
+  - 现象：两阶段热更的 Stage C（提交新方法体）失败时，事务摘要行写
+    `N class(es) stayed at stage A (old behavior) — RESTART is required for those.`
+  - 条件：Stage C 的 `redefineClasses` 抛错（实测用注入缝与真实 JVM 拒绝两种故障源复现）；被 requeue 的类在同一
+    shake 窗口内随后由**单阶段**重试成功，类已推进到新方法体。
+  - 根因：摘要行在 Stage C 失败当刻就发出，而"重试是否在同窗口内成功"发生在它之后；该行不区分
+    "停在 Stage A 且无人接管"与"停在 Stage A 但已排队重试"，于是把已自愈的情况也写成需要重启。
+  - 影响：运维/用户按提示重启客户端，而实际上热更已经完成——多余重启会丢掉本可保留的运行期状态。
+  - 状态：**未修**（本批次边界是"先只加观测，不动生产语义与文案"），修复方案待定。生成方案建议见
+    [`tests/adversarial/txcrit/README.md`](tests/adversarial/txcrit/README.md) 的"最小修复方案建议"；
+    两种故障源下的实测读数见同目录 `run.sh`。
+
 ### Fixed
 
 - **语料校准是显式契约，不再靠"CI 的 JDK 恰好没变"**：T10 拒绝语料的字节是 javac 的函数、判定基准绑定 JDK 21，

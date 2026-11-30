@@ -74,7 +74,7 @@
 | TX-X08 | VM 级不可恢复错误（InternalError/段错误）后的状态 | **NEEDS_REAL_JBR** | `BytecodeGateTransactionTest.java#emptyRoundRollsBackInsteadOfCommitting` | 纯 JVM 造不出“redefine 走到 VM 崩”的现场：需要 JBR + AllowEnhancedClassRedefinition，且必须子进程隔离观察退出码/hs_err | JBR |
 | TX-X09 | 重复提交同一 Changeset（幂等） | **PARTIAL** | `VcsCommitGateTest.java#commitsOnlyWhenTheWholeBatchApplied`<br>`CellPropertyLifecycleTest.java#concurrentStatsAndClearsDoNotThrow` | 提交门判据有断言；同一 Changeset 重复提交的幂等/去重无端到端用例（VCS 层有探针，见 PH-X10） | JBR |
 | TX-X10 | 回滚后再提交同一新版本 | **MISSING** | — | 无“回滚→再提交同一版本”的序列夹具。最小夹具：失败一轮后重提同字节，断言链前进恰一代、无重复 seq | JBR |
-| TX-CRIT | 核心判据：Stage C 失败后能否区分「旧版本仍可用」与「JVM 已不可信」 | **MISSING** | — | 这正是缺口：仓库没有任何断言把“Stage C 失败后的类可用性”与“VM 可信度”分开。见本文件 §4 的真机验证方案（子进程 + 旧版本调用 + 后续合法热更） | JBR |
+| TX-CRIT | 核心判据：Stage C 失败后能否区分「旧版本仍可用」与「JVM 已不可信」 | **EXISTING** | `tests/adversarial/txcrit/run.sh`（子进程载体，非 JUnit 符号；五个场景：`control` / `injected` / `injected-persistent` / `injected-stuck` 负控 / `real-jvm-reject`） | 判据是四态 `RECOVERABLE`/`POISONED`/`VM_FATAL`/`INCONCLUSIVE` 二选一写死，行为终局口径（哪个体在跑、补丁值留存、源码基线是否推进、台账是否只前进一次、后续合法热更是否落地）；注入路只证明事务记账、真实拒绝路由 `real-jvm-reject` 单独报，负控 `injected-stuck` 必须判 `POISONED`。见 §4 | JBR |
 | MX-X01 | @Inject 方法增删 | **PARTIAL** | `MixinMemberAlignTest.java#methodOrderMatchesBaselineAndNewMembersGoLast`<br>`MixinMemberAlignTest.java#generatedNamesAreMappedBackAndCallSitesRewrite` | 成员顺序与生成名映射有断言；@Inject 增删后的注入点集合正确性依赖端到端探针（mixinProbe），单测层未断言注入点 | JBR |
 | MX-X02 | @At 注入点变更 | **MISSING** | — | 无“@At 目标变更”的夹具。最小夹具：v1 注入 RETURN、v2 注入 HEAD，断言旧调用点行为按新注入点生效且不重复注入 | JBR |
 | MX-X03 | @Unique 成员增删 | **PARTIAL** | `MixinMemberAlignTest.java#modifiedBodyIsKeptNotReverted`<br>`MixinMemberAlignTest.java#reorderedInputWithoutRenameStillGetsOrdered` | @Unique 与目标类缓存字段同址的风险由布局门兜底；@Unique 自身增删无专门用例 | JBR |
@@ -125,7 +125,7 @@
 
 | 方向 | 先做的项 | 为什么先做（1 行） | 验收口径（1 行） | 环境 |
 |:--|:--|:--|:--|:--|
-| 两阶段事务 | `TX-CRIT` + `TX-X02` | 唯一"Stage C 失败后旧版本还能不能用"的判据目前零断言，而它直接决定用户该不该重启 | 子进程内制造 Stage C 失败，断言"旧版本可调用 + 后续合法热更成功"或"进程已死"，二者必须显式二选一 | JBR |
+| 两阶段事务 | `TX-X02`（`TX-CRIT` 已有子进程载体，见 §4） | "Stage C 失败后旧版本还能不能用"直接决定用户该不该重启；`TX-CRIT` 已给出四态判据，剩余缺口是"批量里部分类失败、部分类成功"的组合态 | 子进程内制造 Stage C 失败，断言"行为终局 + 后续合法热更成功"或"进程已死"，二者必须显式二选一 | JBR |
 | InitFix 并发 | `IF-X06`、`IF-X10` | 扫描期并发建实例与同字段 CAS 竞争是静默写错值的两条入口，现有用例全是单线程 | N 线程边热更边 new/读，断言无半初始化值；两线程同字段 CAS 只有一个成功 | JBR |
 | 拓扑 | `LA-X02`、`LA-X03`、`LA-X10` | 百级重排/同形歧义/双 loader 是"错对齐"最容易发生且最难复现的三格 | 百级规模重排后每个旧槽位仍绑旧体；歧义时整族拒绝而非伪造双射 | JBR |
 | Mixin | `MX-X02`、`MX-INV-1`、`MX-INV-3` | `@At` 变更与三者一致性是 Mixin 特有的静默错注入来源 | 改注入点后旧调用点按新注入点生效一次；模板=ClassInfo=字节码同轮全等；拒绝后同会话可恢复 | JBR |
@@ -141,9 +141,22 @@
 ## 4. 三条最危险问题的真机验证方案
 
 1. **Stage C 失败后的真实状态（`TX-CRIT`）**
-   子进程形态：`-javaagent` + 两阶段驱动，在 Stage C 前注入一次必然失败的 redefine（例如把方法体替换为抛 `LinkageError` 的字节）。
-   观测三件事并在同一次运行内二选一写死：① 旧版本方法调用是否仍返回旧值；② 后续一次合法热更是否成功；③ 进程是否存活（`hs_err` 有则判"VM 不可信"）。
-   **不可用日志代替**：判据是"调用结果 + 进程状态"，不是 `PatchReport` 文本。
+   载体是 `tests/adversarial/txcrit/`（`run.sh`，每个场景一个真实 JBR 子进程）。**故障源必须是两种，不许混算**：
+   - **(a) 边界注入**：`TwoPhaseCoordinator.RedefineOperation` 是包可见的测试缝，默认 `null`（生产路径原样调
+     `Instrumentation.redefineClasses`）。子进程用 `-Dremold.test.stageCInjectedFailure=<fqcn>` 武装，
+     在 Stage C **调用边界**抛 JVM 自己也会抛的 `UnmodifiableClassException`。它只能证明 **Remold 的事务记账**，
+     **不能**证明 JBR 真实拒绝重定义时的行为。
+   - **(b) 真实 JVM 拒绝**：改出 JVM 一定拒绝的重定义（删方法：Stage A 骨架保留它、Stage C 的字节不再声明它）。
+     只有这一路才谈得上"真实失败语义"。
+   **已废弃的错误做法（写在这里是为了不再有人照抄）**：把方法体换成"抛 `LinkageError` 的字节"**不是** redefine 失败——
+   JVM 会**成功安装**这个体，异常发生在**下一次调用**里，既没有失败回滚，也没有 Stage C 失败语义，用它当注入只能得到假证据。
+   观测落在四态之一，且状态表必须分列 `injected` / `real-jvm-reject`：
+   `RECOVERABLE`（全部行为判据通过 + 之后一次合法热更成功）/ `POISONED`（进程还活着但一致性不可证 ⇒ 需要重启）/
+   `VM_FATAL`（JVM/子进程已死，保留 `hs_err`）/ `INCONCLUSIVE`（载体无法判定，**永远不算绿**）。
+   **无 `hs_err` 不等于 JVM 可信**。判据是行为终局（哪个体在跑、补丁值是否留存、已提交源码基线是否推进、
+   台账是否只前进一次、后续合法热更是否落地），不是 `PatchReport` 文本、不是异常类型、不是进程存活。
+   另：Stage C 失败后的状态叫 **Stage-A-consistent**（A 阶段新结构 + B 阶段字段补丁已生效），
+   **不是**"回滚到 V1"。
 2. **匿名类错误对齐（`LA-X02`/`LA-X03`）**
    夹具：同一宿主方法内 100 个结构相同的匿名类，V2 在中间插入一个，再用 `-Dremold...debug` 打开槽位读数。
    判据落在**行为**：每个旧实例的 `run()` 返回其 V1 生成序号（每个匿名类体里塞一个常量），错对齐必然出现序号串号。

@@ -103,21 +103,26 @@ public final class InitFixCasProbe {
 	private static void casRace() throws Throwable {
 		Class<?> cas = Class.forName(CAS, true, InitFixCasProbe.class.getClassLoader());
 		boolean plainWrite = "plain-write".equals(control);
-		out("mode", plainWrite ? "control: unconditional write (no CAS)" : "production conditional CAS");
+		boolean loserOverwrites = "loser-overwrite".equals(control);
+		out("mode", plainWrite ? "control: unconditional write (no CAS)"
+			: loserOverwrites ? "control: the losing competitor ignores its CAS result and writes anyway"
+			: "production conditional CAS");
 
-		raceRow(cas, "i", int.class, 100, 200, plainWrite);
-		raceRow(cas, "l", long.class, 100L, 200L, plainWrite);
-		raceRow(cas, "f", float.class, 100.5f, 200.5f, plainWrite);
-		raceRow(cas, "d", double.class, 100.5d, 200.5d, plainWrite);
-		raceRow(cas, "o", Object.class, "A", "B", plainWrite);
-		staticRaceRow(cas, "si", int.class, 100, 200, plainWrite);
+		raceRow(cas, "i", int.class, 100, 200, plainWrite, loserOverwrites);
+		raceRow(cas, "l", long.class, 100L, 200L, plainWrite, loserOverwrites);
+		raceRow(cas, "f", float.class, 100.5f, 200.5f, plainWrite, loserOverwrites);
+		raceRow(cas, "d", double.class, 100.5d, 200.5d, plainWrite, loserOverwrites);
+		raceRow(cas, "o", Object.class, "A", "B", plainWrite, loserOverwrites);
+		staticRaceRow(cas, "si", int.class, 100, 200, plainWrite, loserOverwrites);
 	}
 
 	private static void raceRow(
-	 Class<?> owner, String field, Class<?> type, Object aValue, Object bValue, boolean plainWrite
+	 Class<?> owner, String field, Class<?> type, Object aValue, Object bValue, boolean plainWrite,
+	 boolean loserOverwrites
 	) throws Throwable {
 		MethodHandle a = plainWrite ? linkForce(owner, field, type, false) : linkConditionalBatch(owner, field, type, false);
 		MethodHandle b = plainWrite ? linkForce(owner, field, type, false) : linkConditionalBatch(owner, field, type, false);
+		MethodHandle loser = loserOverwrites ? linkForce(owner, field, type, false) : null;
 		Field slot = owner.getDeclaredField(field);
 		slot.setAccessible(true);
 
@@ -133,8 +138,8 @@ public final class InitFixCasProbe {
 			AtomicReference<String> winner = new AtomicReference<>("-");
 			AtomicReference<Throwable> err = new AtomicReference<>();
 
-			Thread ta = writer("A", barrier, arrivals, success, winner, err, a, target, aValue, "A", plainWrite);
-			Thread tb = writer("B", barrier, arrivals, success, winner, err, b, target, bValue, "B", plainWrite);
+			Thread ta = writer("A", barrier, arrivals, success, winner, err, a, target, aValue, "A", plainWrite, loser);
+			Thread tb = writer("B", barrier, arrivals, success, winner, err, b, target, bValue, "B", plainWrite, loser);
 			ta.start();
 			tb.start();
 			ta.join();
@@ -200,7 +205,7 @@ public final class InitFixCasProbe {
 	private static Thread writer(
 	 String name, CyclicBarrier barrier, AtomicInteger arrivals, AtomicInteger success,
 	 AtomicReference<String> winner, AtomicReference<Throwable> err,
-	 MethodHandle handle, Object target, Object value, String tag, boolean forced
+	 MethodHandle handle, Object target, Object value, String tag, boolean forced, MethodHandle loser
 	) {
 		return new Thread(() -> {
 			try {
@@ -208,6 +213,11 @@ public final class InitFixCasProbe {
 				barrier.await();
 				boolean ok = (boolean) handle.invoke(target, value);
 				if (forced) ok = true;   // control: an unconditional write always lands
+				if (!ok && loser != null) {
+					// control: the bridge ignores the CAS result and writes anyway, while still
+					// reporting the CAS outcome - so the winner is unchanged and the end state is wrong.
+					loser.invoke(target, value);
+				}
 				if (ok) {
 					success.incrementAndGet();
 					winner.compareAndSet("-", tag);
@@ -219,10 +229,12 @@ public final class InitFixCasProbe {
 	}
 
 	private static void staticRaceRow(
-	 Class<?> owner, String field, Class<?> type, Object aValue, Object bValue, boolean plainWrite
+	 Class<?> owner, String field, Class<?> type, Object aValue, Object bValue, boolean plainWrite,
+	 boolean loserOverwrites
 	) throws Throwable {
 		MethodHandle a = plainWrite ? linkForce(owner, field, type, true) : linkConditionalBatch(owner, field, type, true);
 		MethodHandle b = plainWrite ? linkForce(owner, field, type, true) : linkConditionalBatch(owner, field, type, true);
+		MethodHandle loser = loserOverwrites ? linkForce(owner, field, type, true) : null;
 		Field slot = owner.getDeclaredField(field);
 		slot.setAccessible(true);
 
@@ -235,8 +247,8 @@ public final class InitFixCasProbe {
 			AtomicInteger success = new AtomicInteger();
 			AtomicReference<String> winner = new AtomicReference<>("-");
 			AtomicReference<Throwable> err = new AtomicReference<>();
-			Thread ta = staticWriter("A", barrier, arrivals, success, winner, err, a, aValue, "A", plainWrite);
-			Thread tb = staticWriter("B", barrier, arrivals, success, winner, err, b, bValue, "B", plainWrite);
+			Thread ta = staticWriter("A", barrier, arrivals, success, winner, err, a, aValue, "A", plainWrite, loser);
+			Thread tb = staticWriter("B", barrier, arrivals, success, winner, err, b, bValue, "B", plainWrite, loser);
 			ta.start();
 			tb.start();
 			ta.join();
@@ -269,7 +281,7 @@ public final class InitFixCasProbe {
 	private static Thread staticWriter(
 	 String name, CyclicBarrier barrier, AtomicInteger arrivals, AtomicInteger success,
 	 AtomicReference<String> winner, AtomicReference<Throwable> err,
-	 MethodHandle handle, Object value, String tag, boolean forced
+	 MethodHandle handle, Object value, String tag, boolean forced, MethodHandle loser
 	) {
 		return new Thread(() -> {
 			try {
@@ -277,6 +289,10 @@ public final class InitFixCasProbe {
 				barrier.await();
 				boolean ok = (boolean) handle.invoke(value);
 				if (forced) ok = true;   // control: an unconditional write always lands
+				if (!ok && loser != null) {
+					// control: write anyway, keep reporting the CAS outcome
+					loser.invoke(value);
+				}
 				if (ok) {
 					success.incrementAndGet();
 					winner.compareAndSet("-", tag);

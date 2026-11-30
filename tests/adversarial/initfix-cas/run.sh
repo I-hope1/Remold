@@ -142,6 +142,7 @@ echo "production path: remold.ref.HotswapBridge KIND_CONDITIONAL / KIND_CONDITIO
 
 rows cas-race            main        green "two competitors, same old value, different new values"
 rows cas-race            plain-write red   "control: without the CAS both writes land, exclusion must break"
+rows cas-race            loser-overwrite red "control: the loser ignores its CAS result -> it must overwrite the winner"
 rows cas-business-first  main        green "business wrote first; the patch must not overwrite it"
 rows cas-business-first  force-write red   "control: an unconditional write must overwrite (oracle guard)"
 rows two-phase-race      main        green "real two-phase hot swap, business writes during the window"

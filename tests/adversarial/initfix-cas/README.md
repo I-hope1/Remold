@@ -31,6 +31,7 @@
 |:--|:--|:--|
 | `cas-race` / `main` | 6 个字段槽（`int`、`long`、`float`、`double`、引用、`static int`）× 200 轮，两线程 `CyclicBarrier` 同起跑，A 写 100、B 写 200，旧值都是类型默认 | 每轮 `both_succeeded=0`、`neither_succeeded=0`（恰好一个赢）；存活值 == **获胜者**的值；失败者从不覆盖；两种胜序都出现（不是"总是 A 赢"） |
 | `cas-race` / `plain-write` | 对照组：把条件写换成 `KIND_FORCE` 无条件写，判定不变 | 必须红：两个写入者都"成功"，"最多一个成功"被打破 |
+| `cas-race` / `loser-overwrite` | 对照组：失败者忽略自己的 CAS 结果、照样写入（仍如实上报 CAS 结果） | 必须红：存活值不再等于获胜者的值（`round 0: winner=A final=200`） |
 | `cas-business-first` / `main` | 业务线程先把字段写成非默认值（42 / 42L / true / 42.5f / 42.5d / "biz"），随后补丁按类型默认值条件写 | 200 轮里业务值 200/200 保留；补丁不覆盖 |
 | `cas-business-first` / `force-write` | 对照组：补丁侧换成无条件写，判定不变 | 必须红：业务值被覆盖 200/200 |
 | `cas-business-first` 附加读数 | 业务写入 `-0.0f` | raw bits 非零 → 条件写必须跳过（`negative_zero_kept=true`） |
@@ -55,14 +56,16 @@
 | 两阶段热更 | `patched_clean=10`、`carried_business=10`、`third_value=0`、窗口内业务写入 ≈2.7 万次 |
 | 进程退出码 | 0（`pass=7 fail=0 control_bad=0 crash=0 inconclusive=0`） |
 
-对照行（必须红，均按预期红）：`cas-race/plain-write`、`cas-business-first/force-write`、`two-phase-race/no-patch`。
+对照行（必须红，均按预期红）：`cas-race/plain-write`（双成功）、`cas-race/loser-overwrite`（存活值是失败者的）、
+`cas-business-first/force-write`（业务值被覆盖）、`two-phase-race/no-patch`（初值不落地）。
 
 ## 5. 变异与反空转
 
-- 变异检查由本载体的三条对照承担（`battle_mutation` 只打产品实现，`tests/` 会被拒改）：把条件 CAS 换成无条件写
-  （`cas-business-first/force-write`）→ 业务值被覆盖 → 断言红；把条件写换成"都写入"（`cas-race/plain-write`）→
-  双成功 → 断言红；去掉补丁步骤（`two-phase-race/no-patch`）→ 初值不落地 → 断言红。
-- 去触发 / 换无关输入两种对照齐备：`no-patch`（去触发）、`force-write` 与 `plain-write`（换写入实现）。
+- 变异检查由本载体的四条对照承担（`battle_mutation` 只打产品实现，`tests/` 会被拒改）：把条件 CAS 换成无条件写
+  （`cas-business-first/force-write`）→ 业务值被覆盖 → 断言红；**让失败者覆盖获胜者**（`cas-race/loser-overwrite`）
+  → 存活值变成失败者的值 → 断言红；把条件写换成"都写入"（`cas-race/plain-write`）→ 双成功 → 断言红；
+  去掉补丁步骤（`two-phase-race/no-patch`）→ 初值不落地 → 断言红。每条对照只打红一个失败原因。
+- 去触发 / 换无关输入两种对照齐备：`no-patch`（去触发）、`force-write` / `plain-write` / `loser-overwrite`（换写入实现）。
 - 同一 seed 语义：本载体不用随机数，竞争由 `CyclicBarrier` 固定起跑，胜负分布来自真实调度。
 
 ## 6. 边界（本载体能说什么、不能说什么）

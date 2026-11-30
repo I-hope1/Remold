@@ -17,7 +17,23 @@ cd "$(dirname "$0")"
 
 ROOT="$(cd ../../.. && pwd)"
 B=build
-BUILD_JDK="${MATRIX_JDK:-/home/ubuntu/.jdks/temurin-11}"
+# Build JDK resolution (portable): MATRIX_JDK, then the setup-java convention (JAVA_HOME_17_X64 /
+# JAVA_HOME_11_X64), then JDK17_HOME / JDK11_HOME, then JAVA_HOME, then javac on PATH. The probe bytecode is
+# compiled once for a >= 11 target, so the first candidate with a javac wins; nothing is hardcoded to this host.
+resolve_build_jdk() {
+  local candidate
+  for candidate in "${MATRIX_JDK:-}" "${JAVA_HOME_17_X64:-}" "${JAVA_HOME_11_X64:-}" \
+                   "${JDK17_HOME:-}" "${JDK11_HOME:-}" "${JAVA_HOME:-}"; do
+    [ -n "$candidate" ] || continue
+    [ -x "$candidate/bin/javac" ] && { echo "$candidate"; return 0; }
+    [ -x "$candidate/bin/javac.exe" ] && { echo "$candidate"; return 0; }
+  done
+  candidate=$(command -v javac 2>/dev/null || true)
+  [ -n "$candidate" ] && { dirname "$(dirname "$candidate")"; return 0; }
+  return 1
+}
+
+BUILD_JDK="$(resolve_build_jdk || echo "${MATRIX_JDK:-}")"
 WATCHDOG="${WATCHDOG:-120}"
 ONLY=""
 JIT_MODE="${JIT_MODE:-1}"

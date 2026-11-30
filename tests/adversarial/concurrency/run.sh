@@ -27,6 +27,9 @@ if [ "${1:-}" = "--seed" ] && [ -n "${2:-}" ]; then
 fi
 LOG="$B/logs/all.log"
 RUN_TIMEOUT="${RUN_TIMEOUT:-180}"
+# Wall-clock budget of the gc-storm raw phase (see README §判定表). Keep it well below RUN_TIMEOUT: the phase
+# is bounded by this budget, so a slow runner finishes with a verdict instead of being killed as CRASH.
+GC_STORM_BUDGET_MS="${GC_STORM_BUDGET_MS:-60000}"
 
 EXE=""
 SEP=":"
@@ -74,6 +77,7 @@ JVM=(
   --add-exports java.base/sun.nio.ch=ALL-UNNAMED
   -XX:ErrorFile="$B/logs/hs_err_%p.log"
   -Dcg.seed="$SEED"
+  -Dcg.gcStormBudgetMs="$GC_STORM_BUDGET_MS"
   -Dfile.encoding=UTF-8
 )
 
@@ -85,6 +89,14 @@ CRASH=0
 HAZARD=0
 CONTROL_BAD=0
 ROWS=()
+
+# obs <scenario> <control> <key> -> the OBS value, or "-" when the run died before printing it (e.g. a timeout)
+obs() {
+  local v
+  v="$(grep -m1 "^OBS $1.$2.$3 = " "$B/logs/$1-$2.log" 2>/dev/null | sed 's/.*= //')"
+  [ -n "$v" ] || v="-"
+  printf '%s' "$v"
+}
 
 hs_err_count() {
   compgen -G "$B/logs/hs_err_*.log" >/dev/null && ls "$B"/logs/hs_err_*.log 2>/dev/null | wc -l | tr -d ' ' || echo 0
@@ -177,7 +189,7 @@ scenario() {
     case "$rc" in
       0) VERDICT="PASS"; DETAIL="exit 0 (storm tolerated)";;
       4) VERDICT="UPSTREAM"; DETAIL="exit 4 (raw control reproduced the same JBR InternalError)";;
-      1) VERDICT="FAIL"; DETAIL="Remold-only failure under the storm";;
+      1) VERDICT="FAIL"; DETAIL="probe FAILURE (exit 1; reason in the FAILURE line of b/logs/$id-main.log)";;
       124) VERDICT="CRASH"; DETAIL="timeout after ${RUN_TIMEOUT}s";;
       126|127) VERDICT="CRASH"; DETAIL="harness error (exit $rc)";;
       *) VERDICT="CRASH"; DETAIL="exit $rc";;
@@ -201,7 +213,7 @@ scenario() {
     notes="$notes calib=$(grep -m1 'calibration.maxGapMs' "$B/logs/$id-main.log" | sed 's/.*= //')ms maxgap=$(grep -m1 'maxProgressGapMs' "$B/logs/$id-main.log" | sed 's/.*= //')ms"
   fi
   if [ "$roles" = "upstream-note" ]; then
-    notes="$notes rawErrors=$(grep -m1 'raw.errors' "$B/logs/$id-main.log" | sed 's/.*= //') attribution=$(grep -m1 'attribution' "$B/logs/$id-main.log" | sed 's/.*= //' | cut -c1-40)"
+    notes="$notes rounds=$(obs "$id" main raw.rounds)/$(obs "$id" main raw.budgetMs)ms elapsed=$(obs "$id" main raw.elapsedMs)ms rawErrors=$(obs "$id" main raw.errors) attribution=$(obs "$id" main attribution | cut -c1-40)"
   fi
   if [ "$roles" = "trigger" ]; then
     notes="$notes peak=$(grep -m1 'peakConcurrentHotswaps' "$B/logs/$id-main.log" | sed 's/.*= //') reloads=$(grep -m1 'reloads ' "$B/logs/$id-main.log" | sed 's/.*= //')"
@@ -218,7 +230,7 @@ run_all() {
   scenario enummaps           pass   yes
   scenario enum-append-reject reject yes
   scenario gc-pressure        pass   yes
-  scenario gc-storm           upstream yes
+  scenario gc-storm           upstream yes upstream-note
   scenario concurrent-trigger pass   yes trigger
   scenario serialization      pass   yes
   scenario serialization-old-ois hazard yes

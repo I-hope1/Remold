@@ -47,6 +47,9 @@ except ImportError:  # pragma: no cover - PyYAML is a CI image dependency, not a
 GATE_JOB = "core-pr-adversarial-gate"
 ADVERSARIAL_JOB = "adversarial"
 REGULAR_JOBS = ["test", "test-dcevm", "p05-probe", "build-jars", "verify-macos", "verify-windows"]
+# The only label expression that survives to the next push: the PR carries its labels, so the array is populated
+# on every event that has a pull_request object, while `github.event.label.name` is populated on `labeled` only.
+LABEL_ARRAY_EXPR = "contains(github.event.pull_request.labels.*.name, 'ci:adversarial')"
 DEFAULT_YAML = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
     ".github", "workflows", "ci.yml")
@@ -144,8 +147,21 @@ def check_structure(doc, v):
                 "nothing and the gate's remedy is a dead end (got %r)" % (types,))
 
     adv_if = str((jobs.get(ADVERSARIAL_JOB) or {}).get("if", ""))
-    v.check("label.name == 'ci:adversarial'" in adv_if.replace('"', "'"),
-            "%s.if must still gate on the label name 'ci:adversarial' (got %r)"
+    adv_if_norm = " ".join(adv_if.replace('"', "'").split())
+    v.check(LABEL_ARRAY_EXPR in adv_if_norm,
+            "%s.if must gate on the PR label ARRAY (%s): `github.event.label.name` only exists on "
+            "`labeled` events, so a label that was added once would never run the probes again on the "
+            "following pushes (got %r)" % (ADVERSARIAL_JOB, LABEL_ARRAY_EXPR, adv_if))
+    v.check("github.event.label.name" not in adv_if_norm,
+            "%s.if must not read `github.event.label.name`: on synchronize/opened/reopened it is empty, so "
+            "the label would be consumed by the single `labeled` event (got %r)"
+            % (ADVERSARIAL_JOB, adv_if))
+    v.check("github.event_name == 'schedule'" in adv_if_norm
+            and "github.event_name == 'workflow_dispatch'" in adv_if_norm,
+            "%s.if must keep the schedule and workflow_dispatch channels (got %r)"
+            % (ADVERSARIAL_JOB, adv_if))
+    v.check("github.event_name == 'pull_request'" in adv_if_norm,
+            "%s.if must keep the PR channel scoped to pull_request events (got %r)"
             % (ADVERSARIAL_JOB, adv_if))
 
     conc = doc.get("concurrency")
@@ -279,6 +295,107 @@ def check_behaviour(doc, v, workdir):
                     "verdict %r must print a ::error:: annotation explaining the rejection" % title)
 
 
+# --------------------------------------------------------------------------- expression truth table
+
+
+def _contains(haystack, needle):
+    """GitHub's contains(): substring for strings, membership for arrays."""
+    if isinstance(haystack, (list, tuple)):
+        return needle in haystack
+    return str(needle) in str(haystack)
+
+
+def eval_github_if(expression, context):
+    """
+    Evaluates the subset of GitHub expressions the workflow `if:`s use: `==`, `||`, `&&`, `contains(a, b)`
+    and the three context paths below. Anything outside that subset raises, so a rewritten `if:` in a form
+    this checker cannot read fails loudly instead of passing on a text match.
+
+    The point is to answer the question a text match cannot: with the label present but the event being a
+    `synchronize`, does the job really run? (It did not, and that is what PR #106 showed.)
+    """
+    text = " ".join(str(expression).split())
+    text = text.replace("||", " or ").replace("&&", " and ")
+    text = text.replace("contains(", "_contains(")
+    replacements = {
+        "github.event.pull_request.labels.*.name": "__labels__",
+        "github.event.label.name": "__label_name__",
+        "github.event_name": "__event__",
+    }
+    for path, placeholder in replacements.items():
+        text = text.replace(path, placeholder)
+    missing = [token for token in ("github.", "*.") if token in text]
+    if missing:
+        raise ValueError("unsupported expression fragment %r in %r" % (missing, expression))
+    env = {
+        "__labels__": list(context.get("labels") or []),
+        "__label_name__": context.get("label_name", ""),
+        "__event__": context.get("event", ""),
+        "_contains": _contains,
+    }
+    # Only the placeholder names, `_contains`, comparison operators and literals are allowed through.
+    for token in ("__import__", "open(", "eval", "exec", "lambda"):
+        if token in text:
+            raise ValueError("refusing to evaluate %r" % expression)
+    return bool(eval(text, {"__builtins__": {}}, env))  # noqa: S307 - restricted namespace, no builtins
+
+
+# Each row is (description, context, expected result for the adversarial job). The first row is the defect this
+# batch fixes: label present, event is a follow-up push.
+ADVERSARIAL_IF_TABLE = [
+    ("label present + synchronize (a follow-up push after labelling)",
+     {"event": "pull_request", "label_name": "", "labels": ["ci:adversarial"]}, True),
+    ("label present + opened", {"event": "pull_request", "label_name": "", "labels": ["ci:adversarial"]}, True),
+    ("labelled event with the ci label",
+     {"event": "pull_request", "label_name": "ci:adversarial", "labels": ["ci:adversarial"]}, True),
+    ("no ci label + synchronize", {"event": "pull_request", "label_name": "", "labels": ["bug"]}, False),
+    ("no labels at all + synchronize", {"event": "pull_request", "label_name": "", "labels": []}, False),
+    ("nightly", {"event": "schedule", "label_name": "", "labels": []}, True),
+    ("manual dispatch", {"event": "workflow_dispatch", "label_name": "", "labels": []}, True),
+    ("push to main (no pull_request context)",
+     {"event": "push", "label_name": "", "labels": ["ci:adversarial"]}, False),
+]
+
+# The regular jobs must stay on the *pure label event* semantics: on synchronize they run (label_name is empty),
+# on a labelled run they skip. Switching them to the label array would skip the matrix on ordinary pushes.
+REGULAR_IF_TABLE = [
+    ("regular job + labelled run skips",
+     {"event": "pull_request", "label_name": "ci:adversarial", "labels": ["ci:adversarial"]}, False),
+    ("regular job + synchronize still runs",
+     {"event": "pull_request", "label_name": "", "labels": ["ci:adversarial"]}, True),
+    ("regular job + push runs", {"event": "push", "label_name": "", "labels": []}, True),
+]
+
+
+def check_label_semantics(doc, v):
+    jobs = doc.get("jobs") or {}
+    adv_if = str((jobs.get(ADVERSARIAL_JOB) or {}).get("if", ""))
+    for description, context, expected in ADVERSARIAL_IF_TABLE:
+        try:
+            actual = eval_github_if(adv_if, context)
+        except ValueError as error:
+            v.append("behaviour: cannot evaluate %s.if for %r: %s" % (ADVERSARIAL_JOB, description, error))
+            continue
+        v.check(actual == expected,
+                "%s.if must be %s for %r (label semantics: a label is a persistent requirement, not a "
+                "one-shot trigger); got %r from %r"
+                % (ADVERSARIAL_JOB, expected, description, actual, adv_if))
+    for name in REGULAR_JOBS:
+        job = jobs.get(name)
+        if job is None:
+            continue
+        job_if = str(job.get("if", ""))
+        for description, context, expected in REGULAR_IF_TABLE:
+            try:
+                actual = eval_github_if(job_if, context)
+            except ValueError as error:
+                v.append("behaviour: cannot evaluate %s.if for %r: %s" % (name, description, error))
+                continue
+            v.check(actual == expected,
+                    "%s.if must be %s for %r (regular jobs follow the single label event, not the label "
+                    "array); got %r from %r" % (name, expected, description, actual, job_if))
+
+
 # --------------------------------------------------------------------------- negative control
 
 
@@ -314,6 +431,16 @@ def mutate_workflow_paths_filter(doc):
     return mutant
 
 
+def mutate_adversarial_if_uses_label_name(doc):
+    """The defect PR #106 exposed: read `github.event.label.name` instead of the PR's label array."""
+    mutant = copy.deepcopy(doc)
+    mutant["jobs"][ADVERSARIAL_JOB]["if"] = (
+        "github.event_name == 'schedule'\n"
+        "|| github.event_name == 'workflow_dispatch'\n"
+        "|| (github.event_name == 'pull_request' && github.event.label.name == 'ci:adversarial')")
+    return mutant
+
+
 def mutate_cancel_always(doc):
     mutant = copy.deepcopy(doc)
     mutant["concurrency"]["cancel-in-progress"] = "true"
@@ -333,6 +460,8 @@ NEGATIVE_CONTROLS = [
     ("workflow-level paths filter on pull_request", mutate_workflow_paths_filter),
     ("cancel-in-progress unconditionally true", mutate_cancel_always),
     ("regular job without the label guard", mutate_regular_job_without_guard),
+    ("adversarial if reads event.label.name instead of the PR label array",
+     mutate_adversarial_if_uses_label_name),
 ]
 
 # --------------------------------------------------------------------------- main
@@ -342,6 +471,7 @@ def audit(doc, workdir):
     violations = Violations()
     check_structure(doc, violations)
     check_behaviour(doc, violations, workdir)
+    check_label_semantics(doc, violations)
     return violations
 
 

@@ -72,6 +72,7 @@ run_mode() { # run_mode <mode> <extra -D args...>
     -Dremold.plugins=__probe_none__ \
     -Dremold.agent.debug=false \
     -Dremold.agent.two_phase=true \
+    -Dremold.vcs.enabled=true \
     -Dtxcrit.mode="$mode" -Dtxcrit.work="$work" -Dtxcrit.deadlineMs=30000 \
     -Dtxcrit.disarmFile="$OUT/logs/$mode.disarm" \
     "$@" \

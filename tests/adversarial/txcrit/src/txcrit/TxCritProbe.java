@@ -163,11 +163,10 @@ public final class TxCritProbe {
 		check("recovery-baseline-matches-runtime", agree,
 			"the committed source baseline must agree with the runtime baseline after a clean round: "
 			+ hash(RemoldAgent.bytecodeCache.get(DOTTED)) + " vs " + hash(RemoldAgent.sourceBytecodeCache.get(DOTTED)));
-		long headAfter = ledgerHead().orElse(-1L);
-		if (headMid >= 0 && headAfter >= 0) {
-			check("ledgerAdvancedExactlyOne", headAfter - headMid == 1,
-				"the recovery round advances the changeset ledger by exactly one (mid=" + headMid + " after=" + headAfter + ")");
-		}
+		long headAfter = awaitLedgerAdvance(headMid);
+		observations.add("OBS txcrit.ledger = beforeRecovery=" + headMid + " afterRecovery=" + headAfter);
+		check("ledgerAdvancedExactlyOne", headMid >= 0 && headAfter == headMid + 1,
+			"a legal round advances the changeset ledger by exactly one (mid=" + headMid + " after=" + headAfter + ")");
 		state(out, mode);
 	}
 
@@ -226,9 +225,9 @@ public final class TxCritProbe {
 		check("failedStageC-baselineNotAdvanced", v1Baseline.equals(hash(RemoldAgent.sourceBytecodeCache.get(DOTTED))),
 			"the committed source baseline must not adopt the bytes of a batch whose stage C never applied (was "
 			+ v1Baseline + ", now " + hash(RemoldAgent.sourceBytecodeCache.get(DOTTED)) + ")");
-		check("failedStageC-ledgerNotAdvanced",
-			!headBefore.isPresent() || ledgerHead().orElse(-1L) == headBefore.getAsLong(),
-			"a batch whose stage C never applied must not advance the changeset ledger");
+		check("failedStageC-ledgerNotAdvanced", ledgerHead().orElse(-1L) == headBefore.orElse(-1L),
+			"a batch whose stage C never applied must not advance the changeset ledger (was "
+			+ headBefore.orElse(-1L) + ", now " + ledgerHead().orElse(-1L) + ")");
 
 		// ---- recovery: one legal changeset, seam disarmed
 		disarmSeam();
@@ -274,9 +273,9 @@ public final class TxCritProbe {
 		String v1Base = hash(RemoldAgent.sourceBytecodeCache.get(DOTTED));
 		check("realReject-failedBatchDidNotAdvanceSourceBaseline", v1Base.equals(v1Baseline),
 			"the refused batch's bytes must not become the committed baseline");
-		check("realReject-ledgerDidNotAdvance",
-			!headBefore.isPresent() || ledgerHead().orElse(-1L) == headBefore.getAsLong(),
-			"a JVM-refused batch must not advance the changeset ledger");
+		check("realReject-ledgerNotAdvanced", ledgerHead().orElse(-1L) == headBefore.orElse(-1L),
+			"a JVM-refused batch must not advance the changeset ledger (was " + headBefore.orElse(-1L)
+			+ ", now " + ledgerHead().orElse(-1L) + ")");
 
 		long headMid = ledgerHead().orElse(-1L);
 		write("v3");
@@ -288,11 +287,10 @@ public final class TxCritProbe {
 		}
 		check("realReject-recovery-body-takes-effect", "v3".equals(tag(first)),
 			"a later legal changeset must still install its body after a JVM refusal");
-		long headAfter = ledgerHead().orElse(-1L);
-		if (headMid >= 0 && headAfter >= 0) {
-			check("realReject-ledgerAdvancedExactlyOne", headAfter - headMid == 1,
-				"the recovery round advances the ledger by exactly one after a JVM refusal");
-		}
+		long headAfter = awaitLedgerAdvance(headMid);
+		check("realReject-ledgerAdvancedExactlyOne", headMid >= 0 && headAfter == headMid + 1,
+			"the recovery round advances the ledger by exactly one after a JVM refusal (mid=" + headMid
+			+ " after=" + headAfter + ")");
 		state(out, "real-jvm-reject");
 	}
 
@@ -410,6 +408,17 @@ public final class TxCritProbe {
 			Thread.sleep(100);
 		}
 		return false;
+	}
+
+	/** Waits until the changeset head moves past {@code from}; the commit happens after the redefine returns. */
+	private static long awaitLedgerAdvance(long from) throws InterruptedException {
+		long until = System.currentTimeMillis() + deadlineMs;
+		while (System.currentTimeMillis() < until) {
+			long now = ledgerHead().orElse(-1L);
+			if (now != from) return now;
+			Thread.sleep(100);
+		}
+		return ledgerHead().orElse(-1L);
 	}
 
 	private static boolean awaitBaselinesAgree() throws InterruptedException {

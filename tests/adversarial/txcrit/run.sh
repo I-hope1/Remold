@@ -166,9 +166,10 @@ while IFS=$'\t' read -r mode state rc secs hs; do
   # Hard criteria are the invariants of this batch; they must hold whatever the expected state is, so a
   # mutation that makes a rolled-back group count as applied cannot hide behind an expected POISONED.
   if [ -f "$OUT/criteria/$mode.tsv" ]; then
-    if grep -qP '\thard\tfalse$' "$OUT/criteria/$mode.tsv" 2>/dev/null || grep -q $'\thard\tfalse$' "$OUT/criteria/$mode.tsv"; then
+    # Table layout: <name>\t<true|false>\t<hard|hazard|info>
+    if grep -q $'\tfalse\thard$' "$OUT/criteria/$mode.tsv"; then
       echo "  !! $mode: hard criteria violated:"
-      grep $'\thard\tfalse$' "$OUT/criteria/$mode.tsv" | sed 's/^/     - /'
+      grep $'\tfalse\thard$' "$OUT/criteria/$mode.tsv" | sed 's/^/     - /'
       fail=1
     fi
   else

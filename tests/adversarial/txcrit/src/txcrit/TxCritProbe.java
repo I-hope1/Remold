@@ -40,6 +40,19 @@ import remold.vcs.ChangesetLog;
  */
 public final class TxCritProbe {
 
+	// Scenario names live here and only here; run.sh asserts that its own list equals this one (see --list-modes),
+	// so a typo can no longer turn a scenario into a different experiment.
+	static final String MODE_CONTROL = "control";
+	static final String MODE_INJECTED = "injected";
+	static final String MODE_INJECTED_PERSISTENT = "injected-persistent";
+	static final String MODE_INJECTED_STUCK = "injected-stuck";
+	static final String MODE_GROUP = "group";
+	static final String MODE_GROUP_INJECT = "group-inject";
+	static final String MODE_GROUP_STUCK = "group-stuck";
+	static final String MODE_REAL_JVM_REJECT = "real-jvm-reject";
+	static final List<String> MODES = List.of(MODE_CONTROL, MODE_INJECTED, MODE_INJECTED_PERSISTENT,
+		MODE_INJECTED_STUCK, MODE_GROUP, MODE_GROUP_INJECT, MODE_GROUP_STUCK, MODE_REAL_JVM_REJECT);
+
 	private static final String DOTTED = "txcrit.fixture.Case";
 	private static final String INTERNAL_LITERAL = "txcrit/fixture/Case";
 
@@ -53,10 +66,33 @@ public final class TxCritProbe {
 	private static final List<String> hazards = new ArrayList<>();
 	private static final List<String> criteria = new ArrayList<>();
 	private static final List<String> observations = new ArrayList<>();
+	/** Historical axis: the state observed right after the failure, before any recovery attempt. */
+	private static String stateAtFailure = "none";
+
+	/**
+	 * Freezes the historical axis: whatever the criteria say about the moment of failure, before any recovery is
+	 * attempted. POISONED here is a statement about that moment only; the verdict's {@code state} is the final one.
+	 */
+	private static void snapshotStateAtFailure() {
+		snapshotStateAtFailure(true);
+	}
+
+	private static void snapshotStateAtFailure(boolean clearHazards) {
+		stateAtFailure = (!problems.isEmpty() || !hazards.isEmpty()) ? "POISONED" : "RECOVERABLE";
+		observations.add("OBS txcrit.stateAtFailure = " + stateAtFailure);
+		// Hazards describe the moment of failure. They are recorded (and they already decided the historical axis),
+		// but they must not leak into the final axis: after a legal changeset lands, a split group is history, not a
+		// claim that the runtime is still unusable. Hard-criterion violations, in contrast, stay fatal.
+		if (clearHazards) hazards.clear();
+	}
 
 	public static void main(String[] args) throws Exception {
 		PrintStream out = System.out;
-		String mode = System.getProperty("txcrit.mode", "control");
+		if (Boolean.getBoolean("txcrit.listModes")) {
+			for (String m : MODES) out.println("TXCRIT-MODE " + m);
+			System.exit(0);
+		}
+		String mode = System.getProperty("txcrit.mode", MODE_CONTROL);
 		String work = System.getProperty("txcrit.work");
 		if (work == null) {
 			out.println("OBS txcrit.error = no -Dtxcrit.work (classes dir watched by the agent)");
@@ -82,31 +118,29 @@ public final class TxCritProbe {
 		byte[] v1Bytes = readCompiled();
 		OptionalLong headBefore = ledgerHead();
 
-		if ("group".equals(mode) || "group-inject".equals(mode) || "group-stuck".equals(mode)) {
-			runGroup(out, mode);
-			return;
-		}
-		if ("injected-stuck".equals(mode)) {
-			runInjectedStuck(out);
-		} else if ("injected-persistent".equals(mode)) {
-			runInjectedPersistent(out, v1Bytes, headBefore);
-		} else if ("realreject".equals(mode)) {
-			runRealReject(out, v1Bytes, headBefore);
-		} else {
-			runSwap(out, mode, v1Bytes, headBefore);
+		switch (mode) {
+			case MODE_CONTROL, MODE_INJECTED -> runSwap(out, mode, v1Bytes, headBefore);
+			case MODE_INJECTED_PERSISTENT -> runInjectedPersistent(out, v1Bytes, headBefore);
+			case MODE_INJECTED_STUCK -> runInjectedStuck(out);
+			case MODE_GROUP, MODE_GROUP_INJECT, MODE_GROUP_STUCK -> runGroup(out, mode);
+			case MODE_REAL_JVM_REJECT -> runRealReject(out, v1Bytes, headBefore);
+			// An unrecognised mode must never fall through to a working scenario: that is exactly how
+			// 'real-jvm-reject' silently became a plain hot swap before (run.sh said real-jvm-reject while this
+			// dispatch compared against "realreject"), producing a false RECOVERABLE.
+			default -> verdict(out, mode, "INCONCLUSIVE", "unknown-mode:" + mode);
 		}
 	}
 
 	/** control / injected: swap to v2 (adds a field + new body), then recover with v3. */
 	private static void runSwap(PrintStream out, String mode, byte[] v1Bytes, OptionalLong headBefore)
 	 throws Exception {
-		if ("injected".equals(mode)) armSeam();
+		if (MODE_INJECTED.equals(mode)) armSeam(false);
 		write("v2");
 		compile();
 		// Stage B runs only after stage A applied, so "the added field is patched" is the precondition that the
 		// round really reached the transaction - not a log line.
 		boolean patched = awaitAdded(7);
-		boolean injected = "injected".equals(mode);
+		boolean injected = MODE_INJECTED.equals(mode);
 		if (!patched) {
 			verdict(out, mode, "INCONCLUSIVE", "round did not reach stage B within " + deadlineMs + "ms");
 			return;
@@ -147,6 +181,7 @@ public final class TxCritProbe {
 				"a successful round must advance the committed source baseline");
 		}
 
+		snapshotStateAtFailure();
 		// ---- recovery: one legal changeset afterwards. The seam is disarmed first, so this round is a
 		// genuine hot swap: it proves the runtime can still be moved forward after a failed stage C.
 		disarmSeam();
@@ -186,7 +221,7 @@ public final class TxCritProbe {
 	 * verdict machinery has become decorative, so {@code run.sh} requires POISONED here.
 	 */
 	private static void runInjectedStuck(PrintStream out) throws Exception {
-		armSeam();
+		armSeam(true);
 		write("v2");
 		compile();
 		if (!awaitAdded(7)) {
@@ -203,6 +238,13 @@ public final class TxCritProbe {
 		check("stuck-recoveryImpossible", !recovered,
 			"with the redefine still failing no changeset can take effect; if this is false the injection is gone");
 		observations.add("OBS txcrit.stuckRecovered = " + recovered);
+		// No safe continue is the finding this control exists for, and it is still true at the end: keep the hazard
+		// on both axes (this is the only scenario where the historical and final states coincide).
+		// ok === recovered: a landed changeset would mean the injection is gone. Not landing is the hazard, because
+		// the runtime then has no safe way to move the class forward.
+		hazard("stuck-recoveryPossible", recovered,
+			"while every redefine fails no legal changeset can land, so the only safe action is a restart");
+		snapshotStateAtFailure(false);
 		verdict(out, "injected-stuck", recovered ? "RECOVERABLE" : "POISONED",
 			recovered ? "the forced-failure control unexpectedly recovered" : "no legal changeset can take effect");
 	}
@@ -216,7 +258,7 @@ public final class TxCritProbe {
 	 */
 	private static void runInjectedPersistent(PrintStream out, byte[] v1Bytes, OptionalLong headBefore)
 	 throws Exception {
-		armSeam();
+		armSeam(true);
 		write("v2");
 		compile();
 		boolean patched = awaitAdded(7);
@@ -238,6 +280,7 @@ public final class TxCritProbe {
 			"a batch whose stage C never applied must not advance the changeset ledger (was "
 			+ headBefore.orElse(-1L) + ", now " + ledgerHead().orElse(-1L) + ")");
 
+		snapshotStateAtFailure();
 		// ---- recovery: one legal changeset, seam disarmed
 		disarmSeam();
 		write("v3");
@@ -287,8 +330,8 @@ public final class TxCritProbe {
 	private static long groupHead;
 
 	private static void runGroup(PrintStream out, String mode) throws Exception {
-		boolean stuck = "group-stuck".equals(mode);
-		boolean inject = "group-inject".equals(mode) || stuck;
+		boolean stuck = MODE_GROUP_STUCK.equals(mode);
+		boolean inject = MODE_GROUP_INJECT.equals(mode) || stuck;
 		writeGroup("g1");
 		compileGroup();
 		groupHostClass = Class.forName(GROUP_DOTTED, true, TxCritProbe.class.getClassLoader());
@@ -304,7 +347,7 @@ public final class TxCritProbe {
 			return;
 		}
 
-		if (inject) armSeam();
+		if (inject) armSeam(true);
 		writeGroup("g2");
 		compileGroup();
 		// Stage B ran => the round built the transaction and got past stage A; the group is now aligned.
@@ -332,10 +375,12 @@ public final class TxCritProbe {
 			String oldSecond = groupRun("second");
 			observations.add("OBS txcrit.groupAfterFailure = stage=" + oldStage + " first=" + oldFirst
 				+ " second=" + oldSecond);
+
 			hazard("group-failed-old-bodies-still-run", "v1".equals(oldStage) && "first-v1:1".equals(oldFirst)
 				&& "second-v1:s".equals(oldSecond),
 				"every member of the failed group must keep answering with its old body (stage=" + oldStage
 				+ " first=" + oldFirst + " second=" + oldSecond + ")");
+			snapshotStateAtFailure();
 			// In the stuck variant nothing can be applied at all, so any advance can only come from counting the
 			// failed group as applied; with recovery the requeue may legitimately commit a later round, so there
 			// the reading stays informational.
@@ -363,12 +408,47 @@ public final class TxCritProbe {
 			check("group-control-ledgerAdvanced", ledgerHead().orElse(-1L) == groupHead + 1,
 				"a fully applied group advances the changeset ledger by exactly one (was " + groupHead
 				+ ", now " + ledgerHead().orElse(-1L) + ")");
+			snapshotStateAtFailure();
 			state(out, mode);
 			return;
 		}
 
 		if (stuck) {
-			check("group-stuck-noRecoveryPossible", true, "");
+			// Real check, not a tautology: while the injection keeps failing EVERY redefine, a legal changeset must
+			// not be able to move the group - and the same changeset must land once the seam is disarmed (the
+			// second half is what proves the first half was not vacuously true).
+			String armedStage = groupStage();
+			String armedFirst = groupRun("first");
+			String armedSecond = groupRun("second");
+			long armedHead = ledgerHead().orElse(-1L);
+			writeGroup("g3");
+			compileGroup();
+			long until = System.currentTimeMillis() + deadlineMs;
+			boolean moved = false;
+			while (System.currentTimeMillis() < until) {
+				if (!armedStage.equals(groupStage()) || !armedFirst.equals(groupRun("first"))
+					|| !armedSecond.equals(groupRun("second")) || ledgerHead().orElse(-1L) != armedHead) {
+					moved = true;
+					break;
+				}
+				Thread.sleep(100);
+			}
+			observations.add("OBS txcrit.stuckArmedStage = " + groupStage() + " first=" + groupRun("first")
+				+ " second=" + groupRun("second") + " ledger=" + ledgerHead().orElse(-1L));
+			check("group-stuck-recoveryBlockedWhileArmed", !moved,
+				"while every redefine is injected to fail, no legal changeset may move the group");
+			disarmSeam();
+			// The blocked round left the class unqueued; touch the source so a fresh shake round picks it up.
+			writeGroup("g3");
+			compileGroup();
+			if (!groupAwaitStage("v3")) {
+				verdict(out, mode, "POISONED", "after disarming, the queued legal changeset still did not land");
+				return;
+			}
+			check("group-stuck-recoversAfterDisarm", "first-v3:1".equals(groupRun("first"))
+				&& "second-v3:s".equals(groupRun("second")),
+				"once the injection stops, the very same changeset must land - otherwise the blocked window above"
+				+ " proved nothing");
 			state(out, mode);
 			return;
 		}
@@ -510,40 +590,124 @@ public final class TxCritProbe {
 		return sb.toString();
 	}
 
-	/** realreject: a change the JVM itself refuses at stage C (removing a method). */
+	/**
+	 * real-jvm-reject: a change the JVM itself refuses at stage C.
+	 *
+	 * <p>Two facts have to be proven separately, and neither may be inferred from a log line:</p>
+	 * <ol>
+	 *   <li><b>stage A really applied</b> - the round's new field exists on the live class and stage B patched it;</li>
+	 *   <li><b>stage C really reached the JVM and was really refused</b> - a recorder wrapped around the live
+	 *       {@code Instrumentation} counts the {@code redefineClasses} calls and keeps the throwable, and the
+	 *       throwable has to be a verifier-level refusal of the kind this fixture provokes.</li>
+	 * </ol>
+	 *
+	 * <p>The refusal is a body-level one on purpose: Remold's own gates refuse hierarchy changes before any JVM
+	 * call ({@code HIERARCHY-CHANGED}), and JBR's enhanced redefinition accepts method addition/removal, so a
+	 * "delete a method" fixture never produced a JVM refusal at all - it produced a normal hot swap, which is
+	 * exactly the false positive this scenario used to report. The fixture therefore adds a field (stage A) and
+	 * hands stage C a body whose return is ill-typed ({@code ireturn} patched to {@code areturn}): legal opcode,
+	 * legal class file, refused by the JVM verifier.</p>
+	 *
+	 * <p>A JVM-level refusal is treated by the product as a poisoned class for the rest of the session, so the
+	 * recovery half of the invariant is proven <b>on a different class</b>: the question is whether the runtime can
+	 * still hot-swap safely afterwards, not whether the refused class can be retried (it deliberately cannot).</p>
+	 */
 	private static void runRealReject(PrintStream out, byte[] v1Bytes, OptionalLong headBefore) throws Exception {
-		write("v4-remove-method");
+		if (!seamAvailable()) {
+			verdict(out, MODE_REAL_JVM_REJECT, "INCONCLUSIVE",
+				"testseam-missing: the recorder lives in remold-agent-testseam.jar");
+			return;
+		}
+		installRecorder();
+		writeOther("o1");
+		compileSource("txcrit/fixture/Other");
+		if (!"o1".equals(otherTag())) {
+			verdict(out, MODE_REAL_JVM_REJECT, "INCONCLUSIVE", "the recovery witness class did not load as o1");
+			return;
+		}
+		write("v8-verify");
 		compile();
-		// Stage A keeps the removed method in the skeleton, so the round does reach stage C, where the JVM refuses.
-		boolean settled = awaitSettled(8_000L);
-		disarmSeam();
-		check("precondition-round-settled", settled, "the removal round must finish before it is judged");
+		observations.add("OBS txcrit.fixtureCorruption = " + stripCodeAttribute());
+		// Stage A applied  <=>  the added field exists and stage B patched it to the new initialiser.
+		if (!awaitAdded(42)) {
+			verdict(out, MODE_REAL_JVM_REJECT, "INCONCLUSIVE",
+				"stage A/B never took effect for the rejecting round (added!=42) within " + deadlineMs + "ms");
+			return;
+		}
+		check("stageA-shape-applied", hasField("extra"),
+			"stage A must have installed the new shape (the added field) before stage C is attempted");
+		check("stageB-field-patched", intField(first, "added") == 42,
+			"stage B must have patched the existing instances of the rejecting round");
+		int calls = realRedefineCalls();
+		List<String> failures = realRedefineFailures();
+		String failure = failures.isEmpty() ? lastRedefineFailure() : String.join(" | ", failures);
+		observations.add("OBS txcrit.realRedefineCalls = " + calls);
+		observations.add("OBS txcrit.realRedefineFailure = " + failure);
+		observations.add("OBS txcrit.realRedefineFailureCount = " + failures.size());
+		check("stageC-reachedRealJvm", calls >= 1,
+			"stage C must have called Instrumentation.redefineClasses for real; counted " + calls);
+		check("stageC-jvmRejected", failures.stream().anyMatch(TxCritProbe::isJvmStructuralRefusal),
+			"the JVM must have refused the stage C bytes, got: " + failure);
 		check("realReject-old-body-kept", "v1".equals(tag(first)),
-			"a JVM-refused stage C must leave the old body callable (stage-A-consistent state)");
+			"after a JVM refusal the old body must still be callable");
 		check("realReject-process-still-serving", "v1".equals(tag(second)),
-			"the other pre-existing instance must still answer correctly");
-		String v1Base = hash(RemoldAgent.sourceBytecodeCache.get(DOTTED));
-		info("realReject-failedBatchDidNotAdvanceSourceBaseline", v1Base.equals(v1Baseline),
-			"the refused batch's bytes must not become the committed baseline");
+			"the other pre-existing instance must still answer");
 		check("realReject-ledgerNotAdvanced", ledgerHead().orElse(-1L) == headBefore.orElse(-1L),
 			"a JVM-refused batch must not advance the changeset ledger (was " + headBefore.orElse(-1L)
 			+ ", now " + ledgerHead().orElse(-1L) + ")");
 
-		long headMid = ledgerHead().orElse(-1L);
-		write("v3");
+		snapshotStateAtFailure();
+		// ---- recovery on a class this refusal did not touch: the runtime must still hot-swap safely.
+		// Put the refused class back to its runtime baseline on disk first: while its file still carries the refused
+		// bytes every later batch contains it, and the batch-atomic commit gate would then never record anything -
+		// the recovery proof has to be a round that contains only the witness class.
+		write("v1");
 		compile();
-		boolean recovered = awaitTag("v3");
-		if (!recovered) {
-			verdict(out, "real-jvm-reject", "POISONED", "no legal changeset could be applied after the JVM refusal");
+		Thread.sleep(1_500L);
+		writeOther("o1");
+		compileSource("txcrit/fixture/Other");
+		long headMid = awaitLedgerQuiet();
+		writeOther("o2");
+		compileSource("txcrit/fixture/Other");
+		if (!awaitOtherTag("o2")) {
+			verdict(out, MODE_REAL_JVM_REJECT, "POISONED",
+				"a legal changeset on another class did not take effect after the JVM refusal");
 			return;
 		}
-		check("realReject-recovery-body-takes-effect", "v3".equals(tag(first)),
-			"a later legal changeset must still install its body after a JVM refusal");
+		check("realReject-recovery-body-takes-effect", "o2".equals(otherTag()),
+			"a later legal changeset on another class must still install its body");
 		long headAfter = awaitLedgerAdvance(headMid);
+		observations.add("OBS txcrit.realRejectLedger = mid=" + headMid + " after=" + headAfter);
 		check("realReject-ledgerAdvancedExactlyOne", headMid >= 0 && headAfter == headMid + 1,
 			"the recovery round advances the ledger by exactly one after a JVM refusal (mid=" + headMid
 			+ " after=" + headAfter + ")");
-		state(out, "real-jvm-reject");
+		// Product behaviour worth recording: the refused class is poisoned for this session, so its own retry is
+		// refused by design. Not a hazard - it is the documented circuit breaker.
+		info("realReject-refusedClassStaysPoisoned", "v1".equals(tag(first)),
+			"the refused class keeps its old body and is not retried this session");
+		state(out, MODE_REAL_JVM_REJECT);
+	}
+
+	/**
+	 * A JVM-level refusal: the verifier rejects the redefined bytes. HotSpot/JBR report
+	 * {@code java.lang.VerifyError} (older VMs may wrap it as {@code InternalError}), and the message names the
+	 * type/stack problem. {@code UnmodifiableClassException} / {@code UnsupportedOperationException} are accepted
+	 * too, because those are the shapes a non-enhanced VM produces for a structural change. Anything else -
+	 * including {@code null}, i.e. no refusal at all - fails the criterion.
+	 */
+	private static boolean isJvmStructuralRefusal(String failure) {
+		if (failure == null) return false;
+		String f = failure.toLowerCase(java.util.Locale.ROOT);
+		// VM-level refusals: the JVM refused to install the bytes (verify/format/internal). These are the shapes
+		// that also trip the product's session-level circuit breaker.
+		boolean vmLevel = f.startsWith("java.lang.internalerror") || f.startsWith("java.lang.verifyerror")
+			|| f.contains("java.lang.classformaterror") || f.contains("java.lang.classformatcircularityerror");
+		boolean refusedShapes = f.startsWith("java.lang.unsupportedoperationexception")
+			|| f.startsWith("java.lang.instrument.unmodifiableclassexception");
+		boolean structural = f.contains("verify") || f.contains("format") || f.contains("bad")
+			|| f.contains("type") || f.contains("stack") || f.contains("code") || f.contains("class file")
+			|| f.contains("redefinition failed") || f.contains("delete");
+		return vmLevel || (refusedShapes && structural);
 	}
 
 	// ---------------------------------------------------------------- verdict
@@ -564,7 +728,8 @@ public final class TxCritProbe {
 		for (String o : observations) out.println(o);
 		for (String p : problems) out.println("OBS txcrit.problem = " + p);
 		out.println("OBS txcrit.state = " + state);
-		out.println("TXCRIT-VERDICT mode=" + mode + " state=" + state + " problems=" + problems.size()
+		out.println("TXCRIT-VERDICT mode=" + mode + " state=" + state + " stateAtFailure=" + stateAtFailure
+			+ " finalState=" + state + " problems=" + problems.size()
 			+ " reason=" + reason.replace(' ', '-'));
 		System.exit("RECOVERABLE".equals(state) ? 0 : "INCONCLUSIVE".equals(state) ? 2 : 1);
 	}
@@ -616,19 +781,91 @@ public final class TxCritProbe {
 	// ---------------------------------------------------------------- observation helpers
 
 	/** Arms the injected stage C failure from now on (the seam throws while this marker exists). */
-	private static void armSeam() throws Exception {
+	// ---------------------------------------------------------------- test-only seam (remold.StageCSeam)
+
+	/**
+	 * The arming code lives in the {@code testseam} source set ({@code remold.StageCSeam}), which only exists in
+	 * {@code remold-agent-testseam.jar}. The shipped agent has no arming code at all, so this probe refuses to
+	 * run an injected scenario against the release jar instead of silently measuring nothing.
+	 */
+	private static Class<?> seamClass() {
+		try {
+			return Class.forName("remold.StageCSeam");
+		} catch (Throwable t) {
+			return null;
+		}
+	}
+
+	private static Object seamCall(String method, Object... args) {
+		Class<?> seam = seamClass();
+		if (seam == null) throw new IllegalStateException("testseam-missing: run against remold-agent-testseam.jar");
+		try {
+			for (Method m : seam.getMethods()) {
+				if (!m.getName().equals(method) || m.getParameterCount() != args.length) continue;
+				return m.invoke(null, args);
+			}
+			throw new NoSuchMethodException(method);
+		} catch (RuntimeException | Error e) {
+			throw e;
+		} catch (Throwable t) {
+			throw new IllegalStateException("testseam call failed: " + method + ": " + t, t);
+		}
+	}
+
+	/** True when the child JVM runs an agent jar that contains the test-only seam. */
+	private static boolean seamAvailable() {
+		return seamClass() != null;
+	}
+
+	/**
+	 * Arms the injected stage C failure.
+	 *
+	 * @param persistent when true, every redefine fails until {@link #disarmSeam()} deletes the marker file (used
+	 *                   by the persistent/stuck scenarios); when false exactly the calls of one round fail
+	 *                   ({@code calls=2}: bulk plus the single per-class retry of this one-class fixture).
+	 */
+	private static void armSeam(boolean persistent) throws Exception {
+		System.setProperty("remold.test.stageCInjectedFailure", "txcrit.InjectedStageCFailure");
 		String flag = System.getProperty("txcrit.armFile");
-		if (flag == null) throw new IllegalStateException("txcrit.armFile is required to arm the seam");
-		Files.createDirectories(Paths.get(flag).toAbsolutePath().getParent());
-		Files.write(Paths.get(flag), "armed".getBytes(StandardCharsets.UTF_8));
+		if (persistent) {
+			if (flag == null) throw new IllegalStateException("txcrit.armFile is required for a persistent arming");
+			Files.createDirectories(Paths.get(flag).toAbsolutePath().normalize().getParent());
+			Files.write(Paths.get(flag), "armed".getBytes(StandardCharsets.UTF_8));
+			System.setProperty("remold.test.stageCInjectionArmFile", flag);
+			System.setProperty("remold.test.stageCInjectedCalls", "0");
+		} else {
+			System.clearProperty("remold.test.stageCInjectionArmFile");
+			System.setProperty("remold.test.stageCInjectedCalls", "2");
+		}
+		observations.add("OBS txcrit.seamArmed = " + seamCall("arm"));
 	}
 
 	/** Disarms the seam: the next stage C call goes to the real JVM redefine. */
 	private static void disarmSeam() throws Exception {
 		if (Boolean.getBoolean("txcrit.neverDisarm")) return;
 		String flag = System.getProperty("txcrit.armFile");
-		if (flag == null) return;
-		Files.deleteIfExists(Paths.get(flag));
+		if (flag != null) Files.deleteIfExists(Paths.get(flag));
+		if (seamAvailable()) seamCall("disarm");
+	}
+
+	/** Installs the test-only redefine recorder so a scenario can prove a REAL JVM redefine happened. */
+	private static void installRecorder() {
+		seamCall("installRedefineRecorder");
+		seamCall("resetRecorder");
+	}
+
+	private static int realRedefineCalls() {
+		return seamAvailable() ? ((Number) seamCall("realRedefineCalls")).intValue() : -1;
+	}
+
+	private static String lastRedefineFailure() {
+		return seamAvailable() ? (String) seamCall("lastRedefineFailure") : null;
+	}
+
+	/** Every refusal the JVM produced, joined for evidence. */
+	@SuppressWarnings("unchecked")
+	private static List<String> realRedefineFailures() {
+		return seamAvailable() ? (List<String>) seamCall("realRedefineFailures") : List.of();
 	}
 
 	private static String hash(byte[] b) {
@@ -736,6 +973,24 @@ public final class TxCritProbe {
 		}
 	}
 
+	/** Waits until the ledger head stops moving (bounded), then returns it. */
+	private static long awaitLedgerQuiet() throws InterruptedException {
+		long last = ledgerHead().orElse(-1L);
+		long until = System.currentTimeMillis() + Math.min(deadlineMs, 10_000L);
+		int stableRounds = 0;
+		while (System.currentTimeMillis() < until) {
+			Thread.sleep(200L);
+			long now = ledgerHead().orElse(-1L);
+			if (now == last) {
+				if (++stableRounds >= 3) return now;
+			} else {
+				stableRounds = 0;
+				last = now;
+			}
+		}
+		return last;
+	}
+
 	/** Waits for the changeset ledger to have any head at all; returns -1 when it never appears. */
 	private static long awaitLedgerPresent() throws InterruptedException {
 		long until = System.currentTimeMillis() + deadlineMs;
@@ -769,11 +1024,6 @@ public final class TxCritProbe {
 		return false;
 	}
 
-	private static boolean awaitSettled(long window) throws InterruptedException {
-		Thread.sleep(window);
-		return true;
-	}
-
 	// ---------------------------------------------------------------- fixture compilation
 
 	private static byte[] readCompiled() {
@@ -797,12 +1047,71 @@ public final class TxCritProbe {
 	}
 
 	private static void compile() throws Exception {
-		Path src = classesDir.resolve("../src").resolve(INTERNAL_LITERAL + ".java").normalize();
+		compileSource(INTERNAL_LITERAL);
+	}
+
+	/**
+	 * Strips the {@code Code} attribute from the {@code value()} method of the freshly compiled {@code Case}.
+	 *
+	 * <p>This is the smallest delta that makes the JVM itself refuse an otherwise well-formed class: a concrete,
+	 * non-native method without a {@code Code} attribute is a class-file error, so {@code redefineClasses} throws
+	 * instead of installing the bytes. It stays inside method attributes on purpose - any change to the class
+	 * <i>schema</i> would be refused earlier by Remold's own gates ({@code HIERARCHY-CHANGED} and friends), and a body
+	 * whose return type is merely ill-typed is accepted by JBR's enhanced redefinition (measured: {@code ireturn}
+	 * patched to {@code areturn} installs without complaint), so neither of those can produce a real JVM refusal at
+	 * stage C.</p>
+	 *
+	 * @return a description of what was changed, for the evidence log
+	 */
+	private static String stripCodeAttribute() throws Exception {
+		Path cls = classesDir.resolve(INTERNAL_LITERAL + ".class");
+		byte[] original = Files.readAllBytes(cls);
+		var reader = new remold.internal.asm.ClassReader(original);
+		var writer = new remold.internal.asm.ClassWriter(0);
+		var stripper = new remold.internal.asm.ClassVisitor(remold.internal.asm.Opcodes.ASM9, writer) {
+			@Override
+			public remold.internal.asm.MethodVisitor visitMethod(int access, String name, String descriptor,
+			                                                     String signature, String[] exceptions) {
+				var delegate = super.visitMethod(access, name, descriptor, signature, exceptions);
+				if (!"value".equals(name)) return delegate;
+				// Keep the declaration (shape, modifiers, annotations) but drop the Code attribute entirely.
+				return null;
+			}
+		};
+		reader.accept(stripper, 0);
+		byte[] patched = writer.toByteArray();
+		if (Arrays.equals(original, patched)) {
+			throw new IllegalStateException("stripping the Code attribute changed nothing - the fixture moved");
+		}
+		Files.write(cls, patched);
+		return "stripped Code attribute of value() (" + original.length + " -> " + patched.length + " bytes)";
+	}
+
+	private static void writeOther(String body) throws Exception {
+		Path src = classesDir.resolve("../src").resolve("txcrit/fixture/Other.java").normalize();
 		Files.createDirectories(src.getParent());
-		JavaCompiler javac = ToolProvider.getSystemJavaCompiler();
-		if (javac == null) throw new IllegalStateException("no system javac in this JVM");
-		int rc = javac.run(null, null, null, "-g", "-nowarn", "-d", classesDir.toString(), src.toString());
-		if (rc != 0) throw new IllegalStateException("fixture compilation failed rc=" + rc);
+		Files.write(src, ("package txcrit.fixture;\npublic class Other {\n"
+			+ "    public String tag2() { return \"" + body + "\"; }\n}\n").getBytes(StandardCharsets.UTF_8));
+		compileSource("txcrit/fixture/Other");
+	}
+
+	private static String otherTag() {
+		try {
+			Class<?> other = Class.forName("txcrit.fixture.Other");
+			Object instance = other.getDeclaredConstructor().newInstance();
+			return String.valueOf(other.getMethod("tag2").invoke(instance));
+		} catch (Throwable t) {
+			return "<ERR " + t.getClass().getSimpleName() + ">";
+		}
+	}
+
+	private static boolean awaitOtherTag(String expected) throws InterruptedException {
+		long until = System.currentTimeMillis() + deadlineMs;
+		while (System.currentTimeMillis() < until) {
+			if (expected.equals(otherTag())) return true;
+			Thread.sleep(100);
+		}
+		return false;
 	}
 
 	private static void write(String variant) throws Exception {
@@ -820,9 +1129,13 @@ public final class TxCritProbe {
 			// Deliberately keeps added = 7: changing an EXISTING field's initializer is not replayed by default,
 			// so recovery must be proven by the body plus the committed baseline, not by that value.
 			body = "return \"v3\";";
-		} else if ("v4-remove-method".equals(variant)) {
-			added = "";
-			body = null; // method removed
+		} else if ("v8-verify".equals(variant)) {
+			// Stage A has a provable effect (the new field) and stage C carries a body the JVM verifier must refuse:
+			// the compiled {@code value()} bytes are patched from ireturn to areturn, which is a legal opcode but an
+			// ill-typed return, so the JVM rejects the redefinition instead of installing the class.
+			added = "@remold.annotation.RemoldReinit static int added = 42;\n"
+				+ "    @remold.annotation.RemoldReinit static int extra = 7;";
+			body = null;
 		}
 		StringBuilder sb = new StringBuilder();
 		sb.append("package txcrit.fixture;\n");
@@ -833,6 +1146,7 @@ public final class TxCritProbe {
 			sb.append("    @remold.annotation.OnReload\n");
 			sb.append("    public String tag() { ").append(body).append(" }\n");
 		}
+		sb.append("    public int value() { return 7; }\n");
 		sb.append("}\n");
 		return sb.toString();
 	}

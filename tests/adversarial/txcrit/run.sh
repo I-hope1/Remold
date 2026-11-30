@@ -20,7 +20,8 @@ set -uo pipefail
 cd "$(dirname "$0")"
 ROOT="$(cd ../../.. && pwd)"
 OUT=results
-AGENT="${REJECT_AGENT_JAR:-$ROOT/core/build/libs/remold-agent.jar}"
+# txcrit needs the TEST-ONLY seam jar; the release jar cannot be armed (and must not be).
+AGENT="${TXCRIT_AGENT_JAR:-$ROOT/core/build/libs/remold-agent-testseam.jar}"
 STRICT=0
 ONLY=""
 while [ $# -gt 0 ]; do
@@ -41,13 +42,13 @@ if [ ! -x "$JBR/bin/java" ]; then
   exit 2
 fi
 if [ ! -f "$AGENT" ]; then
-  echo "== agent JAR missing, building :core:shadowJar =="
-  ( cd "$ROOT" && ./gradlew :core:shadowJar --console=plain -q ) || {
+  echo "== testseam agent JAR missing, building :core:testSeamJar =="
+  ( cd "$ROOT" && ./gradlew :core:testSeamJar :core:verifyReleaseAgentHasNoTestSeam --console=plain -q ) || {
     echo "TXCRIT-SKIP: cannot build $AGENT" >&2; [ "$STRICT" -eq 1 ] && exit 1; exit 2; }
 fi
 
 rm -rf "$OUT"; mkdir -p "$OUT/logs" "$OUT/classes"
-CP="$ROOT/core/build/libs/remold-agent.jar"
+CP="$AGENT"
 mkdir -p "$OUT/probe-classes"
 # Compile the probe with the SAME runtime it will run on: a newer system javac emits a class file version
 # the child JBR cannot load, and the failure would look like a probe bug instead of a toolchain mismatch.
@@ -86,94 +87,121 @@ run_mode() { # run_mode <mode> <extra -D args...>
   local secs=$(( $(date +%s) - start ))
   local state hsflag="no"
   state=$(sed -n 's/^TXCRIT-VERDICT .*state=\([A-Z_]*\).*/\1/p' "$log" | tail -1)
+  at_failure=$(sed -n 's/^TXCRIT-VERDICT .*stateAtFailure=\([A-Za-z_]*\).*/\1/p' "$log" | tail -1)
+  [ -n "$at_failure" ] || at_failure="none"
   [ -f "$hs" ] && hsflag="yes"
   if [ "$hsflag" = "yes" ]; then state="VM_FATAL"; fi
   [ -n "$state" ] || state="NO-VERDICT"
-  printf '%s\t%s\t%s\t%s\t%s\n' "$mode" "$state" "$rc" "$secs" "$hsflag" >> "$OUT/summary.tsv"
-  echo "  $mode: state=$state rc=$rc ${secs}s hs_err=$hsflag"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$mode" "$state" "$at_failure" "$rc" "$secs" "$hsflag" >> "$OUT/summary.tsv"
+  echo "  $mode: state=$state stateAtFailure=$at_failure rc=$rc ${secs}s hs_err=$hsflag"
 }
 
 : > "$OUT/summary.tsv"
 echo "== TX-CRIT: stage C redefine failure -> can the runtime still be trusted? (runtime: $("$JBR/bin/java" -version 2>&1 | head -1)) =="
 
-if [ -z "$ONLY" ] || [ "$ONLY" = "control" ]; then
-  echo "---- control (no injection; the real two-phase path must work)"
-  run_mode control
+# One list, two consumers: the probe prints the same set via -Dtxcrit.listModes=true and the check below fails
+# when the two disagree, so a name typo can never again turn a scenario into a different experiment.
+SCRIPT_MODES="control injected injected-persistent group group-inject group-stuck injected-stuck real-jvm-reject"
+
+probe_modes() {
+  "$JBR/bin/java" -Dtxcrit.listModes=true -cp "$OUT/probe-classes:$CP" txcrit.TxCritProbe \
+    | sed -n 's/^TXCRIT-MODE //p'
+}
+
+self_check_modes() {
+  local from_probe from_script
+  from_probe=$(probe_modes | sort | tr '\n' ' ')
+  from_script=$(printf '%s\n' $SCRIPT_MODES | sort | tr '\n' ' ')
+  echo "probe modes : $from_probe"
+  echo "script modes: $from_script"
+  if [ "$from_probe" != "$from_script" ]; then
+    echo "TXCRIT-FAIL: the probe's mode list and the script's mode list disagree"; return 1
+  fi
+  return 0
+}
+
+# An unknown mode must be INCONCLUSIVE with a non-zero exit, never silently downgraded to a working scenario.
+self_check_unknown_mode() {
+  local log="$OUT/logs/selfcheck-unknown-mode.log"
+  "$JBR/bin/java" -XX:+IgnoreUnrecognizedVMOptions -XX:+AllowEnhancedClassRedefinition \
+    -javaagent:"$AGENT=$OUT/classes/control" \
+    -Dtxcrit.mode=definitely-not-a-mode -Dtxcrit.work="$OUT/classes/control" \
+    -Dtxcrit.criteriaDir="$OUT/criteria" \
+    --add-exports java.base/jdk.internal.misc=ALL-UNNAMED \
+    -cp "$OUT/probe-classes:$OUT/classes/control:$CP" txcrit.TxCritProbe > "$log" 2>&1
+  local rc=$?
+  local state; state=$(sed -n 's/^TXCRIT-VERDICT .*state=\([A-Z_]*\).*/\1/p' "$log" | tail -1)
+  echo "  unknown mode: state=${state:-<none>} rc=$rc (expect INCONCLUSIVE / 2)"
+  printf 'selfcheck-unknown-mode\t%s\t%s\t%s\t%s\tno\n' "${state:-NO-VERDICT}" "none" "$rc" "0" \
+    >> "$OUT/summary.tsv"
+  [ "$state" = "INCONCLUSIVE" ] && [ "$rc" = "2" ]
+}
+
+mkdir -p "$OUT/classes/control"
+if ! self_check_modes; then
+  echo "TXCRIT RESULT: mode lists disagree - refusing to run a scenario set that cannot be trusted"
+  exit 1
 fi
-if [ -z "$ONLY" ] || [ "$ONLY" = "injected" ]; then
-  echo "---- injected (stage C redefine throws at the call boundary; transaction handling only)"
-  run_mode injected \
-    -Dremold.test.stageCInjectedFailure=txcrit.InjectedStageCFailure \
-    -Dremold.test.stageCInjectedRounds=1
+if ! self_check_unknown_mode; then
+  echo "TXCRIT RESULT: an unknown mode was not INCONCLUSIVE - the dispatch falls back to a real scenario"
+  exit 1
 fi
-if [ -z "$ONLY" ] || [ "$ONLY" = "injected-persistent" ]; then
-  echo "---- injected-persistent (stage C keeps failing; the class stays at stage A, then one legal swap)"
-  run_mode injected-persistent \
-    -Dremold.test.stageCInjectedFailure=txcrit.InjectedStageCFailure \
-    -Dremold.test.stageCInjectedRounds=99 \
-    -Dremold.test.stageCInjectedSinglePhase=true
-fi
-if [ -z "$ONLY" ] || [ "$ONLY" = "group" ]; then
-  echo "---- group (control: a host + renumbered anonymous group really applies)"
-  run_mode group
-fi
-if [ -z "$ONLY" ] || [ "$ONLY" = "group-inject" ]; then
-  echo "---- group-inject (stage C fails for the group; it must NOT be counted as applied)"
-  run_mode group-inject \
-    -Dremold.test.stageCInjectedFailure=txcrit.InjectedStageCFailure \
-    -Dremold.test.stageCInjectedRounds=99 \
-    -Dremold.test.stageCInjectedSinglePhase=true
-fi
-if [ -z "$ONLY" ] || [ "$ONLY" = "group-stuck" ]; then
-  echo "---- group-stuck (group + failure never clears: nothing may be counted as applied)"
-  run_mode group-stuck \
-    -Dremold.test.stageCInjectedFailure=txcrit.InjectedStageCFailure \
-    -Dremold.test.stageCInjectedRounds=99 \
-    -Dremold.test.stageCInjectedSinglePhase=true \
-    -Dtxcrit.neverDisarm=true
-fi
-if [ -z "$ONLY" ] || [ "$ONLY" = "injected-stuck" ]; then
-  echo "---- injected-stuck (negative control: the failure never clears, so nothing may recover)"
-  run_mode injected-stuck \
-    -Dremold.test.stageCInjectedFailure=txcrit.InjectedStageCFailure \
-    -Dremold.test.stageCInjectedRounds=99 \
-    -Dremold.test.stageCInjectedSinglePhase=true \
-    -Dtxcrit.neverDisarm=true
-fi
-if [ -z "$ONLY" ] || [ "$ONLY" = "real-jvm-reject" ]; then
-  echo "---- real-jvm-reject (the JVM itself refuses stage C: method removal)"
-  run_mode real-jvm-reject
-fi
+
+for mode in $SCRIPT_MODES; do
+  if [ -n "$ONLY" ] && [ "$ONLY" != "$mode" ]; then continue; fi
+  case "$mode" in
+    control)              echo "---- control (no injection; the real two-phase path must work)";;
+    injected)             echo "---- injected (stage C fails for exactly one round; transaction handling only)";;
+    injected-persistent)  echo "---- injected-persistent (stage C keeps failing; stage-A-consistent state, then one legal swap)";;
+    group)                echo "---- group (control: a host + renumbered anonymous group really applies)";;
+    group-inject)         echo "---- group-inject (stage C fails for the group; historical vs final state)";;
+    group-stuck)          echo "---- group-stuck (group + failure never clears while armed)";;
+    injected-stuck)       echo "---- injected-stuck (negative control: the failure never clears)";;
+    real-jvm-reject)      echo "---- real-jvm-reject (the JVM itself refuses stage C: method removal)";;
+  esac
+  run_mode "$mode"
+done
 
 # ---------------------------------------------------------------- summary
 echo
 echo "############ TX-CRIT SUMMARY ############"
 echo "hs_err search: $OUT/logs/<scenario>.hs_err (child runs with -XX:ErrorFile); 'no' = no fatal"
 echo "               error report existed after the child exited, so nothing points at a dead JVM."
-printf '%-18s %-48s %-6s %-6s %s\n' "scenario" "state" "exit" "secs" "hs_err"
-# Expected state per scenario. POISONED is written where the product really leaves the runtime inconsistent -
-# it is a finding, not a failure of the harness; what must never happen is a hard criterion breaking, or a
-# scenario drifting away from its declared expectation.
-expected_state() {
+printf '%-22s %-13s %-13s %-6s %-6s %s\n' "scenario" "stateAtFailure" "finalState" "exit" "secs" "hs_err"
+# Two axes per scenario: the state observed right after the failure (historical) and the state after the
+# recovery attempt (final). POISONED is a finding about the failure moment, not a claim that the runtime is
+# still broken after a legal changeset landed.
+expected_axes() {
   case "$1" in
-    control|injected|injected-persistent|group|real-jvm-reject) echo "RECOVERABLE";;
-    group-inject) echo "POISONED";;   # host keeps the old body while its anonymous classes took the new one
-    group-stuck) echo "POISONED";;    # same, and the failure never clears
-    injected-stuck) echo "POISONED";; # negative control: the failure never clears
-    *) echo "?";;
+    control)             echo "RECOVERABLE RECOVERABLE";;
+    injected)            echo "RECOVERABLE RECOVERABLE";;
+    injected-persistent) echo "RECOVERABLE RECOVERABLE";;
+    group)               echo "RECOVERABLE RECOVERABLE";;
+    group-inject)        echo "POISONED RECOVERABLE";;
+    group-stuck)         echo "POISONED RECOVERABLE";;
+    injected-stuck)      echo "POISONED POISONED";;
+    real-jvm-reject)     echo "RECOVERABLE RECOVERABLE";;
+    selfcheck-unknown-mode) echo "none INCONCLUSIVE";;
+    *) echo "? ?";;
   esac
 }
 
 fail=0
-while IFS=$'\t' read -r mode state rc secs hs; do
-  want=$(expected_state "$mode")
-  printf '%-18s %-14s (expected %-11s) %-6s %-6s %s\n' "$mode" "$state" "$want" "$rc" "$secs" "$hs"
-  if [ "$state" != "$want" ]; then
-    echo "  !! $mode: observed $state but the scenario declares $want"
+while IFS=$'\t' read -r mode state at_failure rc secs hs; do
+  read -r want_at want_final <<< "$(expected_axes "$mode")"
+  printf '%-22s %-13s %-13s %-6s %-6s %s\n' "$mode" "$at_failure" "$state" "$rc" "$secs" "$hs"
+  if [ "$mode" = "selfcheck-unknown-mode" ]; then
+    [ "$state" = "INCONCLUSIVE" ] || { echo "  !! unknown mode did not report INCONCLUSIVE"; fail=1; }
+    continue
+  fi
+  if [ "$at_failure" != "$want_at" ]; then
+    echo "  !! $mode: stateAtFailure $at_failure != declared $want_at"
     fail=1
   fi
-  # Hard criteria are the invariants of this batch; they must hold whatever the expected state is, so a
-  # mutation that makes a rolled-back group count as applied cannot hide behind an expected POISONED.
+  if [ "$state" != "$want_final" ]; then
+    echo "  !! $mode: finalState $state != declared $want_final"
+    fail=1
+  fi
   if [ -f "$OUT/criteria/$mode.tsv" ]; then
     # Table layout: <name>\t<true|false>\t<hard|hazard|info>
     if grep -q $'\tfalse\thard$' "$OUT/criteria/$mode.tsv"; then

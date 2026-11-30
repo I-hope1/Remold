@@ -3,102 +3,117 @@
 > **文档类型**：实测记录（本文件只记录读法与读数口径；机制状态与残余风险以 [`docs/status.md`](../../../docs/status.md) 为准）
 
 ```
-bash tests/adversarial/txcrit/run.sh            # 七个场景，逐场景一个真实 JBR 子进程
-bash tests/adversarial/txcrit/run.sh --strict    # CI 口径：状态必须与声明一致，且硬判据不得破
-bash tests/adversarial/txcrit/run.sh --only group-inject
+bash tests/adversarial/txcrit/run.sh              # 全部场景，逐场景一个真实 JBR 子进程
+bash tests/adversarial/txcrit/run.sh --strict      # CI 口径：状态与两轴必须符合声明，硬判据不得破
+bash tests/adversarial/txcrit/run.sh --strict --only real-jvm-reject
 ```
 
-## 判据
+## 0. 两个产物：发行 jar 与 testseam jar
+
+| 产物 | 内容 | 谁用 |
+|:--|:--|:--|
+| `core/build/libs/remold-agent.jar`（`:core:shadowJar`） | 发行 agent。**不含任何 Stage C 注入入口**：`TwoPhaseCoordinator` 里只有一个默认 `null` 的**包可见**槽 `STAGE_C_OPERATION`，既不读系统属性、也不反射加载任何类 | 生产、其余探针、CI |
+| `core/build/libs/remold-agent-testseam.jar`（`:core:testSeamJar`） | 发行 jar + `core/testseam/remold/StageCSeam.java`（武装逻辑、调用计数、拒绝记录器） | 仅 `txcrit` |
+
+`bash tests/adversarial/txcrit/run.sh` 用的就是 testseam jar；**发行 jar 无法被武装**（这是要求，不是缺陷）。
+机器校验：`:core:verifyReleaseAgentHasNoTestSeam`（挂在 `check`）解开两个 jar，断言
+
+1. 发行 jar 里没有 `remold/StageCSeam*.class`；
+2. 发行 jar 任一 entry 的字节里都不含 `remold.test.stageCInjectedFailure` / `...Calls` / `...ArmFile` / `...SinglePhase`；
+3. 发行 jar 的 `remold/TwoPhaseCoordinator.class` 不含 `getProperty` 常量；
+4. **testseam jar 确实有** `remold/StageCSeam.class`（否则这条验收会恒真）。
+
+## 1. 判据
 
 四态，必须二选一写死，**不允许"没报错就算好"**：
 
 | 状态 | 含义 | 处置 |
 |:--|:--|:--|
 | `RECOVERABLE` | 全部行为判据通过，且之后一次合法热更落地 | 可继续热更 |
-| `POISONED` | 进程还活着，但一致性不可证（见下方"hazard"） | 需要重启 |
+| `POISONED` | 进程还活着，但一致性不可证（见下方 hazard） | 需要重启 |
 | `VM_FATAL` | JVM/子进程已死（保留 `hs_err`） | 重启 + 上报缺陷 |
-| `INCONCLUSIVE` | 载体无法判定 | **永远不算绿** |
+| `INCONCLUSIVE` | 载体无法判断（含**未知模式**） | **永远不算绿** |
 
 判据分三类，写进 `results/criteria/<场景>.tsv`（`<名字>\t<true|false>\t<hard|hazard|info>`）：
 
-- **hard**：本批次的不变量，**无论期望状态是什么都必须成立**（例：失败批次不得推进 changeset 台账）。
-  破一条 `--strict` 就非零退出——所以"期望 POISONED"不会把实现变异藏起来。
-- **hazard**：记录到就要判 `POISONED`，但**它正是该场景要来暴露的现象**（例：宿主与匿名类各跑一套体）。
-- **info**：只记录不影响判决（例：`sourceBytecodeCache` 可能短暂落后于运行期基线，且它是内部表不是业务观测）。
+- **hard**：不变量，无论期望状态都必须成立；破一条 `--strict` 非零退出。
+- **hazard**：记录即判 `POISONED`，但**它正是该场景要暴露的现象**（例：宿主与匿名类各跑一套体）。
+- **info**：只记录不影响判决。
 
-行为判据（禁止用 `PatchReport` 文本、异常类型、进程存活代替）：哪个体在跑、Stage B 补的字段值是否留存、
-changeset 台账是否**只**前进一次、后续一次合法热更是否落地。
-`hs_err` 的搜索位置在汇总表上方显式打印（`results/logs/<场景>.hs_err`，由 `-XX:ErrorFile` 指定）；
-`no` 的含义是"子进程退出后该文件不存在"，即没有 JVM 致命错误报告。
+**每条场景有两个轴**（报在 `TXCRIT-VERDICT` 与汇总表里）：
 
-## 场景与故障源（不许混算）
+- `stateAtFailure`：**失败当刻**的状态（历史轴）。`POISONED` 是对那一刻的判断。
+- `state` / `finalState`：**一次合法热更落地之后**的状态（最终轴）。历史轴 POISONED 不等于运行时永远不可用。
 
-| 场景 | 故障源 | 期望状态 | 它到底证明了什么 |
-|:--|:--|:--|:--|
-| `control` | 无 | `RECOVERABLE` | 真实两阶段路径仍能热更；同时证明注入缝默认关闭 |
-| `injected` | 边界注入，只失败 1 轮 | `RECOVERABLE` | **仅**事务记账：失败轮之后 requeue 的单阶段重试在同窗口内把类推进到新体 |
-| `injected-persistent` | 边界注入，持续多轮（含 requeue 的重试） | `RECOVERABLE` | 失败批次停 **Stage-A-consistent** 态（新结构 + 旧体 + B 阶段已补字段），台账/基线不推进；解除注入后一次合法热更可落地 |
-| `group` | 无（对照） | `RECOVERABLE` | 宿主 + 被重新编号的匿名类**整组**真的能生效——证明 group 路径确实被走到 |
-| `group-inject` | 边界注入，持续多轮 | `POISONED` | **实测缺口**：宿主停在旧体，而两个匿名类已经跑新体 ⇒ 组半生效、一致性不可证 ⇒ 需要重启 |
-| `group-stuck` | 组 + 注入**永不解除** | `POISONED` | 组的"失败不清除"形态；判定与 `group-inject` 一致 |
-| `injected-stuck` | 边界注入且**永不解除**（负控） | `POISONED` | 必须判 `POISONED`；若这里变绿，说明判定机器已经失去"没有安全续跑"的表达力 |
-| `real-jvm-reject` | 真实 JVM 拒绝（删方法：Stage A 骨架保留、Stage C 字节不再声明） | `RECOVERABLE` | 真实拒绝语义下的行为终局 |
+## 2. 场景（8 个 + 1 条自检）
 
-**注入只能证明事务状态处理，不是 JBR 真实失败行为的证据**；真实结论只来自 `real-jvm-reject`。
+| 场景 | 故障源 | stateAtFailure | finalState | 说明 |
+|:--|:--|:--|:--|:--|
+| `control` | 无 | RECOVERABLE | RECOVERABLE | 真实两阶段路径仍能热更 |
+| `injected` | 边界注入，1 轮 | RECOVERABLE | RECOVERABLE | 仅事务记账：失败轮的 requeue 在同窗口内收敛 |
+| `injected-persistent` | 边界注入，持续多轮 | RECOVERABLE | RECOVERABLE | 停在 Stage-A-consistent 态，解除后一次合法热更落地 |
+| `group` | 无（对照） | RECOVERABLE | RECOVERABLE | 宿主 + 被重编号匿名类整组真能生效 |
+| `group-inject` | 边界注入，持续多轮 | **POISONED** | RECOVERABLE | 失败当刻：宿主旧体 + 匿名类新体（组半生效）；解除注入后合法热更落地 |
+| `group-stuck` | 组 + 注入不解除 | **POISONED** | RECOVERABLE | 武装期间合法热更**不得**推进；解除后必须推进（真对照） |
+| `injected-stuck` | 注入永不解除（负控） | **POISONED** | **POISONED** | 两轴都是"没有安全续跑" |
+| `real-jvm-reject` | **真实 JVM 拒绝** | RECOVERABLE | RECOVERABLE | 见 §3；拒绝类被会话级熔断（需重启），恢复证明落在另一个类 |
+| `selfcheck-unknown-mode` | 未知模式 | none | **INCONCLUSIVE** | 未知模式必须 exit 2，禁止回落成任何真实场景 |
 
-**为什么要有 `group`/`group-inject`**：单个普通类的夹具永远不构成"宿主 + 匿名类"组，于是 Stage C 的
-host/anonymous 一致性分支与它的 rollback 集合一次都跑不到——一个把 rollback 集合回填成"成功"的实现变异
-在只有单类夹具时是**不可见**的（实测 survived，见下方变异表）。group 夹具在 v2 里插到最前面一个匿名类，
-使 javac 把幸存者重新编号（`$1,$2 -> $2,$3`），对齐器必须按形状把两个幸存者配对回来，这才产生真实的
-`AlignmentTransaction` 与真实的 rollback 集合。
+## 3. real-jvm-reject：真实 JVM 拒绝是怎么拿到的（本机实测结论）
 
-## 注入缝（生产默认关闭、可逆武装）
+上一版把"删方法"当成 JVM 会拒绝的重定义，实测是错的，这一条必须写清楚：
 
-`TwoPhaseCoordinator.RedefineOperation` 包可见，`STAGE_C_OPERATION` 默认 `null`：Stage C 原样调
-`Instrumentation.redefineClasses`，不新增公开 API，异常传播路径不变。武装参数（只给测试子进程）：
+- **删方法**：JBR 21 + `-XX:+AllowEnhancedClassRedefinition` **接受**（`changed=1 applied=1`，无异常）；
+- **父类/接口变更**：Remold 自己的门禁先拒（`HIERARCHY-CHANGED`），到不了 JVM；
+- **返回类型不匹配的方法体**：`ireturn` 改成 `areturn`（合法操作码、合法 class 文件）也被 JBR **接受**；
+- **去掉具体方法的 `Code` 属性**：JVM 解析阶段拒绝——内部异常缓冲区记录
+  `ClassFormatError: Absent Code attribute in method that is not native or abstract`，对上层抛
+  `java.lang.InternalError`。这是目前唯一稳定可得、且发生在 Stage C 的真实 JVM 拒绝。
+
+因此夹具是"加一个字段（Stage A 有可验证的结构效果）+ 把 `value()` 的 `Code` 属性去掉（Stage C 被 JVM 拒）"，
+硬判据缺一不可：Stage A 结构生效、Stage B 补丁生效、**真实 `redefineClasses` 调用计数 ≥ 1**、
+**JVM 抛出的拒绝类型与因果链**、旧体仍可调用、台账未推进、**另一个类**上的后续合法热更落地且台账只 +1。
+
+真实拒绝会触发产品自身的会话级熔断（该类本会话不再重定义、需重启），所以"后续合法热更成功"这条
+**不能拿被拒类来证明**——这也是与上一版假阳性最本质的区别。
+
+## 4. 注入缝与武装
+
+生产 `TwoPhaseCoordinator`：
+
+```java
+interface RedefineOperation { boolean redefine(ClassDefinition[] definitions) throws Exception; }
+static volatile RedefineOperation STAGE_C_OPERATION;   // 包可见、默认 null、无人赋值
+```
+
+Stage C 调用点形如 `if (op == null || !op.redefine(defs)) inst.redefineClasses(defs);` —— `null` 走真调用。
+武装逻辑全在 `core/testseam/remold/StageCSeam.java`（同包同 loader，故能赋值那个包可见槽），由 probe 通过
+`Class.forName("remold.StageCSeam")` 调用；`-javaagent` 的 jar 会被追加到系统类路径，因此 agent 类与 probe
+共享一个运行期包，`arm()/disarm()` 无需公开 API。
 
 | 参数 | 作用 |
 |:--|:--|
-| `-Dremold.test.stageCInjectedFailure=<fqcn>` | 该类需有公开无参构造 + `boolean redefine(ClassDefinition[])`（鸭子类型 + 按 TCCL/系统/自身 loader 依次查找，避免 agent 与探针跨加载器 `instanceof` 失效）；返回 `false` 表示"这一次放行真实 redefine" |
-| `-Dtxcrit.armFile=<path>` | **可逆武装**：文件存在时该次 redefine 抛 `UnmodifiableClassException`，文件不存在就放行真实调用。探针在需要失败的那一刻创建、在恢复轮之前删除，因此基线轮永远不会被注入 |
-| `-Dremold.test.stageCInjectedRounds=N` | 前 N 个两阶段轮次的 Stage C **bulk + 每一条逐类重试**都算"武装轮"。**为什么需要它**：一轮里 bulk 失败后 Remold 会退化为逐类重试，一次性抛错会被重试吃掉、类照样收敛到新体，失败态根本观察不到 |
-| `-Dremold.test.stageCInjectedSinglePhase=true` | 让注入同时覆盖被 requeue 的**单阶段**重试（默认关）。不开时 `injected-persistent` 会退化成 `injected`：重试成功即收敛 |
+| `-Dremold.test.stageCInjectedFailure=<fqcn>` | 鸭子类型 `redefine(ClassDefinition[])`；返回 `true` = 已处理 |
+| `-Dremold.test.stageCInjectedCalls=N` | 让接下来 N 次 redefine 调用失败（1 个类的两阶段一轮 = bulk + 逐类重试 = 2 次） |
+| `-Dremold.test.stageCInjectionArmFile=<path>` | 文件存在期间**每次** redefine 都失败，由 probe 精确控制起止（持久/负控场景用） |
 
-武装时一定打 `[HOTSWAP-TEST] ... INJECTED ...` 的 `warn`，任何一次被注入的失败都能在日志里认出来。
-守卫用例：`tests/src/remold/StageCSeamDefaultOffTest.java`（缝默认 `null` + 未武装时真的走到 `redefineClasses`）。
-
-## 最小修复方案建议（**未实施**，本批次边界是"先只加观测"）
-
-1. 该摘要行改为条件措辞：只有在"本轮结束后该类仍在 stage A 且不在 requeue 队列里"时保留 `RESTART is required`；
-2. 已排队 requeue 时改写为 `stayed at stage A; a retry is queued`（不出现 RESTART）；
-3. 重试真正成功后补一条 `superseded` 说明，把先前的 RESTART 提示显式作废；
-4. 对应 `docs/status.md` 的机制状态条目与本文件读数一并更新；
-5. 回归：`txcrit` 的 `injected` 场景已有"先失败后同窗口收敛"的夹具，可直接断言"无 RESTART 字样或已被 superseded"。
-
-## 变异检查（口径：`battle_mutation` logic，跑 `bash tests/adversarial/txcrit/run.sh --strict`）
+## 5. 变异检查（`battle_mutation` logic，`test_cmd` = 重建 jar + `run.sh --strict`）
 
 | 变异 | 结果 | 被哪条判据击杀 |
 |:--|:--|:--|
-| `VcsCommitGate.shouldCommit` 恒返回 `true`（失败批次也允许提交） | KILLED | `failedStageC-ledgerNotAdvanced` / `group-failed-ledgerNotAdvanced` |
-| Stage C 逐类失败被计为 `successfulClasses`（失败被抹成成功） | KILLED | 同上（台账被推进） |
-| Stage C 把 rollback 组回填为成功（清空 `rolledBackClasses`） | KILLED（补 group 夹具后） | `group-failed-ledgerNotAdvanced` |
+| 未知模式回落到 `runSwap`（删掉 `default -> INCONCLUSIVE`） | KILLED | `selfcheck-unknown-mode` 必须是 INCONCLUSIVE/exit 2 |
+| testseam 类被打进发行 jar | KILLED | `:core:verifyReleaseAgentHasNoTestSeam` |
+| `VcsCommitGate.shouldCommit` 恒 true | KILLED | `failedStageC-ledgerNotAdvanced` |
+| Stage C 逐类失败计为成功 | KILLED | 同上（台账被推进） |
+| Stage C 把 rollback 组回填为成功 | **SURVIVED**（挂账） | 无——见下 |
 
-**第三条仍然 survived，且原因已实测钉死（挂账）**：
+rollback 组变异为何打不死：Stage A 已提交宿主新结构，changeset 本就点名宿主；匿名类那半走注入器路径，
+不经过 Stage C 的 rollback 集合；宿主旧体由 A/C 决定、与该集合无关。手动施加同一变异后所有允许使用的
+Oracle 读数**逐字相同**，要杀只能直接读 `RedefineOutcome.rolledBack`，与本批"禁用内部对象/报告文本当判据"
+冲突，故按已接受缺口挂账（详见 [战役战报](../../../docs/battles/BATTLE-20261130084522-2585-ANALYSIS.md) §7）。
 
-- `mut-20261130093647-4329`（补组夹具前）：3 trial 击杀 2 —— 单类夹具从不构成组，分支不可达。
-- `mut-20261130101214-0add`（补组夹具 + 修好 `run.sh` 硬判据门后）：3/3 击杀。但**该结论不可信**——
-  随后发现那次击杀来自把 `group-failed-ledgerNotAdvanced` 当硬判据，而它在组层面本来就会变红。
-- 复核（手动施加同一变异、同口径对跑）：把 rollback 组回填为成功后，`group-inject` / `group-stuck` 的
-  **全部读数逐字相同**——`groupAfterFailure`（`stage=v1 / first=first-v2:1 / second=second-v2:s`）、
-  已提交 changeset 的名字集合（`[GroupHost, GroupHost$1, GroupHost$2]`）、台账头、源码基线都不变。
-- 原因：① 阶段 A 已把宿主的新结构提交，所以 changeset **本来就**点名宿主，"组被计入成功"在台账上看不出来；
-  ② 匿名类那半是通过注入器路径生效的，不经过 Stage C 的 rollback 集合；③ 宿主跑旧体这一点在变异前后一致，
-  因为它由阶段 A/C 决定，而不是由 `rolledBackClasses` 决定。
-- 结论：这条变异**对本探针可见的产品级观测不可分辨**，不是"断言写弱了"。它只能靠读 `RedefineOutcome.rolledBack`
-  本身来判，而按本批次口径（禁止用内部对象/报告文本判据）不这么做。作为已接受的覆盖缺口挂账。
+## 6. 产物
 
-## 产物
-
-`results/summary.tsv`（`场景/状态/退出码/耗时/hs_err`）、`results/criteria/<场景>.tsv`（逐条判据真值表）、
-`results/logs/<场景>.log`（含 `OBS txcrit.*` 观测行、`[HOTSWAP-TEST]` 注入行与 `TXCRIT-VERDICT` 判决行）、
-`results/logs/<场景>.hs_err`（有则判 `VM_FATAL`）。`results/` 已 gitignore。
+`results/summary.tsv`（`场景/最终态/失败当刻态/退出码/耗时/hs_err`）、`results/criteria/<场景>.tsv`、
+`results/logs/<场景>.log`（`OBS txcrit.*` + `TXCRIT-VERDICT`）、`results/logs/<场景>.hs_err`（有则判 `VM_FATAL`）。
+`hs_err` 搜索路径在汇总表上方显式打印。`results/` 已 gitignore。

@@ -74,7 +74,8 @@ run_mode() { # run_mode <mode> <extra -D args...>
     -Dremold.agent.two_phase=true \
     -Dremold.vcs.enabled=true \
     -Dtxcrit.mode="$mode" -Dtxcrit.work="$work" -Dtxcrit.deadlineMs=30000 \
-    -Dtxcrit.disarmFile="$OUT/logs/$mode.disarm" \
+    -Dtxcrit.armFile="$OUT/logs/$mode.arm" \
+    -Dtxcrit.criteriaDir="$OUT/criteria" \
     "$@" \
     --add-exports java.base/jdk.internal.misc=ALL-UNNAMED \
     --add-exports java.base/jdk.internal.loader=ALL-UNNAMED \
@@ -112,6 +113,17 @@ if [ -z "$ONLY" ] || [ "$ONLY" = "injected-persistent" ]; then
     -Dremold.test.stageCInjectedRounds=99 \
     -Dremold.test.stageCInjectedSinglePhase=true
 fi
+if [ -z "$ONLY" ] || [ "$ONLY" = "group" ]; then
+  echo "---- group (control: a host + renumbered anonymous group really applies)"
+  run_mode group
+fi
+if [ -z "$ONLY" ] || [ "$ONLY" = "group-inject" ]; then
+  echo "---- group-inject (stage C fails for the group; it must NOT be counted as applied)"
+  run_mode group-inject \
+    -Dremold.test.stageCInjectedFailure=txcrit.InjectedStageCFailure \
+    -Dremold.test.stageCInjectedRounds=99 \
+    -Dremold.test.stageCInjectedSinglePhase=true
+fi
 if [ -z "$ONLY" ] || [ "$ONLY" = "injected-stuck" ]; then
   echo "---- injected-stuck (negative control: the failure never clears, so nothing may recover)"
   run_mode injected-stuck \
@@ -128,29 +140,51 @@ fi
 # ---------------------------------------------------------------- summary
 echo
 echo "############ TX-CRIT SUMMARY ############"
-printf '%-16s %-14s %-6s %-6s %s\n' "scenario" "state" "exit" "secs" "hs_err"
+echo "hs_err search: $OUT/logs/<scenario>.hs_err (child runs with -XX:ErrorFile); 'no' = no fatal"
+echo "               error report existed after the child exited, so nothing points at a dead JVM."
+printf '%-18s %-48s %-6s %-6s %s\n' "scenario" "state" "exit" "secs" "hs_err"
+# Expected state per scenario. POISONED is written where the product really leaves the runtime inconsistent -
+# it is a finding, not a failure of the harness; what must never happen is a hard criterion breaking, or a
+# scenario drifting away from its declared expectation.
+expected_state() {
+  case "$1" in
+    control|injected|injected-persistent|group|real-jvm-reject) echo "RECOVERABLE";;
+    group-inject) echo "POISONED";;   # host keeps the old body while its anonymous classes took the new one
+    injected-stuck) echo "POISONED";; # negative control: the failure never clears
+    *) echo "?";;
+  esac
+}
+
 fail=0
 while IFS=$'\t' read -r mode state rc secs hs; do
-  printf '%-18s %-14s %-6s %-6s %s\n' "$mode" "$state" "$rc" "$secs" "$hs"
-  case "$mode" in
-    injected-stuck)
-      # Negative control: this one MUST be POISONED, otherwise the verdict machinery is decorative.
-      [ "$state" = "POISONED" ] || { echo "  !! negative control is not POISONED - the Oracle cannot say 'no safe continue'"; fail=1; }
-      ;;
-    *)
-      [ "$state" = "RECOVERABLE" ] || fail=1
-      ;;
-  esac
+  want=$(expected_state "$mode")
+  printf '%-18s %-14s (expected %-11s) %-6s %-6s %s\n' "$mode" "$state" "$want" "$rc" "$secs" "$hs"
+  if [ "$state" != "$want" ]; then
+    echo "  !! $mode: observed $state but the scenario declares $want"
+    fail=1
+  fi
+  # Hard criteria are the invariants of this batch; they must hold whatever the expected state is, so a
+  # mutation that makes a rolled-back group count as applied cannot hide behind an expected POISONED.
+  if [ -f "$OUT/criteria/$mode.tsv" ]; then
+    if grep -qP '\thard\tfalse$' "$OUT/criteria/$mode.tsv" 2>/dev/null || grep -q $'\thard\tfalse$' "$OUT/criteria/$mode.tsv"; then
+      echo "  !! $mode: hard criteria violated:"
+      grep $'\thard\tfalse$' "$OUT/criteria/$mode.tsv" | sed 's/^/     - /'
+      fail=1
+    fi
+  else
+    echo "  !! $mode: no criteria table was written (the probe could not report its verdict)"
+    fail=1
+  fi
 done < "$OUT/summary.tsv"
 if grep -q '^injected' "$OUT/summary.tsv"; then
   echo "note: the 'injected' row proves transaction-state handling, NOT how JBR behaves when it really"
   echo "      refuses a redefinition; 'real-jvm-reject' is the JVM-produced failure and is reported separately."
 fi
 if [ "$fail" -ne 0 ]; then
-  echo "TXCRIT RESULT: NOT RECOVERABLE on every scenario - see $OUT/logs/ and the per-scenario OBS lines"
-  echo "              (POISONED = restart required; INCONCLUSIVE = the probe could not judge - never green)."
+  echo "TXCRIT RESULT: NOT as declared - see $OUT/logs/ and the per-scenario OBS lines"
+  echo "               (INCONCLUSIVE = the probe could not judge - never green)."
   exit 1
 fi
-echo "TXCRIT RESULT: every real scenario RECOVERABLE and the negative control POISONED - the runtime keeps"
-echo "               working after a stage C failure, and the Oracle can still tell the difference."
+echo "TXCRIT RESULT: every scenario matches its declared state and no hard criterion broke."
+echo "               RECOVERABLE = the runtime kept working; POISONED = the runtime must be restarted."
 exit 0

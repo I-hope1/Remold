@@ -10,24 +10,23 @@ import java.nio.file.Paths;
  *
  * <p>Throws {@link UnmodifiableClassException} - a type the JVM itself throws from
  * {@code Instrumentation.redefineClasses} - so the value thrown at the boundary is realistic even though the
- * failure is injected. Armed only in a test child JVM via
- * {@code -Dremold.test.stageCInjectedFailure=txcrit.InjectedStageCFailure}.</p>
+ * failure is injected.</p>
  *
- * <p>The probe disarms it by creating the file named by {@code -Dtxcrit.disarmFile}: while that file is absent
- * every stage C call fails (the bulk call and every per-class retry of every requeued round), which is what
- * makes the failed state observable at all - a single-shot failure is simply retried by Remold and the class
- * converges to the new body within one shake window. Once the file exists the seam returns {@code false} and
- * the real JVM redefine runs, so the recovery round is a genuine hot swap.</p>
+ * <p><b>Arming is explicit and reversible.</b> The seam throws only while the file named by
+ * {@code -Dtxcrit.armFile} exists, and returns {@code false} (meaning "let the real redefine run") otherwise.
+ * The probe creates that file at the exact moment it wants a failing round and deletes it again for the
+ * recovery round, so the baseline rounds that run before the experiment are never injected into. Without the
+ * property the seam always delegates to the real JVM call.</p>
  */
 public final class InjectedStageCFailure {
 
 	public InjectedStageCFailure() {
 	}
 
-	/** @return false when the probe disarmed the seam, so the caller performs the real redefine. */
+	/** @return false when the probe has not armed the seam, so the caller performs the real redefine. */
 	public boolean redefine(ClassDefinition[] definitions) throws UnmodifiableClassException {
-		String disarm = System.getProperty("txcrit.disarmFile");
-		if (disarm != null && Files.exists(Paths.get(disarm))) {
+		String arm = System.getProperty("txcrit.armFile");
+		if (arm == null || !Files.exists(Paths.get(arm))) {
 			return false;
 		}
 		String first = definitions != null && definitions.length > 0

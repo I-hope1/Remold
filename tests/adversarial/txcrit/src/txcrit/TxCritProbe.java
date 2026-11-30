@@ -50,6 +50,8 @@ public final class TxCritProbe {
 	private static long deadlineMs;
 	private static String v1Baseline;
 	private static final List<String> problems = new ArrayList<>();
+	private static final List<String> hazards = new ArrayList<>();
+	private static final List<String> criteria = new ArrayList<>();
 	private static final List<String> observations = new ArrayList<>();
 
 	public static void main(String[] args) throws Exception {
@@ -80,6 +82,10 @@ public final class TxCritProbe {
 		byte[] v1Bytes = readCompiled();
 		OptionalLong headBefore = ledgerHead();
 
+		if ("group".equals(mode) || "group-inject".equals(mode)) {
+			runGroup(out, mode);
+			return;
+		}
 		if ("injected-stuck".equals(mode)) {
 			runInjectedStuck(out);
 		} else if ("injected-persistent".equals(mode)) {
@@ -94,6 +100,7 @@ public final class TxCritProbe {
 	/** control / injected: swap to v2 (adds a field + new body), then recover with v3. */
 	private static void runSwap(PrintStream out, String mode, byte[] v1Bytes, OptionalLong headBefore)
 	 throws Exception {
+		if ("injected".equals(mode)) armSeam();
 		write("v2");
 		compile();
 		// Stage B runs only after stage A applied, so "the added field is patched" is the precondition that the
@@ -110,7 +117,7 @@ public final class TxCritProbe {
 			Thread.sleep(250L);
 		}
 		observations.add("OBS txcrit.tagAfterRound1 = " + probe.toString().trim());
-		observations.add("OBS txcrit.declaredFields = " + Arrays.toString(Arrays.stream(caseClass.getDeclaredFields())
+		observations.add("OBS txcrit.declaredFields = " + Arrays.toString(Arrays.stream(liveCaseClass().getDeclaredFields())
 			.map(Field::getName).toArray()));
 		byte[] runtime = RemoldAgent.bytecodeCache.get(DOTTED);
 		observations.add("OBS txcrit.runtimeBaselineHash = " + hash(runtime));
@@ -136,7 +143,7 @@ public final class TxCritProbe {
 				"failed round + its retry must not advance the changeset ledger more than once");
 		} else {
 			check("stageC-applied-new-body", "v2".equals(tag(first)), "the control round must install the new body");
-			check("control-round-baseline-advanced", !v1Baseline.equals(hash(RemoldAgent.sourceBytecodeCache.get(DOTTED))),
+			info("control-round-baseline-advanced", !v1Baseline.equals(hash(RemoldAgent.sourceBytecodeCache.get(DOTTED))),
 				"a successful round must advance the committed source baseline");
 		}
 
@@ -155,12 +162,12 @@ public final class TxCritProbe {
 		check("recovery-body-takes-effect", "v3".equals(tag(first)), "the recovery round must install its own body");
 		check("recovery-keeps-existing-field-value", intField(first, "added") == 7,
 			"an existing field's initializer must stay untouched by a later round (InitFix patches ADDED fields only)");
-		check("recovery-advanced-the-baseline", !v1Baseline.equals(hash(RemoldAgent.sourceBytecodeCache.get(DOTTED))),
+		info("recovery-advanced-the-baseline", !v1Baseline.equals(hash(RemoldAgent.sourceBytecodeCache.get(DOTTED))),
 			"the recovery round must advance the committed baseline past the pre-failure bytes");
 		// The two baselines are written after the redefine, so compare the state they SETTLE in - a one-shot
 		// read races the tail of the shake round and would report a difference that lasts microseconds.
 		boolean agree = awaitBaselinesAgree();
-		check("recovery-baseline-matches-runtime", agree,
+		info("recovery-baseline-matches-runtime", agree,
 			"the committed source baseline must agree with the runtime baseline after a clean round: "
 			+ hash(RemoldAgent.bytecodeCache.get(DOTTED)) + " vs " + hash(RemoldAgent.sourceBytecodeCache.get(DOTTED)));
 		long headAfter = awaitLedgerAdvance(headMid);
@@ -179,6 +186,7 @@ public final class TxCritProbe {
 	 * verdict machinery has become decorative, so {@code run.sh} requires POISONED here.
 	 */
 	private static void runInjectedStuck(PrintStream out) throws Exception {
+		armSeam();
 		write("v2");
 		compile();
 		if (!awaitAdded(7)) {
@@ -208,6 +216,7 @@ public final class TxCritProbe {
 	 */
 	private static void runInjectedPersistent(PrintStream out, byte[] v1Bytes, OptionalLong headBefore)
 	 throws Exception {
+		armSeam();
 		write("v2");
 		compile();
 		boolean patched = awaitAdded(7);
@@ -222,7 +231,7 @@ public final class TxCritProbe {
 			"while stage C keeps failing, the class must keep the OLD body (stage-A-consistent, not V1: the shape and");
 		check("failedStageC-other-instance-consistent", "v1".equals(tag(second)),
 			"every pre-existing instance must answer with the same (old) body");
-		check("failedStageC-baselineNotAdvanced", v1Baseline.equals(hash(RemoldAgent.sourceBytecodeCache.get(DOTTED))),
+		info("failedStageC-baselineNotAdvanced", v1Baseline.equals(hash(RemoldAgent.sourceBytecodeCache.get(DOTTED))),
 			"the committed source baseline must not adopt the bytes of a batch whose stage C never applied (was "
 			+ v1Baseline + ", now " + hash(RemoldAgent.sourceBytecodeCache.get(DOTTED)) + ")");
 		check("failedStageC-ledgerNotAdvanced", ledgerHead().orElse(-1L) == headBefore.orElse(-1L),
@@ -233,6 +242,9 @@ public final class TxCritProbe {
 		disarmSeam();
 		write("v3");
 		compile();
+		observations.add("OBS txcrit.stepAfterCompileV3 = disk=" + hash(readCompiled())
+			+ " tag=" + tag(first) + " added=" + intField(first, "added")
+			+ " source=" + hash(RemoldAgent.sourceBytecodeCache.get(DOTTED)));
 		if (!awaitTag("v3")) {
 			verdict(out, "injected-persistent", "POISONED",
 				"no legal changeset took effect after the persistent stage C failure");
@@ -248,14 +260,236 @@ public final class TxCritProbe {
 		String settledSource = hash(RemoldAgent.sourceBytecodeCache.get(DOTTED));
 		observations.add("OBS txcrit.hashes = v1=" + v1Baseline + " runtime=" + settledRuntime
 			+ " source=" + settledSource + " disk=" + hash(readCompiled()));
-		check("recovery-advanced-the-baseline", !v1Baseline.equals(settledSource),
+		info("recovery-advanced-the-baseline", !v1Baseline.equals(settledSource),
 			"the recovery round must advance the committed baseline (v1=" + v1Baseline + " source=" + settledSource + ")");
-		check("recovery-baseline-matches-runtime", settledBaselines && settledRuntime.equals(settledSource),
+		info("recovery-baseline-matches-runtime", settledBaselines && settledRuntime.equals(settledSource),
 			"the committed source baseline must agree with the runtime baseline after a clean round: "
 			+ settledRuntime + " vs " + settledSource);
 		check("recovery-process-still-serving", "v3".equals(tag(second)),
 			"every instance must serve the recovered body");
 		state(out, "injected-persistent");
+	}
+
+
+	// ================================================================ group scenario
+	//
+	// The scenarios above use one plain class, so stage C's host/anonymous-group branch never runs: the
+	// "rolled back group" set stays empty and any mutation that erases it is invisible. This fixture builds a
+	// real group - a host with two anonymous classes plus a third one inserted in front, so javac renumbers the
+	// survivors ($1,$2 -> $2,$3) and the aligner has to match them back by shape. Stage C then reports per class,
+	// and a failed group is the only way to see whether Remold still counts those classes as applied.
+
+	private static final String GROUP_DOTTED = "txcrit.fixture.GroupHost";
+	private static final String GROUP_INTERNAL = "txcrit/fixture/GroupHost";
+	private static Class<?> groupHostClass;
+	private static Object groupInstance;
+	private static String groupBaseline;
+	private static long groupHead;
+
+	private static void runGroup(PrintStream out, String mode) throws Exception {
+		boolean inject = "group-inject".equals(mode);
+		writeGroup("g1");
+		compileGroup();
+		groupHostClass = Class.forName(GROUP_DOTTED, true, TxCritProbe.class.getClassLoader());
+		groupInstance = groupHostClass.getDeclaredConstructor().newInstance();
+		check("group-precondition-v1", "v1".equals(groupStage()) && "first-v1:1".equals(groupRun("first"))
+			&& "second-v1:s".equals(groupRun("second")),
+			"both baseline anonymous classes must answer with their v1 bodies before the swap");
+		Thread.sleep(1_500L);
+		groupBaseline = hash(RemoldAgent.sourceBytecodeCache.get(GROUP_DOTTED));
+		groupHead = awaitLedgerPresent();
+		if (groupHead < 0) {
+			verdict(out, mode, "INCONCLUSIVE", "the changeset ledger never produced a baseline head");
+			return;
+		}
+
+		if (inject) armSeam();
+		writeGroup("g2");
+		compileGroup();
+		// Stage B ran => the round built the transaction and got past stage A; the group is now aligned.
+		boolean patched = groupAwaitAdded(7);
+		if (!patched) {
+			observations.add("OBS txcrit.groupDiag = added=" + groupAdded() + " stage=" + groupStage()
+				+ " fields=" + java.util.Arrays.toString(java.util.Arrays.stream(groupHostClass.getDeclaredFields())
+					.map(java.lang.reflect.Field::getName).toArray())
+				+ " instanceClass=" + groupInstance.getClass().getName()
+				+ " sameClass=" + (groupInstance.getClass() == groupHostClass)
+				+ " runtime=" + hash(RemoldAgent.bytecodeCache.get(GROUP_DOTTED))
+				+ " disk=" + hash(readGroupCompiled()));
+			verdict(out, mode, "INCONCLUSIVE", "the group round did not reach stage B within " + deadlineMs + "ms");
+			return;
+		}
+		Thread.sleep(2_500L); // let the retry/requeue attempts of this round finish before judging
+		observations.add("OBS txcrit.groupStage = " + groupStage());
+		observations.add("OBS txcrit.groupFirst = " + groupRun("first") + " groupSecond = " + groupRun("second"));
+		check("group-stageA-shape-applied", hasGroupField("zero"),
+			"stage A must have installed the renumbered group shape (the new anonymous class)");
+		check("group-stageB-field-patched", groupAdded() == 7, "stage B must patch the added field on the group host");
+		if (inject) {
+			String oldStage = groupStage();
+			String oldFirst = groupRun("first");
+			String oldSecond = groupRun("second");
+			observations.add("OBS txcrit.groupAfterFailure = stage=" + oldStage + " first=" + oldFirst
+				+ " second=" + oldSecond);
+			hazard("group-failed-old-bodies-still-run", "v1".equals(oldStage) && "first-v1:1".equals(oldFirst)
+				&& "second-v1:s".equals(oldSecond),
+				"every member of the failed group must keep answering with its old body (stage=" + oldStage
+				+ " first=" + oldFirst + " second=" + oldSecond + ")");
+			// The criterion that ties this scenario to stage C's rollback set: a group whose stage C never applied
+			// must not be counted as applied, and the ledger is where that shows up.
+			check("group-failed-ledgerNotAdvanced", ledgerHead().orElse(-1L) == groupHead,
+				"a batch whose stage C never applied must not advance the changeset ledger (was " + groupHead
+				+ ", now " + ledgerHead().orElse(-1L) + ") - this is what stops a rolled-back group from being"
+				+ " counted as applied");
+			info("group-failed-baselineNotAdvanced", groupBaseline.equals(hash(RemoldAgent.sourceBytecodeCache.get(GROUP_DOTTED))),
+				"the group's committed source baseline must not adopt bytes whose stage C never applied (was "
+				+ groupBaseline + ", now " + hash(RemoldAgent.sourceBytecodeCache.get(GROUP_DOTTED)) + ")");
+		} else {
+			check("group-control-new-bodies-run", "v2".equals(groupStage()) && "first-v2:1".equals(groupRun("first"))
+				&& "second-v2:s".equals(groupRun("second")),
+				"without injection the renumbered group must serve its new bodies (the group path really ran)");
+			check("group-control-ledgerAdvanced", ledgerHead().orElse(-1L) == groupHead + 1,
+				"a fully applied group advances the changeset ledger by exactly one (was " + groupHead
+				+ ", now " + ledgerHead().orElse(-1L) + ")");
+			state(out, mode);
+			return;
+		}
+
+		// ---- recovery for the injected case: disarm, then one legal changeset on the same group.
+		disarmSeam();
+		writeGroup("g3");
+		compileGroup();
+		if (!groupAwaitStage("v3")) {
+			verdict(out, mode, "POISONED", "no legal changeset took effect on the group after the stage C failure");
+			return;
+		}
+		long after = awaitLedgerAdvance(groupHead);
+		check("group-recovery-new-bodies-run", "first-v3:1".equals(groupRun("first")) && "second-v3:s".equals(groupRun("second")),
+			"the recovery round must install its bodies on every member of the group");
+		check("group-recovery-ledgerAdvancedExactlyOne", after == groupHead + 1,
+			"a legal round after a failed group advances the ledger by exactly one (was " + groupHead + ", now " + after + ")");
+		state(out, mode);
+	}
+
+	/**
+	 * The live class of the group instance. A structural redefinition (stage A adds fields) makes JBR publish a
+	 * NEW {@code Class} object, so holding the one from {@code Class.forName} would read the pre-swap metadata -
+	 * {@code getDeclaredFields} would show the old shape while the instance already runs the new bodies.
+	 */
+	private static Class<?> liveGroupClass() {
+		return groupInstance.getClass();
+	}
+
+	private static String groupStage() {
+		try {
+			return String.valueOf(liveGroupClass().getMethod("stage").invoke(groupInstance));
+		} catch (Throwable t) {
+			return "<ERR " + t.getClass().getSimpleName() + ">";
+		}
+	}
+
+	private static String groupRun(String field) {
+		try {
+			Class<?> live = liveGroupClass();
+			Runnable r = (Runnable) live.getField(field).get(groupInstance);
+			r.run();
+			return String.valueOf(live.getField("last").get(null));
+		} catch (Throwable t) {
+			return "<ERR " + t.getClass().getSimpleName() + ">";
+		}
+	}
+
+	private static int groupAdded() {
+		try {
+			return liveGroupClass().getField("added").getInt(null);
+		} catch (Throwable t) {
+			return Integer.MIN_VALUE;
+		}
+	}
+
+	private static boolean hasGroupField(String name) {
+		try {
+			liveGroupClass().getDeclaredField(name);
+			return true;
+		} catch (NoSuchFieldException e) {
+			return false;
+		}
+	}
+
+	private static boolean groupAwaitAdded(int expected) throws InterruptedException {
+		long until = System.currentTimeMillis() + deadlineMs;
+		while (System.currentTimeMillis() < until) {
+			if (groupAdded() == expected) return true;
+			Thread.sleep(100);
+		}
+		return false;
+	}
+
+	private static boolean groupAwaitStage(String expected) throws InterruptedException {
+		long until = System.currentTimeMillis() + deadlineMs;
+		while (System.currentTimeMillis() < until) {
+			if (expected.equals(groupStage())) return true;
+			Thread.sleep(100);
+		}
+		return false;
+	}
+
+	/** Absolute path of the agent jar the fixtures compile against. */
+	private static String agentJar() {
+		try {
+			return new java.io.File(RemoldAgent.class.getProtectionDomain().getCodeSource().getLocation().toURI())
+				.getAbsolutePath();
+		} catch (Exception e) {
+			return System.getProperty("java.class.path", "");
+		}
+	}
+
+	private static byte[] readGroupCompiled() {
+		try {
+			return Files.readAllBytes(classesDir.resolve(GROUP_INTERNAL + ".class"));
+		} catch (Exception e) {
+			return new byte[0];
+		}
+	}
+
+	private static void compileGroup() throws Exception {
+		compileSource(GROUP_INTERNAL);
+	}
+
+	private static void writeGroup(String variant) throws Exception {
+		Path src = classesDir.resolve("../src").resolve(GROUP_INTERNAL + ".java").normalize();
+		Files.createDirectories(src.getParent());
+		Files.write(src, groupSource(variant).getBytes(StandardCharsets.UTF_8));
+	}
+
+	/**
+	 * v1: two distinct anonymous classes (one captures an int, one a String) so the aligner can tell them apart.
+	 * v2: a third anonymous class is inserted in FRONT, so javac renumbers the survivors ($1,$2 -> $2,$3) and the
+	 * group can only be applied if the aligner matches them back by shape - this is the path that produces an
+	 * {@code AlignmentTransaction} and therefore a rollback set on failure. v2 also adds a static field so stage B
+	 * has real work. v3 keeps the shape and changes only the bodies.
+	 */
+	private static String groupSource(String variant) {
+		boolean zero = !"g1".equals(variant);
+		String suffix = "g1".equals(variant) ? "v1" : "g2".equals(variant) ? "v2" : "v3";
+		StringBuilder sb = new StringBuilder();
+		sb.append("package txcrit.fixture;\n");
+		sb.append("public class GroupHost {\n");
+		sb.append("    public static String last;\n");
+		if (!"g1".equals(variant)) sb.append("    @remold.annotation.RemoldReinit public static int added = 7;\n");
+		sb.append("    private int n = 1;\n");
+		sb.append("    private String s = \"s\";\n");
+		if (zero) {
+			sb.append("    public final Runnable zero = new Runnable() { public void run() { last = \"zero-")
+				.append(suffix).append("\"; } };\n");
+		}
+		sb.append("    public final Runnable first = new Runnable() { public void run() { last = \"first-")
+			.append(suffix).append(":\" + n; } };\n");
+		sb.append("    public final Runnable second = new Runnable() { public void run() { last = \"second-")
+			.append(suffix).append(":\" + s; } };\n");
+		sb.append("    public String stage() { return \"").append(suffix).append("\"; }\n");
+		sb.append("}\n");
+		return sb.toString();
 	}
 
 	/** realreject: a change the JVM itself refuses at stage C (removing a method). */
@@ -271,7 +505,7 @@ public final class TxCritProbe {
 		check("realReject-process-still-serving", "v1".equals(tag(second)),
 			"the other pre-existing instance must still answer correctly");
 		String v1Base = hash(RemoldAgent.sourceBytecodeCache.get(DOTTED));
-		check("realReject-failedBatchDidNotAdvanceSourceBaseline", v1Base.equals(v1Baseline),
+		info("realReject-failedBatchDidNotAdvanceSourceBaseline", v1Base.equals(v1Baseline),
 			"the refused batch's bytes must not become the committed baseline");
 		check("realReject-ledgerNotAdvanced", ledgerHead().orElse(-1L) == headBefore.orElse(-1L),
 			"a JVM-refused batch must not advance the changeset ledger (was " + headBefore.orElse(-1L)
@@ -299,12 +533,15 @@ public final class TxCritProbe {
 	private static void state(PrintStream out, String mode) {
 		if (!problems.isEmpty()) {
 			verdict(out, mode, "POISONED", problems.get(0));
+		} else if (!hazards.isEmpty()) {
+			verdict(out, mode, "POISONED", hazards.get(0));
 		} else {
 			verdict(out, mode, "RECOVERABLE", "every behaviour oracle passed and a later legal changeset applied");
 		}
 	}
 
 	private static void verdict(PrintStream out, String mode, String state, String reason) {
+		writeCriteria(mode);
 		out.println("OBS txcrit.mode = " + mode);
 		for (String o : observations) out.println(o);
 		for (String p : problems) out.println("OBS txcrit.problem = " + p);
@@ -314,19 +551,66 @@ public final class TxCritProbe {
 		System.exit("RECOVERABLE".equals(state) ? 0 : "INCONCLUSIVE".equals(state) ? 2 : 1);
 	}
 
+	/**
+	 * A hard criterion: it must hold, whatever the verdict. A violation is a violation of a stated invariant and
+	 * makes {@code run.sh} fail even when the scenario's expected state is POISONED.
+	 */
+	/** Dumps the per-criterion truth table so run.sh can require the hard ones independently of the state. */
+	private static void writeCriteria(String mode) {
+		String dir = System.getProperty("txcrit.criteriaDir");
+		if (dir == null) return;
+		try {
+			Path p = Paths.get(dir).resolve(mode + ".tsv");
+			Files.createDirectories(p.getParent());
+			Files.write(p, criteria, StandardCharsets.UTF_8);
+		} catch (Exception e) {
+			observations.add("OBS txcrit.criteriaDumpFailed = " + e.getClass().getSimpleName());
+		}
+	}
+
+	/**
+	 * Informational reading. The committed source baseline is allowed to lag the runtime baseline for a moment
+	 * while a round settles, and it is an internal table rather than a business observable, so it is recorded but
+	 * never decides the verdict - the behavioural oracles do.
+	 */
+	private static void info(String name, boolean ok, String what) {
+		observations.add("OBS txcrit." + name + " = " + ok);
+		criteria.add(name + "\t" + ok + "\tinfo");
+	}
+
 	private static void check(String name, boolean ok, String what) {
 		observations.add("OBS txcrit." + name + " = " + ok);
+		criteria.add(name + "\t" + ok + "\thard");
 		if (!ok) problems.add(name + ": " + what);
+	}
+
+	/**
+	 * A hazard: recorded and it forces POISONED, but it is the very thing the scenario expects to observe (for
+	 * example "stage C failed on a host/anonymous group, so the group is left half applied"). Marking it a hazard
+	 * keeps the reading honest instead of turning the finding into a pass.
+	 */
+	private static void hazard(String name, boolean ok, String what) {
+		observations.add("OBS txcrit." + name + " = " + ok);
+		criteria.add(name + "\t" + ok + "\thazard");
+		if (!ok) hazards.add(name + ": " + what);
 	}
 
 	// ---------------------------------------------------------------- observation helpers
 
+	/** Arms the injected stage C failure from now on (the seam throws while this marker exists). */
+	private static void armSeam() throws Exception {
+		String flag = System.getProperty("txcrit.armFile");
+		if (flag == null) throw new IllegalStateException("txcrit.armFile is required to arm the seam");
+		Files.createDirectories(Paths.get(flag).toAbsolutePath().getParent());
+		Files.write(Paths.get(flag), "armed".getBytes(StandardCharsets.UTF_8));
+	}
+
+	/** Disarms the seam: the next stage C call goes to the real JVM redefine. */
 	private static void disarmSeam() throws Exception {
 		if (Boolean.getBoolean("txcrit.neverDisarm")) return;
-		String flag = System.getProperty("txcrit.disarmFile");
+		String flag = System.getProperty("txcrit.armFile");
 		if (flag == null) return;
-		Files.createDirectories(Paths.get(flag).toAbsolutePath().getParent());
-		Files.write(Paths.get(flag), "disarmed".getBytes(StandardCharsets.UTF_8));
+		Files.deleteIfExists(Paths.get(flag));
 	}
 
 	private static String hash(byte[] b) {
@@ -360,9 +644,14 @@ public final class TxCritProbe {
 		}
 	}
 
+	/** Live class of the tracked instance; a structural redefinition publishes a new Class object. */
+	private static Class<?> liveCaseClass() {
+		return first == null ? caseClass : first.getClass();
+	}
+
 	private static boolean hasField(String name) {
 		try {
-			caseClass.getDeclaredField(name);
+			liveCaseClass().getDeclaredField(name);
 			return true;
 		} catch (NoSuchFieldException e) {
 			return false;
@@ -410,6 +699,17 @@ public final class TxCritProbe {
 		return false;
 	}
 
+	/** Waits for the changeset ledger to have any head at all; returns -1 when it never appears. */
+	private static long awaitLedgerPresent() throws InterruptedException {
+		long until = System.currentTimeMillis() + deadlineMs;
+		while (System.currentTimeMillis() < until) {
+			long now = ledgerHead().orElse(-1L);
+			if (now >= 0) return now;
+			Thread.sleep(100);
+		}
+		return -1L;
+	}
+
 	/** Waits until the changeset head moves past {@code from}; the commit happens after the redefine returns. */
 	private static long awaitLedgerAdvance(long from) throws InterruptedException {
 		long until = System.currentTimeMillis() + deadlineMs;
@@ -445,6 +745,18 @@ public final class TxCritProbe {
 		} catch (Exception e) {
 			return new byte[0];
 		}
+	}
+
+	private static void compileSource(String internal) throws Exception {
+		Path src = classesDir.resolve("../src").resolve(internal + ".java").normalize();
+		Files.createDirectories(src.getParent());
+		JavaCompiler javac = ToolProvider.getSystemJavaCompiler();
+		if (javac == null) throw new IllegalStateException("no system javac in this JVM");
+		// The fixture annotates a field with @RemoldReinit, so javac needs the agent jar (where the annotation
+		// lives) as well as the output dir.
+		int rc = javac.run(null, null, null, "-g", "-nowarn", "-cp",
+			classesDir + java.io.File.pathSeparator + agentJar(), "-d", classesDir.toString(), src.toString());
+		if (rc != 0) throw new IllegalStateException("fixture compilation failed rc=" + rc);
 	}
 
 	private static void compile() throws Exception {

@@ -1,7 +1,7 @@
 # plan.tsv — 七方向专项对抗审计表（机器校验见 check.sh）
 # 列：id\tdirection\tattack\tstatus\tevidence\tgap\tenv
 # evidence 形式：PATH 或 PATH#Symbol（; 分隔多项）；EXISTING 行必须至少有一项带 Symbol
-# COUNT 73
+# COUNT 74
 IF-X01	InitFix	依赖拓扑：批次内 A 依赖 B 的初始化结果时，补丁顺序/可见性正确	PARTIAL	tests/src/remold/ref/InitFixBatchLoopTest.java#batchFailureIsolatesBadInstancesRespectsBudgetAndPropagatesFatalLinkageError;tests/src/remold/ref/InitFixBatchLoopTest.java#batchMethodUpdatesInstancesWithExactStatsAndPreservesForceAndSelfScope	只覆盖同一批次内逐实例隔离与统计口径，没有“A 的初值依赖 B 先补”的有向拓扑夹具；依赖链目前由 closure 静态分析保证，无运行期终局断言	stock
 IF-X02	InitFix	多 RETURN 构造器：每个 return 路径都注入补丁	PARTIAL	tests/src/remold/InitFixUnexpressibleInitTest.java#missingInitializerInConstructorsIsNotTreatedAsUnexpressible	断言的是“缺构造器不报 unexpressible”，没有“构造器含 3 个以上 return / 提前 return”时每个出口都注入的终局断言	stock
 IF-X03	InitFix	多层继承 + 同名字段遮蔽：补到声明层而不是子类槽位	PARTIAL	tests/src/InitializerDriftTest.java#inheritedFieldWithParentReinitGetsDedicatedWarning;tests/src/RemovedMemberReadersTest.java#hidingSubclassFieldIsNotAReader	遮蔽只在“读者扫描/漂移告警”层被断言；热更后“父类字段被写、子类同名字段不被写”的实例终局无用例（另见 docs/runtime/05 的 JBR 槽位污染边界）	JBR
@@ -56,7 +56,8 @@ PH-X04	物理布局	多层继承同时加字段	PARTIAL	tests/src/remold/Supercl
 PH-X05	物理布局	第三方反射缓存提前初始化	PARTIAL	tests/src/remold/InventedSlotScopeTest.java#productionWriteAndReceiptKeepEachLoadersInventedNames;docs/offset/01-offset-and-reflection-cache.md	invented slot 作用域有断言；第三方框架（如 Gson/ASM）在热更前缓存 Field 的情形无夹具	JBR
 PH-X06	物理布局	热更后复用旧 Field 对象	PARTIAL	tests/src/remold/InventedSlotScopeTest.java#receiptWithoutPendingDoesNotWipeAnotherLoadersNames	旧名字不被错误清除有断言；旧 Field 对象读新布局的终局无用例	JBR
 PH-X07	物理布局	多 ClassLoader 同名父类	PARTIAL	tests/src/EphemeralLoaderArbitrationTest.java#genuineChildLoaderStillWins;tests/src/AlignmentMetaEquivalenceTest.java#loaderIsolatesMetadata	loader 仲裁与元数据隔离有断言；同名父类在两 loader 下同时热更的布局漂移无用例	JBR
-PH-X08	物理布局	结构变化后序列化往返	MISSING		全仓 `ObjectOutputStream` 命中为 0（docs/adversarial/02-gap-backlog.md #4 已登记）。最小夹具：V1 序列化→redefine 加字段→反序列化，断言新字段终值三选一写死	JBR
+PH-X08	物理布局	结构变化后序列化往返（Phase 0 归因）	EXISTING	tests/adversarial/serialization-triage/run.sh#x03-same-ois;docs/serialization/01-ph-x08-phase0-triage.md#x03-no-uid	raw(裸 redefineClasses) 与 remold 两路逐条同判：热更前已解析类描述符的流读出 tag=null + 新字段为压缩引用垃圾值，同 JVM 新建流干净、未解析描述符的流正常 ⇒ 归因 JDK 流级描述符而非 Remold；边界已钉成声明值	JBR
+PH-X08b	物理布局	结构变化后序列化往返（Phase 1~4：缓解与支持范围）	MISSING		Phase 0 只做归因与边界钉住，未实现任何缓解（不许实现 ObjectStreamClass 缓存清理、不扩大支持范围）。下一步需先定义"陈旧流不得复用"的可检测条件，再谈告警/拒绝	JBR
 PH-X09	物理布局	删除成员但批次外常量池读者	EXISTING	tests/src/RemovedMemberReadersTest.java#compileTimeConstantsLeaveNoFieldrefInReaders;tests/src/RemovedMemberReadersTest.java#interfaceFieldHijackIsIncompatibleAccess	编译期常量不留 fieldref、接口字段劫持判为 ICCE，均有断言	stock
 PH-X10	物理布局	LayoutPredictor 与真机交叉比对	PARTIAL	tests/adversarial/runtimecache/README.md;tests/src/DerivedDataEquivalenceTest.java#cacheOnOffProduceIdenticalBytesAndResults	缓存开关等价性有断言；预测布局与真机偏移的交叉比对只在 runtimecache 探针（手动跑），门禁内无	JBR
 EN-X01	Enum/静态/JIT	Enum 顺序变更必须拒绝	PARTIAL	tests/src/remold/EnumAlignmentGateWiringTest.java#reorderedEnumConstantsSurviveMixinMemberAlignment;docs/runtime/04-enum-constant-append-infeasibility.md	对齐层不许把重排洗白有断言；`docs/runtime/04` 已定性“追加常量不可行”，但“顺序变更整类拒绝”的端到端（含旧 ordinal 读）无夹具	JBR

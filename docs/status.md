@@ -844,6 +844,32 @@
   断言槽为 `null`、设属性后仍真调 `redefineClasses`。
 - **关联**：`docs/testing/02-stage-c-seam-threat-model.md`（威胁模型全文）；`CHANGELOG.md` Unreleased/Fixed 的措辞纠偏条目。
 
+### 风险 36：热更前已解析类描述符的 `ObjectInputStream` 在布局改动后继续读（上游，不可修）
+
+- **风险描述与底层机制**：JBR 增强重定义允许给类**新增字段**，而新增字段并不总是尾部追加：实测
+  `so.Tick`（v1 `int id; String tag`）追加 `int extra` 后，`extra` 落进旧 `tag` 的槽位（偏移 16），`tag` 被推到
+  20。一条**在热更前已经解析过该类描述符**的 `ObjectInputStream` 会继续按它自己那份描述的偏移写字段：
+  `tag` 写到偏移 16（现在是 `int` 槽），新字段于是读到那 4 字节压缩引用（每次运行不同），`tag` 在 20 从未被写入而读出
+  `null`。无 `serialVersionUID` 的夹具更严重：热更后 UID 已变，旧流**照读不误**（UID 比较用的是流里那份旧描述符），
+  而同 JVM 内新建的流对同一段字节正确抛 `InvalidClassException`。
+- **触发条件**：热更改动了类的实例布局，且此前已有 `ObjectInputStream` 解析过该类的描述符（读过同类型对象即可，
+  仅创建流对象而没读第一对象不会触发——描述符未解析时行为完全正确）。
+- **归因（已观测，JBR 21.0.8）**：**不是 Remold**。同形态在**不经 Remold** 的裸 `Instrumentation.redefineClasses`
+  路上逐字复现（两路同为 `HAZARD`、`tag=null`、`extra` 为压缩指针垃圾）；热更后 `ObjectStreamClass.lookup` 已报新
+  字段表、同 JVM 新建流读同一份字节干净 —— 陈旧状态是**每条流**的，不是 JVM 级描述符缓存。读数与八问逐条答案见
+  [`docs/serialization/01-ph-x08-phase0-triage.md`](serialization/01-ph-x08-phase0-triage.md)。
+- **当前处置（已接受边界，不可修）**：Remold **无法阻止**——它不能枚举也拿不到用户手里的流对象。可用的安全边界只有
+  一条：**热更前已解析过类描述符的 `ObjectInputStream` 不得在布局改动后继续使用**；需要跨热更读旧字节时，用
+  **新建** 的流/OIS 重读（实测同 JVM 新建流干净）。支撑注解类（自定义 `readObject`）在同一批里也未见豁免，未逐形态穷举。
+- **检测与守卫**：`tests/adversarial/concurrency` 的 `serialization-old-ois` 场景持续以 `HAZARD`（exit 5）钉住该行为，
+  文案已改为流级机制描述并指向根因文档；`tests/adversarial/serialization-triage` 用 raw/remold 双路把归因钉死，
+  且 `--strict` 把各场景判定钉成声明值——若未来运行时修好这件事，strict 会变红并强制重评本条风险。
+- **边界**：实测只覆盖 JBR 21.0.8 + "新增字段"这一种形态；JBR 17/25、DCEVM 11、删字段/改字段类型、`Externalizable`、
+  自定义 `readObject` 与复杂对象图未测。
+- **关联设计规范**：[`01-ph-x08-phase0-triage.md`](serialization/01-ph-x08-phase0-triage.md)、
+  [`04-target-design.md`](initfix/04-target-design.md) §1（两阶段与布局语义）。
+- **关联架构决策**：无。
+
 ## 6. 框架集成插件与资源热更新 (Framework Plugins & Asset Hot-Reload)
 
 插件 SPI 契约：[`api/src/remold/HotswapPlugin.java`](../api/src/remold/HotswapPlugin.java)

@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -87,6 +88,18 @@ public final class ConcurrencyProbe {
     private static int failures;
     private static volatile boolean stop;
     private static final AtomicReference<Throwable> threadError = new AtomicReference<>();
+
+    /**
+     * Wall-clock budget for the raw storm phase of {@code gc-storm}.
+     *
+     * <p>A fixed round count is a trap: each round is one VM-level {@code redefineClasses} under a four-thread
+     * explicit-GC storm, and on a 2-core runner one round can take seconds. Twenty rounds then outlive the
+     * harness watchdog (180 s), which the runner maps to CRASH - "not evidence" - even though nothing about the
+     * claim was disproved. The phase therefore runs until this budget is spent, and the round cap only stops a
+     * fast machine from spinning the budget away.</p>
+     */
+    private static final long GC_STORM_BUDGET_MS = Long.getLong("cg.gcStormBudgetMs", 60_000L);
+    private static final int GC_STORM_MAX_ROUNDS = Integer.getInteger("cg.gcStormMaxRounds", 60);
 
     private ConcurrencyProbe() {
     }
@@ -779,21 +792,44 @@ public final class ConcurrencyProbe {
 
         int rawErrors = 0;
         int rawOk = 0;
+        int rawRounds = 0;
         String lastError = "none";
-        for (int i = 0; i < 20; i++) {
-            try {
-                ProbeAgent.INST.redefineClasses(new ClassDefinition(Storm.class,
-                    bytes("v2", Storm.class)));
-                rawOk++;
-            } catch (InternalError e) {
-                rawErrors++;
-                lastError = e.getClass().getName() + ":" + e.getMessage();
+        long stormElapsedMs = 0L;
+        if (!noTrigger()) {
+            // Budget, not a fixed count: stop by wall clock (or by the round cap) so the phase cannot outlive
+            // the harness watchdog. The overshoot is at most one redefine, because the deadline is tested
+            // between rounds - redefineClasses itself cannot be interrupted.
+            long stormStart = System.nanoTime();
+            long stormDeadline = stormStart + TimeUnit.MILLISECONDS.toNanos(GC_STORM_BUDGET_MS);
+            while (rawRounds < GC_STORM_MAX_ROUNDS && System.nanoTime() < stormDeadline) {
+                rawRounds++;
+                try {
+                    ProbeAgent.INST.redefineClasses(new ClassDefinition(Storm.class,
+                        bytes("v2", Storm.class)));
+                    rawOk++;
+                } catch (InternalError e) {
+                    rawErrors++;
+                    lastError = e.getClass().getName() + ":" + e.getMessage();
+                }
             }
+            stormElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - stormStart);
         }
+        out("raw.budgetMs", GC_STORM_BUDGET_MS);
+        out("raw.rounds", rawRounds);
+        out("raw.elapsedMs", stormElapsedMs);
         out("raw.ok", rawOk);
         out("raw.errors", rawErrors);
         out("raw.lastError", lastError);
         out("raw.tagAfter", raw.tag());
+        // Fail-closed on the budget itself: a phase that could not complete a single round proves nothing about
+        // the storm, so it must be a readable FAIL - never a silent PASS and never an UPSTREAM reading. The
+        // no-trigger control skips the raw phase by design (its predicate is the missing Remold round).
+        if (!noTrigger()) {
+            check(rawRounds > 0,
+                "precondition: at least one raw redefine round completed inside the " + GC_STORM_BUDGET_MS
+                    + "ms budget (rounds=" + rawRounds + ", elapsed=" + stormElapsedMs + "ms); raise"
+                    + " -Dcg.gcStormBudgetMs (or GC_STORM_BUDGET_MS) if a single redefine needs longer");
+        }
         check(rawOk == 0 || "storm-v2".equals(raw.tag()),
             "precondition: the raw control's redefine really applied (ok=" + rawOk + ")");
 
@@ -825,7 +861,11 @@ public final class ConcurrencyProbe {
             out("checks", checks);
             System.exit(4);
         } else {
-            fail("Remold-only failure under the GC storm (raw control had 0 errors): " + outcome);
+            // Still a Remold-only failure, but the reading must say how much storm the raw control actually got:
+            // a tiny budget cannot produce raw errors, and without that line the verdict reads like a plain
+            // Remold defect.
+            fail("Remold-only failure under the GC storm (raw control had 0 errors in " + rawRounds
+                + " round(s) / budget " + GC_STORM_BUDGET_MS + "ms, elapsed " + stormElapsedMs + "ms): " + outcome);
         }
     }
 

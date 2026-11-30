@@ -27,6 +27,9 @@ if [ "${1:-}" = "--seed" ] && [ -n "${2:-}" ]; then
 fi
 LOG="$B/logs/all.log"
 RUN_TIMEOUT="${RUN_TIMEOUT:-180}"
+# Wall-clock budget of the gc-storm raw phase (see README §判定表). Keep it well below RUN_TIMEOUT: the phase
+# is bounded by this budget, so a slow runner finishes with a verdict instead of being killed as CRASH.
+GC_STORM_BUDGET_MS="${GC_STORM_BUDGET_MS:-60000}"
 
 EXE=""
 SEP=":"
@@ -74,6 +77,7 @@ JVM=(
   --add-exports java.base/sun.nio.ch=ALL-UNNAMED
   -XX:ErrorFile="$B/logs/hs_err_%p.log"
   -Dcg.seed="$SEED"
+  -Dcg.gcStormBudgetMs="$GC_STORM_BUDGET_MS"
   -Dfile.encoding=UTF-8
 )
 
@@ -201,7 +205,7 @@ scenario() {
     notes="$notes calib=$(grep -m1 'calibration.maxGapMs' "$B/logs/$id-main.log" | sed 's/.*= //')ms maxgap=$(grep -m1 'maxProgressGapMs' "$B/logs/$id-main.log" | sed 's/.*= //')ms"
   fi
   if [ "$roles" = "upstream-note" ]; then
-    notes="$notes rawErrors=$(grep -m1 'raw.errors' "$B/logs/$id-main.log" | sed 's/.*= //') attribution=$(grep -m1 'attribution' "$B/logs/$id-main.log" | sed 's/.*= //' | cut -c1-40)"
+    notes="$notes rounds=$(grep -m1 'raw.rounds' "$B/logs/$id-main.log" | sed 's/.*= //')/$(grep -m1 'raw.budgetMs' "$B/logs/$id-main.log" | sed 's/.*= //')ms elapsed=$(grep -m1 'raw.elapsedMs' "$B/logs/$id-main.log" | sed 's/.*= //')ms rawErrors=$(grep -m1 'raw.errors' "$B/logs/$id-main.log" | sed 's/.*= //') attribution=$(grep -m1 'attribution' "$B/logs/$id-main.log" | sed 's/.*= //' | cut -c1-40)"
   fi
   if [ "$roles" = "trigger" ]; then
     notes="$notes peak=$(grep -m1 'peakConcurrentHotswaps' "$B/logs/$id-main.log" | sed 's/.*= //') reloads=$(grep -m1 'reloads ' "$B/logs/$id-main.log" | sed 's/.*= //')"
@@ -218,7 +222,7 @@ run_all() {
   scenario enummaps           pass   yes
   scenario enum-append-reject reject yes
   scenario gc-pressure        pass   yes
-  scenario gc-storm           upstream yes
+  scenario gc-storm           upstream yes upstream-note
   scenario concurrent-trigger pass   yes trigger
   scenario serialization      pass   yes
   scenario serialization-old-ois hazard yes

@@ -49,7 +49,12 @@ fi
 rm -rf "$OUT"; mkdir -p "$OUT/logs" "$OUT/classes"
 CP="$ROOT/core/build/libs/remold-agent.jar"
 mkdir -p "$OUT/probe-classes"
-javac -nowarn -d "$OUT/probe-classes" -cp "$CP" src/txcrit/*.java 2> "$OUT/logs/probe-javac.log" || {
+# Compile the probe with the SAME runtime it will run on: a newer system javac emits a class file version
+# the child JBR cannot load, and the failure would look like a probe bug instead of a toolchain mismatch.
+JAVAC="$JBR/bin/javac"
+[ -x "$JAVAC" ] || JAVAC="javac"
+echo "   (probe javac: $JAVAC)"
+"$JAVAC" -nowarn -d "$OUT/probe-classes" -cp "$CP" src/txcrit/*.java 2> "$OUT/logs/probe-javac.log" || {
   echo "TXCRIT-FAIL: probe does not compile (see $OUT/logs/probe-javac.log)" >&2; exit 1; }
 
 run_mode() { # run_mode <mode> <extra -D args...>

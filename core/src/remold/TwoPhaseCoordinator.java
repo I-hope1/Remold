@@ -83,6 +83,13 @@ final class TwoPhaseCoordinator {
 	/** Armed test seam for the stage C redefine call; {@code null} = use the real JVM API. */
 	static volatile RedefineOperation STAGE_C_OPERATION;
 
+	/**
+	 * Outcome of the one-shot seam resolution, for tests and diagnostics: {@code "disarmed"} or
+	 * {@code "armed:<fqcn>"}. Set even when the log line was already emitted, so a test can tell the two
+	 * states apart in any JVM without depending on having seen the warn.
+	 */
+	static volatile String STAGE_C_SEAM_STATUS = "unresolved";
+
 	/** Two-phase rounds still to be failed by the armed seam; guarded by {@link #STAGE_C_OP_ROUND}. */
 	private static int stageCInjectedRoundsLeft;
 	private static final Object STAGE_C_OP_ROUND = new Object();
@@ -96,6 +103,7 @@ final class TwoPhaseCoordinator {
 			stageCSeamResolved = true;
 			String cls = System.getProperty("remold.test.stageCInjectedFailure");
 			if (cls == null || cls.isBlank()) {
+				STAGE_C_SEAM_STATUS = "disarmed";
 				warn("[HOTSWAP-TEST] stage C redefine seam is NOT armed (remold.test.stageCInjectedFailure unset)"
 				     + "; stage C uses the real JVM redefine and its failures are genuine.");
 				return;
@@ -142,6 +150,7 @@ final class TwoPhaseCoordinator {
 				String rounds = System.getProperty("remold.test.stageCInjectedRounds", "1");
 				int n = Math.max(1, Integer.parseInt(rounds.trim()));
 				stageCInjectedRoundsLeft = n;
+				STAGE_C_SEAM_STATUS = "armed:" + cls;
 				warn("[HOTSWAP-TEST] stage C redefine failure INJECTED via " + cls + " (round 1 of " + n
 				     + "): the failure below is injected, not produced by the JVM.");
 			} catch (Throwable t) {

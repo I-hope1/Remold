@@ -242,10 +242,18 @@ public final class TxCritProbe {
 		check("recovery-body-takes-effect", "v3".equals(tag(first)), "a later legal changeset must install its body");
 		check("recovery-keeps-existing-field-value", intField(first, "added") == 7,
 			"an existing field's initializer must stay untouched by a later round");
-		check("recovery-advanced-the-baseline", !v1Baseline.equals(hash(RemoldAgent.sourceBytecodeCache.get(DOTTED))),
-			"the recovery round must advance the committed baseline");
-		check("recovery-baseline-matches-runtime", awaitBaselinesAgree(),
-			"the committed source baseline must agree with the runtime baseline after a clean round");
+		// One snapshot, taken after the baselines settled: the writes happen right after the redefine, so a
+		// one-shot read races the tail of the shake round and reports a difference that lasts microseconds.
+		boolean settledBaselines = awaitBaselinesAgree();
+		String settledRuntime = hash(RemoldAgent.bytecodeCache.get(DOTTED));
+		String settledSource = hash(RemoldAgent.sourceBytecodeCache.get(DOTTED));
+		observations.add("OBS txcrit.hashes = v1=" + v1Baseline + " runtime=" + settledRuntime
+			+ " source=" + settledSource + " disk=" + hash(readCompiled()));
+		check("recovery-advanced-the-baseline", !v1Baseline.equals(settledSource),
+			"the recovery round must advance the committed baseline (v1=" + v1Baseline + " source=" + settledSource + ")");
+		check("recovery-baseline-matches-runtime", settledBaselines && settledRuntime.equals(settledSource),
+			"the committed source baseline must agree with the runtime baseline after a clean round: "
+			+ settledRuntime + " vs " + settledSource);
 		check("recovery-process-still-serving", "v3".equals(tag(second)),
 			"every instance must serve the recovered body");
 		state(out, "injected-persistent");

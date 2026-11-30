@@ -25,8 +25,18 @@ REBUILD=1 bash run.sh           # 强制重建引擎+夹具+探针
 
 - `JBR_HOME` 必须是 JBR（`-XX:+AllowEnhancedClassRedefinition`）；`--version` 实测 `21.0.8+9-1163.69`。
 - 一个场景一个 JVM；`run.sh` 负责判定表、负对照、以及 `rw-hotswap` 的双跑判据比较（C3 种子固定）。
-- 每个场景有 `timeout`（默认 180s，`RUN_TIMEOUT=` 可调）、`-XX:ErrorFile=b/logs/hs_err_%p.log`；
-  崩溃/超时/`hs_err` 一律记为 `CRASH`，不参与通过率。**超时永远是 `CRASH`，不会被改判成 `PASS`/`UPSTREAM`。**
+- 每个场景有看门狗、`-XX:ErrorFile=b/logs/hs_err_%p.log`；崩溃/超时/`hs_err` 一律记为 `CRASH`，
+  不参与通过率。**超时永远是 `CRASH`，不会被改判成 `PASS`/`UPSTREAM`。**
+- 看门狗**按场景派生**，不是全局一个数字：
+  - 普通场景 = `RUN_TIMEOUT`（默认 180s）；
+  - `gc-storm` = `GC_STORM_BUDGET_MS/1000 + GC_STORM_HEADROOM_S`（默认 60s + 240s = **300s**）。
+    推导：预算只在轮间检查，而单轮 `redefineClasses` **不可中断**，所以最坏会"超预算一轮"；余量必须
+    覆盖"一台慢机上的一整轮"，而不是覆盖整个预算（那是预算自己的事）。240s 余量 = 默认预算的 4 倍，
+    本机单轮实测约 0.15s（60 轮 / 8.8s），即余量能容忍单轮比本机慢 ~1600 倍；
+  - `RUN_TIMEOUT` **显式设置时压过一切**（运维手动口）：此时 `gc-storm` 也用它，判定行会写
+    `timeout after Ns; explicit RUN_TIMEOUT overrides the derived gc-storm watchdog`；
+  - 启动时打印 `TIMEOUT POLICY: ...`，汇总行带 `gc_storm_watchdog=300s budget=60s`，超时判 `CRASH` 时
+    的 DETAIL 直接引用真正生效的那个看门狗，事后能区分"真挂"与"这台机器太慢"。
 - `gc-storm` 的"裸重定义"阶段按**墙钟预算**跑（默认 60s，`GC_STORM_BUDGET_MS=` 或
   `-Dcg.gcStormBudgetMs` 可调，另有 `-Dcg.gcStormMaxRounds`=60 的轮数上限），不再按固定 20 次：
   每轮是一次 VM 级 `redefineClasses`，慢 runner 上单轮就要数秒，固定次数会撞穿 180s 被判 `CRASH`
@@ -128,6 +138,8 @@ REBUILD=1 bash run.sh           # 强制重建引擎+夹具+探针
 - 单机 2 核：各场景串行、单 JVM；`gc-storm` 的风暴命中是概率性的（同一 seed 可能 `PASS` 或
   `UPSTREAM`）；`FAIL` 只在"预算内 0 轮"或"风暴未命中而 Remold 失败"时出现，这两种都是**判定**而不是噪声。
   停顿/吞吐数字只用于"是否停世界/是否有 >2s 停顿"的定性判定，不作性能结论。
-- 墙钟预算的代价：单轮 `redefineClasses` 不可中断，所以最坏情况会超预算一轮；默认 60s 预算配 180s
-  `RUN_TIMEOUT` 留了 3 倍余量。若某台 runner 单轮就要 >60s，说明它本身已不适合跑该场景——此时应当
-  显式报 `FAIL/CRASH`（可读的"没跑完一轮"）而不是靠加循环次数去赌。
+- 墙钟预算的代价：单轮 `redefineClasses` 不可中断，所以最坏情况会超预算一轮。看门狗因此按
+  "预算 + 单轮余量"派生（`gc-storm` 默认 60s + 240s = 300s），慢 runner 上仍能落到自己的判定
+  （`rounds/budget/elapsed` 可读），不会因为一台慢机反复产出假 `CRASH`。若某台 runner 单轮就要 >240s，
+  说明它本身已不适合跑该场景——那时超时仍如实报 `CRASH`（DETAIL 里写着派生看门狗与预算），
+  而不是靠加循环次数或软化判定去赌。

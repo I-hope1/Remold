@@ -26,10 +26,36 @@ if [ "${1:-}" = "--seed" ] && [ -n "${2:-}" ]; then
   shift 2
 fi
 LOG="$B/logs/all.log"
+RUN_TIMEOUT_EXPLICIT=0
+[ -n "${RUN_TIMEOUT:-}" ] && RUN_TIMEOUT_EXPLICIT=1
 RUN_TIMEOUT="${RUN_TIMEOUT:-180}"
-# Wall-clock budget of the gc-storm raw phase (see README §判定表). Keep it well below RUN_TIMEOUT: the phase
-# is bounded by this budget, so a slow runner finishes with a verdict instead of being killed as CRASH.
+# Wall-clock budget of the gc-storm raw phase (see README §判定表). The phase is bounded by this budget, but
+# the budget is only checked *between* rounds and one round is a single non-interruptible redefineClasses call,
+# so the watchdog for that scenario is derived from the budget plus a headroom instead of reusing RUN_TIMEOUT:
+#   gc-storm watchdog = GC_STORM_BUDGET_MS/1000 + GC_STORM_HEADROOM_S   (default 60s + 240s = 300s)
+# A slow runner then still finishes with a real verdict (rounds/budget/elapsed) instead of a false CRASH, while
+# a hang is still a hang. An explicitly set RUN_TIMEOUT keeps overriding everything (operator escape hatch).
 GC_STORM_BUDGET_MS="${GC_STORM_BUDGET_MS:-60000}"
+GC_STORM_HEADROOM_S="${GC_STORM_HEADROOM_S:-240}"
+
+derived_timeout() { # <scenario> -> watchdog seconds for that scenario
+  if [ "$1" = "gc-storm" ] && [ "$RUN_TIMEOUT_EXPLICIT" -eq 0 ]; then
+    echo $(( GC_STORM_BUDGET_MS / 1000 + GC_STORM_HEADROOM_S ))
+  else
+    echo "$RUN_TIMEOUT"
+  fi
+}
+
+timeout_note() { # <scenario> -> readable description used in the verdict line
+  if [ "$1" = "gc-storm" ] && [ "$RUN_TIMEOUT_EXPLICIT" -eq 0 ]; then
+    printf 'timeout after %ss; derived watchdog: budget %ss + %ss headroom' \
+      "$(derived_timeout "$1")" "$(( GC_STORM_BUDGET_MS / 1000 ))" "$GC_STORM_HEADROOM_S"
+  elif [ "$1" = "gc-storm" ]; then
+    printf 'timeout after %ss; explicit RUN_TIMEOUT overrides the derived gc-storm watchdog' "$RUN_TIMEOUT"
+  else
+    printf 'timeout after %ss' "$RUN_TIMEOUT"
+  fi
+}
 
 EXE=""
 SEP=":"
@@ -81,6 +107,7 @@ JVM=(
   -Dfile.encoding=UTF-8
 )
 
+CUR_TIMEOUT_NOTE=""
 PASS=0
 UPSTREAM=0
 REJECT=0
@@ -106,7 +133,10 @@ hs_err_count() {
 run_one() {
   local scenario="$1" control="$2"
   local log="$B/logs/$scenario-$control.log"
-  timeout "$RUN_TIMEOUT" "$JAVA" "${JVM[@]}" -cp "$CP" probe.ConcurrencyProbe "$scenario" "$control" "$B" > "$log" 2>&1
+  local limit
+  limit="$(derived_timeout "$scenario")"
+  CUR_TIMEOUT_NOTE="$(timeout_note "$scenario")"
+  timeout "$limit" "$JAVA" "${JVM[@]}" -cp "$CP" probe.ConcurrencyProbe "$scenario" "$control" "$B" > "$log" 2>&1
   local rc=$?
   {
     echo "########## $scenario / $control (exit $rc) ##########"
@@ -127,7 +157,7 @@ verdict_of() { # <expected: pass|reject> <rc> -> VERDICT / DETAIL
       else VERDICT="FAIL"; DETAIL="unexpected rejection"; fi ;;
     1)  VERDICT="FAIL"; DETAIL="assertion failed (exit 1)";;
     2)  VERDICT="CRASH"; DETAIL="harness usage error (exit 2)";;
-    124) VERDICT="CRASH"; DETAIL="timeout after ${RUN_TIMEOUT}s (possible deadlock)";;
+    124) VERDICT="CRASH"; DETAIL="$CUR_TIMEOUT_NOTE (possible deadlock)";;
     126|127) VERDICT="CRASH"; DETAIL="harness error (exit $rc)";;
     *)  VERDICT="CRASH"; DETAIL="exit $rc";;
   esac
@@ -181,7 +211,7 @@ scenario() {
       0) VERDICT="PASS"; DETAIL="exit 0 (no stale-descriptor corruption on this run)";;
       5) VERDICT="HAZARD"; DETAIL="exit 5 (stale ObjectInputStream -> non-deterministic added field)";;
       1) VERDICT="FAIL"; DETAIL="assertion failed (exit 1)";;
-      124) VERDICT="CRASH"; DETAIL="timeout after ${RUN_TIMEOUT}s";;
+      124) VERDICT="CRASH"; DETAIL="$CUR_TIMEOUT_NOTE";;
       126|127) VERDICT="CRASH"; DETAIL="harness error (exit $rc)";;
       *) VERDICT="CRASH"; DETAIL="exit $rc";;
     esac
@@ -190,7 +220,7 @@ scenario() {
       0) VERDICT="PASS"; DETAIL="exit 0 (storm tolerated)";;
       4) VERDICT="UPSTREAM"; DETAIL="exit 4 (raw control reproduced the same JBR InternalError)";;
       1) VERDICT="FAIL"; DETAIL="probe FAILURE (exit 1; reason in the FAILURE line of b/logs/$id-main.log)";;
-      124) VERDICT="CRASH"; DETAIL="timeout after ${RUN_TIMEOUT}s";;
+      124) VERDICT="CRASH"; DETAIL="$CUR_TIMEOUT_NOTE";;
       126|127) VERDICT="CRASH"; DETAIL="harness error (exit $rc)";;
       *) VERDICT="CRASH"; DETAIL="exit $rc";;
     esac
@@ -223,6 +253,11 @@ scenario() {
 }
 
 echo "########## T03 concurrency / GC / serialization probe (JBR_HOME=$JBR_HOME, seed=$SEED) ##########"
+if [ "$RUN_TIMEOUT_EXPLICIT" -eq 1 ]; then
+  echo "TIMEOUT POLICY: RUN_TIMEOUT=${RUN_TIMEOUT}s for every scenario (explicit override; gc-storm watchdog is derived as $(( GC_STORM_BUDGET_MS / 1000 + GC_STORM_HEADROOM_S ))s when unset)"
+else
+  echo "TIMEOUT POLICY: default ${RUN_TIMEOUT}s; gc-storm $(derived_timeout gc-storm)s (derived: budget $(( GC_STORM_BUDGET_MS / 1000 ))s + ${GC_STORM_HEADROOM_S}s headroom for the non-interruptible single round)"
+fi
 
 run_all() {
   scenario rw-hotswap         pass   yes
@@ -299,7 +334,7 @@ printf '%-22s %-7s %-46s%s\n' SCENARIO VERDICT DETAIL CONTROLS
 for row in "${ROWS[@]}"; do echo "$row"; done
 
 echo "########## summary ##########"
-echo "pass=$PASS reject=$REJECT hazard=$HAZARD upstream=$UPSTREAM fail=$FAIL crash=$CRASH control_bad=$CONTROL_BAD seed=$SEED"
+echo "pass=$PASS reject=$REJECT hazard=$HAZARD upstream=$UPSTREAM fail=$FAIL crash=$CRASH control_bad=$CONTROL_BAD seed=$SEED gc_storm_watchdog=$(derived_timeout gc-storm)s budget=$(( GC_STORM_BUDGET_MS / 1000 ))s"
 
 if [ "$FAIL" -ne 0 ] || [ "$CRASH" -ne 0 ] || [ "$CONTROL_BAD" -ne 0 ]; then
   echo "CONCURRENCY PROBE FAILED (see $LOG)"

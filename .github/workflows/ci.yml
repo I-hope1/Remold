@@ -6,10 +6,13 @@ on:
     paths-ignore:
       - 'docs/**'
       - '**/*.md'
-  # 显式列类型（与默认一致）：只有 opened/synchronize/reopened 会让 PR 跑常规 CI，
-  # `labeled` 只用于手动给 PR 加保险触发对抗探针（见 job adversarial 的 if）。
+  # 显式列类型：`labeled` **必须列出**。job 级 `if: github.event.label.name == 'ci:adversarial'`
+  # 只有在 workflow 级 types 含 `labeled` 时才有事件可判——此前这个列表没有 `labeled`，
+  # 于是「给 PR 打 ci:adversarial 标签解锁对抗探针」这条通道从未触发过（见
+  # docs/testing/ci-merge-gate.md §4 的复盘）。加 label 只多跑 build-native + adversarial：
+  # 常规矩阵 job 的 `if` 都带 "label 名为空" 的前置判定，concurrency 也把 labeled run 单独分组。
   pull_request:
-    types: [ opened, synchronize, reopened ]
+    types: [ opened, synchronize, reopened, labeled ]
   # nightly：对抗探针（含 1000 轮 soak + 3 运行时矩阵）。常规 CI 在 schedule 上被 if 门控掉。
   schedule:
     - cron: '0 18 * * *'
@@ -21,8 +24,13 @@ on:
         default: false
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # 两类 run 分组，避免"打个标签就把在跑的常规矩阵取消重跑"：
+  #   • 常规 run（opened/synchronize/reopened/push/dispatch/schedule）：组名带事件名，新 run 取消旧 run
+  #     ——保留"新提交取消旧 run"的既有语义；
+  #   • labeled run（打 ci:adversarial 标签）：组名带 label 名、且 **不** cancel-in-progress，
+  #     因为它的目的只是补跑对抗探针，不该影响别人的常规 run（见 docs/testing/ci-merge-gate.md §4）。
+  group: ci-${{ github.ref }}-${{ github.event.label.name || github.event_name }}
+  cancel-in-progress: ${{ github.event.label.name == '' }}
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -30,7 +38,11 @@ env:
 
 jobs:
   test:
-    if: github.event_name != 'schedule'
+    # 常规 job 只在「非 schedule、且本次 run 不是打标签触发的」时跑：给 PR 打 ci:adversarial 的
+    # 那次 run 只跑 build-native + adversarial（对抗探针），不重跑五腿矩阵。
+    if: >-
+      github.event_name != 'schedule'
+      && (github.event.label.name == '' || github.event_name != 'pull_request')
     name: Test Matrix (javac 8/11/17/21/25)
     # 测试也会加载 core/libs 下的原生库（tests/build.gradle detectNativeLib）；
     # 与 build-native 同步，保证"测的库"就是"打包进发布物的库"。
@@ -90,7 +102,11 @@ jobs:
           if-no-files-found: ignore
 
   test-dcevm:
-    if: github.event_name != 'schedule'
+    # 常规 job 只在「非 schedule、且本次 run 不是打标签触发的」时跑：给 PR 打 ci:adversarial 的
+    # 那次 run 只跑 build-native + adversarial（对抗探针），不重跑五腿矩阵。
+    if: >-
+      github.event_name != 'schedule'
+      && (github.event.label.name == '' || github.event_name != 'pull_request')
     name: Test on DCEVM (JBR 21)
     needs: build-native
     runs-on: ubuntu-24.04
@@ -148,6 +164,9 @@ jobs:
     # 重新编译：重编意味着每个矩阵腿都要从 ziglang.org 现拉一遍 zig 工具链，实测两腿分别卡在下载上
     # 808s / 773s（compiling 本身只要 0.2s），而 build-native 有工具链+编译缓存、6 个目标并行只要 ~106s。
     needs: build-native
+    # 与其它常规 job 同口径：打 ci:adversarial 标签的那次 run 不重跑本矩阵。
+    if: >-
+      github.event.label.name == '' || github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -284,7 +303,8 @@ jobs:
     #   • schedule（nightly，含 1000 轮 soak 档）
     #   • workflow_dispatch（手动；full_soak 输入控制 1000 轮档）
     #   • pull_request labeled 且 label 名恰为 ci:adversarial
-    # 日常 PR（opened/synchronize/reopened）与 push 不进本 job：触发类型里根本没有 labeled。
+    # 日常 PR（opened/synchronize/reopened）与 push 不进本 job：只有 label 名恰为 ci:adversarial
+    # 的 `labeled` 事件才满足下面的 if（workflow 级 types 已含 labeled，这条通道才真的会派发）。
     # needs: build-native 必须留在同一文件内：探针会 :core:shadowJar，原生库从同一次运行的 artifact 取，
     # 否则就会测到仓库里上次提交的旧二进制（跨文件 needs 不成立，所以本 job 放在 ci.yml）。
     needs: build-native
@@ -404,8 +424,100 @@ jobs:
             tests/adversarial/*/build/logs
           if-no-files-found: ignore
 
+  core-pr-adversarial-gate:
+    name: Core PR Adversarial Gate (core/** needs a real probe run)
+    # 判什么：本 PR 改了 core/**，就必须存在「对抗探针真的跑过且成功」这个事实，否则拒绝合并。
+    # 判定伪代码（三步，全部落在退出码上）：
+    #   core_changed = git diff --name-only base...head | grep -q '^core/'
+    #   if core_changed is false:                 pass  ("no core/** change; adversarial gate not required")
+    #   if needs.adversarial.result != success:   fail  (skipped / cancelled / failure 一律拒)
+    #
+    # 为什么必须 `if: always()`：`adversarial` 的默认条件是 schedule / dispatch / ci:adversarial label，
+    # 日常 PR 上它是 skipped。本 job 要在那种情况下**仍然运行**并把 skipped 判成 fail；若写成
+    # `if: success()`，本 job 自己也会 skipped，而 GitHub 上"必需检查 skipped"不等于失败，与 C7 相反。
+    # 为什么不用 workflow 级 `paths:`：命中不到就整个 run 不产生，必需检查会永远停在
+    # "Expected — Waiting for status to be reported"（不产生 run 的静默状态），比明确失败更难排查；
+    # 判定必须发生在 job 内部。同理本 job 的步骤里没有任何 `if:`,避免出现"跳过即放行"。
+    needs: [ adversarial ]
+    if: >-
+      always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # base 与 head 两个提交都要在本地才能算"本 PR 改了哪些文件"；默认 depth=1 只有合并提交。
+          fetch-depth: 0
+
+      - name: Detect core/** changes in this PR
+        id: scope
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -uo pipefail
+          if [ -z "${PR_BASE_SHA:-}" ] || [ -z "${PR_HEAD_SHA:-}" ]; then
+            echo "::error::cannot resolve the PR base/head SHAs; failing closed instead of guessing"
+            exit 1
+          fi
+          # fork PR 的 head 提交不一定在 base 仓库的 refs 里：best-effort 拉一次，失败就交给下面的
+          # diff 判定（diff 失败即 fail-closed）。
+          git fetch --no-tags --quiet origin "$PR_BASE_SHA" "$PR_HEAD_SHA" 2>/dev/null || true
+          # 三点 = 以 merge-base 为基线：只算本 PR 自己引入的改动，不把 base 分支的后续提交算进来。
+          if ! changed="$(git diff --name-only "$PR_BASE_SHA...$PR_HEAD_SHA")"; then
+            echo "::error::git diff $PR_BASE_SHA...$PR_HEAD_SHA failed; failing closed (an unreadable diff is not 'no core change')"
+            exit 1
+          fi
+          core_changed=false
+          if printf '%s\n' "$changed" | grep -qE '^core/'; then
+            core_changed=true
+          fi
+          {
+            echo "core_changed=$core_changed"
+            echo "changed_files=$(printf '%s\n' "$changed" | grep -c . || true)"
+          } >> "$GITHUB_OUTPUT"
+          echo "core/** changed: $core_changed"
+          printf '%s\n' "$changed" | grep -E '^core/' || true
+
+      - name: Gate verdict
+        id: verdict
+        env:
+          CORE_CHANGED: ${{ steps.scope.outputs.core_changed }}
+          ADVERSARIAL_RESULT: ${{ needs.adversarial.result }}
+        run: |
+          set -uo pipefail
+          core_changed="${CORE_CHANGED:-unknown}"
+          adversarial_result="${ADVERSARIAL_RESULT:-unknown}"
+          echo "core/** changed = $core_changed ; adversarial job result = $adversarial_result"
+          # 只有确凿的 false 才放行：取不到判定结果（空值 / unknown）按"改了 core"处理，fail-closed。
+          case "$core_changed" in
+            false)
+              echo "no core/** change; adversarial gate not required"
+              exit 0
+              ;;
+            true) ;;
+            *)
+              echo "::error::could not determine whether this PR changes core/** (got '$core_changed'); failing closed"
+              exit 1
+              ;;
+          esac
+          if [ "$adversarial_result" = "success" ]; then
+            echo "PASS: core/** changed and the adversarial probes really ran and succeeded"
+            exit 0
+          fi
+          if [ "$adversarial_result" = "skipped" ]; then
+            echo "::error::core/** changed but the adversarial job did not run (result=skipped). A skipped probe run is not evidence: add the 'ci:adversarial' label to this PR so the probes really execute (that run only re-runs build-native + adversarial). If build-native or an upstream dependency failed, fix that first."
+            exit 1
+          fi
+          echo "::error::core/** changed and the adversarial job did not succeed (result=$adversarial_result). skipped / cancelled / failure are all rejected; make the probes run and pass."
+          exit 1
+
   build-jars:
-    if: github.event_name != 'schedule'
+    # 常规 job 只在「非 schedule、且本次 run 不是打标签触发的」时跑：给 PR 打 ci:adversarial 的
+    # 那次 run 只跑 build-native + adversarial（对抗探针），不重跑五腿矩阵。
+    if: >-
+      github.event_name != 'schedule'
+      && (github.event.label.name == '' || github.event_name != 'pull_request')
     name: Build Distributable Jars
     # 必须等 build-native：jar 里打包的是 core/libs 下的原生库，若并行执行，
     # 打包的会是仓库里上次提交的旧二进制，CI 产物验证不到本分支的 tool.cpp 改动。
@@ -507,7 +619,11 @@ jobs:
           retention-days: 14
 
   verify-macos:
-    if: github.event_name != 'schedule'
+    # 常规 job 只在「非 schedule、且本次 run 不是打标签触发的」时跑：给 PR 打 ci:adversarial 的
+    # 那次 run 只跑 build-native + adversarial（对抗探针），不重跑五腿矩阵。
+    if: >-
+      github.event_name != 'schedule'
+      && (github.event.label.name == '' || github.event_name != 'pull_request')
     name: Verify Native Libraries (macOS arm64 & Rosetta x64)
     needs: build-native
     runs-on: macos-latest
@@ -593,7 +709,11 @@ jobs:
           python3 scripts/verify-native-junit.py
 
   verify-windows:
-    if: github.event_name != 'schedule'
+    # 常规 job 只在「非 schedule、且本次 run 不是打标签触发的」时跑：给 PR 打 ci:adversarial 的
+    # 那次 run 只跑 build-native + adversarial（对抗探针），不重跑五腿矩阵。
+    if: >-
+      github.event_name != 'schedule'
+      && (github.event.label.name == '' || github.event_name != 'pull_request')
     name: Verify Native Library (Windows x64)
     needs: build-native
     runs-on: windows-latest

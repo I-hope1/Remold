@@ -9,7 +9,7 @@
 
 **输入**：用户给出的七方向攻击清单（IF/LA 各 10 条、两阶段事务 10 条 + 1 条核心判据、Mixin 10 条 + 3 条不变量、
 物理布局/缓存 10 条、Enum/静态/JIT 7 条、真实环境 11 条，合计 **72 行**；
-另加 1 行由本仓自查补登的缺口（`IF-X11`：`PENDING` 弱键生命周期），故数据表为 **73 行**）。
+另加 2 行由本仓自查补登的缺口（`IF-X11`：`PENDING` 弱键生命周期；`PH-X08b`：序列化往返的缓解与支持范围），故数据表为 **74 行**）。行数不手算：以 `check.sh` 输出的 `rows=` / `declared=` 为准。
 
 **读了什么**（只读取证，未改任何被测代码）：
 
@@ -34,11 +34,11 @@
 **证据校验机制**：`plan.tsv` 每行的 `evidence` 列是 `PATH#Symbol`（`;` 分隔）。`check.sh` 逐行验证
 ① 状态∈五枚举；② 每个 PATH 在仓库内真实存在；③ `EXISTING` 行至少一个 Symbol，且该 Symbol 以
 `方法名(` 或整词形式出现在该载体里（防止截断名/凭空名蒙混）；④ 数据行数 = 表头 `# COUNT 74`。
-**本表通过**：`PLAN AUDIT OK`，`rows=73`。
+**本表通过**：`PLAN AUDIT OK`，实测 `rows=74 declared=74`、`EXISTING=23 MISSING=16 NEEDS_REAL_JBR=2 PARTIAL=33 UNVERIFIED=0`（读数原样取自 `bash tests/adversarial/plan-audit/check.sh` 的输出，不手算；换版本重跑后同步改这一行）。
 
-## 2. 七方向大表（73 行）
+## 2. 七方向大表（74 行）
 
-计数：`EXISTING=21`、`PARTIAL=35`、`MISSING=16`、`NEEDS_REAL_JBR=2`、`UNVERIFIED=0`（合计 74 行，与 `plan.tsv` 的 `# COUNT 74` 同口径；数字取自 `check.sh` 的实测输出，不手算）。
+计数：`EXISTING=23`、`PARTIAL=33`、`MISSING=16`、`NEEDS_REAL_JBR=2`、`UNVERIFIED=0`（合计 74 行，与 `plan.tsv` 的 `# COUNT 74` 同口径；数字取自 `check.sh` 的实测输出，不手算）。
 
 > `env` 列：`stock`＝标准 HotSpot 即可；`JBR`＝需要增强重定义运行时；`real`＝需要真实游戏/服务端。
 > 一行同时有 stock 与 JBR 证据时以缺口所需环境为准。
@@ -58,8 +58,8 @@
 | IF-X10 | 同字段多线程竞争 CAS（条件写不得覆盖新值） | **PARTIAL** | `UpdateRefConcurrencyTest.java#testCompositeActionConcurrency`<br>`InitFixBatchLoopTest.java#batchConditionalExpectedWritesAndRecordsReplayStats` | 有并发容器与条件写计数断言；缺少“两个线程同时按旧初值 CAS 打同一字段，只有一个成功、另一个跳过”的终局；红图谱 m05 显示 PENDING 弱键本身无测试（docs/testing/01-mutation-red-map.md）。**该终局的最小夹具载体由 ICAS 批次并行建立**（`tests/adversarial/initfix-cas/`），合流后改判并回填路径 | JBR |
 | IF-X11 | `PENDING` 弱键的生命周期（不变量 2：`synchronizedMap(WeakHashMap<Class<?>, PendingPatch>)`，值不得持 `Class<?>` 强引用，5 分钟 TTL 清扫） | **MISSING** | `docs/testing/01-mutation-red-map.md#m05` | 红图谱 m05 把 `PENDING` 的 `WeakHashMap` 改成 `IdentityHashMap` 后 **survived**：全仓没有任何 JUnit 断言检查"弱键契约"（没有弱引用/GC 断言，`BatchHotpathOptimizationTest` 只断言"没有 pending 时不探测"），`PendingPatch` 是否反向持 `Class<?>` 也没有字节码/字段层面的断言。本行**只登记缺口，不代表已消除**：本轮不新增载体、不改 `core/`；最小的可验证形态是"登记一条 pending → 丢掉所有强引用 → 显式 full GC → 弱表条目消失"，外加"`PendingPatch` 的字段表里不出现 `java.lang.Class` 类型"。载体建立后改判并回填路径 | stock |
 | LA-X01 | 100 个相似 Lambda 中间插入一个：旧 callsite 不得错绑 | **EXISTING** | `LambdaAlignTortureTest.java#appendingLambdaShiftsEveryOldSlot`<br>`LambdaAlignTortureTest.java#multiRoundInsertionKeepsEveryOldSlot` | 插入位移 + 多轮插入后每个旧槽位仍绑旧体的断言；规模为夹具生成而非字面 100 | stock |
-| LA-X02 | 100 个相似匿名类重排 | **PARTIAL** | `AnonClassReproJUnitTest.java#s02_swapPositions`<br>`AnonClassAmbiguityTest.java#renumberingDoesNotChangeContentHash` | 有 2 元重排与内容哈希稳定性；百级规模与“重排后宿主 group 仍完整”无断言 | JBR |
-| LA-X03 | 同形 N 对 N 歧义（多个结构相同候选） | **PARTIAL** | `AnonLayoutGateAmbiguityTest.java#layoutGateMustNotTurnTwoToOneAmbiguityIntoAFakeBiUniquePair`<br>`LambdaAlignTortureTest.java#consumerDistinguishesSameShapeLambdasInOneMethod` | 歧义必须放行而不是伪造双射这条有断言；但 N>2 的同形歧义与“歧义时整族拒绝”的终局缺失 | JBR |
+| LA-X02 | 100 个相似匿名类重排 | **EXISTING** | `anon-bulk/run.sh#bulk-reorder-t1`<br>`anon-bulk/run.sh#bulk-reorder-modified`<br>`anon-bulk/run.sh#bulk-edit-distinct` | 真实 javac 生成 100 个匿名类 + 真实 JBR 增强重定义；终局 Oracle 是逐个旧存活实例调用**自己的业务方法**报回自己身份（不用类名/映射计数/日志），8 场景 × 3 固定种子 = 24 行、错误映射 0，删除/前插/三轮连排均不串位；变异 M1（注入静默错配）与 M2（跳过重定义）均被击杀。缺口：实例方法、捕获外部状态、嵌套匿名、接口/枚举宿主、Kotlin 匿名对象未覆盖 | JBR |
+| LA-X03 | 同形 N 对 N 歧义（多个结构相同候选） | **EXISTING** | `anon-ambiguity/run.sh#analysis`<br>`anon-ambiguity/run.sh#commit`<br>`anon-ambiguity/run.sh#live`<br>`anon-ambiguity/run.sh#naive-ordinal` | 真实 javac 造出 3 个**全证据面不可区分**的候选（`distinct_shapes=1 of 3`、`distinct_hashes=3 of 3`），三层分开判：分析层严格模式拒绝整组并点名“缺唯一证据”、提交层三旧类全成孤儿且新类推到新编号、实例层零次重定义且旧实例跑旧版本；两组对照证明不误拒唯一证据组（2/2 正确配对），`naive-ordinal` 伪双射变异只红一条（`kept=0/3`）⇒“静默对调旧实例实现”这一风险经实测存在。缺口：`LayoutGate` 布局判定、深度 >1 级联树未覆盖 | JBR |
 | LA-X04 | 捕获变量类型变更 | **PARTIAL** | `FieldDescriptorMaskTest.java#primitiveTypeChangeStillDistinguished`<br>`LambdaBridgeAlignTest.java#droppingACaptureBuildsABridgeOntoTheNewBody` | 字段描述符层的类型变更区分有断言；Lambda 捕获变量类型变更后的对齐/桥接无专门用例 | JBR |
 | LA-X05 | 捕获数量变更 | **EXISTING** | `LambdaBridgeAlignTest.java#droppingACaptureBuildsABridgeOntoTheNewBody`<br>`CellLambdaBatchAlignTest.java#earlierClassInBatchKeepsItsAuthoritativeMapping` | 捕获减少会桥接到新体；“每类各自权威映射不被借用”也有断言 | JBR |
 | LA-X06 | 局部类内嵌匿名类连续位移 | **PARTIAL** | `HostAnchorTest.java#nestedLambdaLeafDisambiguation`<br>`AnonRenamePropagationTest.java#aRenumberedClassMustBeInjectedNotLazyLoaded` | 嵌套叶节点消歧与重编号注入有断言；连续多轮位移下的组完整性无用例 | JBR |
@@ -165,9 +165,13 @@
    另：Stage C 失败后的状态叫 **Stage-A-consistent**（A 阶段新结构 + B 阶段字段补丁已生效），
    **不是**"回滚到 V1"。
 2. **匿名类错误对齐（`LA-X02`/`LA-X03`）**
-   夹具：同一宿主方法内 100 个结构相同的匿名类，V2 在中间插入一个，再用 `-Dremold...debug` 打开槽位读数。
-   判据落在**行为**：每个旧实例的 `run()` 返回其 V1 生成序号（每个匿名类体里塞一个常量），错对齐必然出现序号串号。
-   百级重排 + 同形歧义各跑一次，歧义组必须整族拒绝而不是"猜一个"。
+   载体：`tests/adversarial/anon-bulk`（百级重排，8 场景 × 3 固定种子）与 `tests/adversarial/anon-ambiguity`
+   （同形 N 对 N 歧义，分析/提交/实例三层分开判）。夹具由**真实 javac** 编译生成：同一宿主方法内 100 个结构
+   相同的匿名类，V2 重排声明顺序、并按需改子集方法体 / 前插 / 删除。
+   判据落在**行为**：每个在热更前就存在的实例调用**自己的业务方法**（`Probe.tag()` / `kind()`）报回自己身份，
+   期望值只从生成源码推导，**不从 `renameMap` / `AlignmentStats` / 日志推导**——把对齐器的决定当期望值会让
+   任意映射自我证明。歧义组必须整族拒绝而不是"猜一个"；"改体 + 重排"里不可证的部分只能成为孤儿，
+   旧实例继续跑旧体，这对实例而言等于热更不生效（残余风险见 [`docs/status.md`](../status.md) 风险 37）。
 3. **JBR 槽位污染（`PH-X03`/`PH-X01`）**
    夹具：父类 V1 无字段 → V2 加 `long`，子类与父类有同名字段；热更后分别读子类实例的父/子字段。
    判据：读到的是**父类新槽位**且子类字段未被覆盖；配合 `docs/runtime/05` 记录的 JBR 行为做正交对照（Plain JBR 消融一次，证明差异来自 enhanced 路径）。

@@ -13,12 +13,17 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 ROOT="$(cd ../../.. && pwd)"
-# JDK resolution (portable): REJECT_JDK, then JDK21_HOME / JDK25_HOME / JAVA_HOME, then javac on PATH.
-# The committed corpus is a byte-for-byte function of the fixture .class files, so the check gate must use
-# a JDK 21+ javac; when none is available the caller (Gradle task rejectCorpusJvm) skips with a reason.
+# JDK resolution (portable): REJECT_JDK, then JDK21_HOME / JAVA_HOME_21_X64 (setup-java convention),
+# then JDK25_HOME / JAVA_HOME, then javac on PATH. The committed corpus is a byte-for-byte function of the
+# fixture .class files, so the check gate must use a JDK 21+ javac; when none is available the caller
+# (Gradle task rejectCorpusJvm) skips with a reason.
+#
+# The same JDK also runs the corpus children. Pinning matters: three entries (B04 max_stack, C04 bad bootstrap
+# index, E01 wrong return type) behave differently on a JDK 25 child (measured on a GitHub runner), so the corpus
+# is calibrated and must be judged on JDK 21; other runtimes are recorded as findings, never as verdicts.
 resolve_jdk21() {
   local candidate version
-  for candidate in "${REJECT_JDK:-}" "${JDK21_HOME:-}" "${JDK25_HOME:-}" "${JAVA_HOME:-}"; do
+  for candidate in "${REJECT_JDK:-}" "${JDK21_HOME:-}" "${JAVA_HOME_21_X64:-}" "${JDK25_HOME:-}" "${JAVA_HOME:-}"; do
     [ -n "$candidate" ] || continue
     [ -x "$candidate/bin/javac" ] || continue
     version=$("$candidate/bin/javac" -version 2>&1 | sed -n 's/^javac \([0-9][0-9]*\).*/\1/p')

@@ -19,12 +19,17 @@ set -uo pipefail
 cd "$(dirname "$0")"
 
 ROOT="$(cd ../../.. && pwd)"
-# JDK resolution (portable): REJECT_JDK, then JDK21_HOME / JDK25_HOME / JAVA_HOME, then javac on PATH.
-# The committed corpus is a byte-for-byte function of the fixture .class files, so the check gate must use
-# a JDK 21+ javac; when none is available the caller (Gradle task rejectCorpusJvm) skips with a reason.
+# JDK resolution (portable): REJECT_JDK, then JDK21_HOME / JAVA_HOME_21_X64 (setup-java convention),
+# then JDK25_HOME / JAVA_HOME, then javac on PATH. The committed corpus is a byte-for-byte function of the
+# fixture .class files, so the check gate must use a JDK 21+ javac; when none is available the caller
+# (Gradle task rejectCorpusJvm) skips with a reason.
+#
+# The same JDK also runs the corpus children. Pinning matters: three entries (B04 max_stack, C04 bad bootstrap
+# index, E01 wrong return type) behave differently on a JDK 25 child (measured on a GitHub runner), so the corpus
+# is calibrated and must be judged on JDK 21; other runtimes are recorded as findings, never as verdicts.
 resolve_jdk21() {
   local candidate version
-  for candidate in "${REJECT_JDK:-}" "${JDK21_HOME:-}" "${JDK25_HOME:-}" "${JAVA_HOME:-}"; do
+  for candidate in "${REJECT_JDK:-}" "${JDK21_HOME:-}" "${JAVA_HOME_21_X64:-}" "${JDK25_HOME:-}" "${JAVA_HOME:-}"; do
     [ -n "$candidate" ] || continue
     [ -x "$candidate/bin/javac" ] || continue
     version=$("$candidate/bin/javac" -version 2>&1 | sed -n 's/^javac \([0-9][0-9]*\).*/\1/p')
@@ -42,6 +47,10 @@ JDK="$(resolve_jdk21)" || {
   echo "no JDK 21+ javac found (set REJECT_JDK; the corpus bytes are tied to the javac version)" >&2
   exit 1
 }
+# Name the runtime the corpus will be judged on: "judged on JDK 25" and "judged on JDK 21" are not the same
+# claim, and a silent upgrade changes three entries (see the header note).
+JDK_VERSION="$("$JDK/bin/java" -version 2>&1 | sed -n 's/^.*version "\([^"]*\)".*/\1/p')"
+echo "corpus runtime JDK=$JDK ($JDK_VERSION)"
 JBR21="${JBR_HOME:-/opt/idea/jbr}"
 JBR25="${JBR25_HOME:-/home/ubuntu/deopt-study/jbr/ext25}"
 AGENT="${REJECT_AGENT_JAR:-$ROOT/core/build/libs/remold-agent.jar}"

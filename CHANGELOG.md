@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **改 `core/**` 的 PR 现在会被门禁挡住，直到对抗探针真的跑过**：新增 job `core-pr-adversarial-gate`——PR 改到
+  `core/**`（含 `core/testseam/**`）而对抗探针结果为 skipped / cancelled / failure / 未知，一律判失败；未改 core 直接放行。
+  顺带修掉一个死通道：`pull_request.types` 缺 `labeled`，导致「打 `ci:adversarial` 触发对抗探针」从未生效；已补上，并把
+  副作用收窄为「labeled 事件只多跑 build-native + adversarial」，不会重跑五腿矩阵、也不会取消正在跑的 run。
+- **InitFix 并发写入的两条终局补上了**：新增 `tests/adversarial/initfix-heap`（8/32 线程在 Stage A → 堆扫描 → Stage B →
+  Stage C 窗口持续建实例，按四阶段归属校验，已承诺实例零漏修）与 `tests/adversarial/initfix-cas`（走真实条件写路径，
+  两竞争者同旧值只允许一个成功、失败者不得覆盖、业务先写不被补丁覆盖）。
 - **Stage C 故障注入曾是生产可达的（PR #103 审查阻断项）**：`TwoPhaseCoordinator` 会在默认关闭的缝上再读
   `-Dremold.test.stageCInjectedFailure`，用 TCCL/系统加载器 `Class.forName` 任意类并反射调
   `redefine(ClassDefinition[])`，返回 `true` 即视为"已处理"——于是真实 `Instrumentation.redefineClasses`

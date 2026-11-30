@@ -128,6 +128,20 @@ public final class StageCSeam {
 		RemoldAgent.swapInstrumentationForTest(proxy);
 	}
 
+	/**
+	 * Whether the product blacklisted a class after catching a JVM-level throwable ({@code InternalError} /
+	 * {@code VerifyError}) from a real redefinition. Only that code path can set it, so it is evidence that the JVM
+	 * itself refused the bytes - not a proxy for "the round looked fine".
+	 */
+	public static boolean vmPoisoned(String dotClassName) {
+		return RemoldAgent.isVmRedefinitionPoisoned(dotClassName);
+	}
+
+	/** Whether the most recent redefinition ended in a JVM-level failure. */
+	public static boolean lastVmLevelFailure() {
+		return RemoldAgent.lastRedefineFailedAtVmLevel();
+	}
+
 	/** Number of {@code redefineClasses} calls the JVM actually received since the recorder was installed. */
 	public static int realRedefineCalls() {
 		return Recorder.CALLS.get();

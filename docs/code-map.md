@@ -28,6 +28,7 @@
 | `Object.toString` 例外 | `InitFixSafetyGate.allowedStringCoercion`（`InitFix` 保留反射转发口）、`isInertProducer`、`isIntermediateObjectToString`（`effectReason` 在白名单之后、黑名单之前调用） |
 | 哈希语义门控 | `HashSemantics`（`core/src/remold/ref/`，本类内调用图扫 `hashCode`/`equals`/`compareTo` 及其可达方法是否读新增实例字段，只告警不拒绝） |
 | `@HotswapInit` 设计契约 | `docs/initfix/09-hotswapinit-design.md`（T4 逃生口契约） |
+| Custom Migration 设计契约 | `docs/initfix/15-custom-migration-design.md`（显式业务迁移路线图规格：Tier 1/2/3、`OldStateSnapshot → MigrationFunction → MigrationResult`、`MigrationFunctionOracle`） |
 | 注解与过滤 | `remold.annotation.RemoldReinit`、`ClassDiffUtil.isInternalMarkerField` |
 
 ## 2. 两阶段 Redefine、JVMTI 堆扫描与布局门控

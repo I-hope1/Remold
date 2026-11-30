@@ -100,6 +100,16 @@ public final class ConcurrencyProbe {
      */
     private static final long GC_STORM_BUDGET_MS = Long.getLong("cg.gcStormBudgetMs", 60_000L);
     private static final int GC_STORM_MAX_ROUNDS = Integer.getInteger("cg.gcStormMaxRounds", 60);
+    /**
+     * Headroom added to the storm deadline inside the child. It mirrors the harness' {@code GC_STORM_HEADROOM_S}:
+     * the harness watchdog is budget + headroom, so the storm must stop before that on its own.
+     */
+    private static final long GC_STORM_HEADROOM_S = Long.getLong("cg.gcStormHeadroomS", 240L);
+    /**
+     * Control-experiment hook: sleep for this many milliseconds inside the {@code no-trigger} path. It exists so
+     * the harness timeout path (thread dump + CRASH verdict) can be exercised on purpose; 0 in every real run.
+     */
+    private static final long STALL_MS = Long.getLong("cg.stallMs", 0L);
 
     private ConcurrencyProbe() {
     }
@@ -773,22 +783,44 @@ public final class ConcurrencyProbe {
             return;
         }
 
-        stop = false;
-        threadError.set(null);
+        // The no-trigger control's whole claim is "without the round the terminal predicate stays false", and
+        // nothing about it needs GC pressure. Starting four System.gc() threads here is what made the control
+        // non-terminating on a loaded runner: the storm loops until `stop`, and `stop` is only set after the
+        // (skipped) round - so on a runner where the explicit GC storm pins the VM the control could sit there
+        // until the harness watchdog killed it and the summary read `no-trigger=CRASH`. Keep the control short
+        // and deterministic; the storm belongs to the main scenario, which bounds it (see the deadline below).
         List<Thread> storm = new ArrayList<>();
-        int stormers = 4;
-        for (int i = 0; i < stormers; i++) {
-            Thread t = thread("cg-gc-storm-" + i, () -> {
-                while (!stop) {
-                    System.gc();
-                }
-            });
-            storm.add(t);
+        if (!noTrigger()) {
+            stop = false;
+            threadError.set(null);
+            int stormers = 4;
+            long stormBudget = TimeUnit.MILLISECONDS.toNanos(GC_STORM_BUDGET_MS
+                + TimeUnit.SECONDS.toMillis(GC_STORM_HEADROOM_S));
+            final long deadline = System.nanoTime() + stormBudget;
+            for (int i = 0; i < stormers; i++) {
+                Thread t = thread("cg-gc-storm-" + i, () -> {
+                    // Bounded as well as flag-driven: if `stop` is never published (or a `System.gc()` call
+                    // returns very late) the storm still ends on its own instead of outliving the watchdog.
+                    while (!stop && System.nanoTime() < deadline) {
+                        System.gc();
+                    }
+                });
+                storm.add(t);
+            }
+            for (Thread t : storm) {
+                t.start();
+            }
+            sleepMs(20 + (int) (seed % 30));
         }
-        for (Thread t : storm) {
-            t.start();
+        out("storm.bounded", !noTrigger());
+        out("stall.ms", STALL_MS);
+        if (STALL_MS > 0) {
+            // Control experiment only (never set in CI): make this control take longer than the watchdog so the
+            // harness has to show bounded termination, a thread dump and a CRASH verdict rather than a hang.
+            out("stall.begin", "ms=" + STALL_MS);
+            sleepMs(STALL_MS);
+            out("stall.end", "ok");
         }
-        sleepMs(20 + (int) (seed % 30));
 
         int rawErrors = 0;
         int rawOk = 0;

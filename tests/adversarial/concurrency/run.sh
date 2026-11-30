@@ -104,6 +104,7 @@ JVM=(
   -XX:ErrorFile="$B/logs/hs_err_%p.log"
   -Dcg.seed="$SEED"
   -Dcg.gcStormBudgetMs="$GC_STORM_BUDGET_MS"
+  -Dcg.stallMs="${CG_STALL_MS:-0}"
   -Dfile.encoding=UTF-8
 )
 
@@ -129,6 +130,64 @@ hs_err_count() {
   compgen -G "$B/logs/hs_err_*.log" >/dev/null && ls "$B"/logs/hs_err_*.log 2>/dev/null | wc -l | tr -d ' ' || echo 0
 }
 
+# thread_dump <pid> <log> -> append a thread dump of the child to its scenario log and echo a one-word category
+#
+# Why: a bare `timeout` leaves nothing behind. When the watchdog fires we need to know whether the child sat in a
+# VM-level redefine (a real hang inside the product) or in the probe's own wait for a signal that never comes
+# (a harness bug). The dump goes into the same file CI uploads, and the category ends up in the summary row as
+# attribution=<...>. This never changes the verdict: a timeout stays CRASH.
+thread_dump() {
+  local pid="$1" log="$2" jcmd="$JBR_HOME/bin/jcmd$EXE"
+  {
+    echo "########## THREAD DUMP (watchdog fired; child pid $pid) ##########"
+    echo "timestamp: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } >> "$log"
+  local dumped=0
+  if [ -x "$jcmd" ]; then
+    if "$jcmd" "$pid" Thread.print >> "$log" 2>&1; then dumped=1; fi
+  fi
+  if [ "$dumped" -eq 0 ]; then
+    # kill -3 writes the same dump to the process' stdout/stderr, which is the scenario log itself.
+    kill -3 "$pid" 2>/dev/null || true
+    sleep 2
+  fi
+  cat_stall_attribution "$log"
+}
+
+# cat_stall_attribution <log> -> echoes one of vm-redefine / initfix-patch / probe-hotswap / probe-sleep / unknown
+cat_stall_attribution() {
+  local log="$1"
+  local main_block
+  # "main" thread section: everything after the line naming the main thread, up to the next blank line
+  main_block="$(awk '/^"main"/{flag=1} flag{print} /^$/{if(flag)exit}' "$log" 2>/dev/null)"
+  [ -n "$main_block" ] || main_block="$(cat "$log" 2>/dev/null)"
+  if printf '%s' "$main_block" | grep -qE 'redefineClasses|RedefineClasses|VM_RedefineClasses'; then
+    echo "vm-redefine"
+  elif printf '%s' "$main_block" | grep -qE 'InitFix|applyPatch|InstanceTracker'; then
+    echo "initfix-patch"
+  elif printf '%s' "$main_block" | grep -qE 'hotSwap|ConcurrencyProbe\.(gcStorm|concurrentTrigger|pauseProtocol)'; then
+    echo "probe-hotswap"
+  elif printf '%s' "$main_block" | grep -qE 'Thread\.sleep|Unsafe\.park|Object\.wait|\.join'; then
+    echo "probe-sleep"
+  else
+    echo "unknown"
+  fi
+}
+
+CUR_ATTRIBUTION="-"
+
+# wait_bounded <pid> <limit-seconds> -> 0 when the child exited by itself, 124 when the watchdog fired
+wait_bounded() {
+  local pid="$1" limit_s="$2" ticks=0
+  local max_ticks=$(( limit_s * 10 ))
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$ticks" -ge "$max_ticks" ]; then return 124; fi
+    sleep 0.1
+    ticks=$(( ticks + 1 ))
+  done
+  return 0
+}
+
 # run_one <scenario> <control> -> writes $B/logs/<scenario>-<control>.log, returns the harness exit code
 run_one() {
   local scenario="$1" control="$2"
@@ -136,8 +195,24 @@ run_one() {
   local limit
   limit="$(derived_timeout "$scenario")"
   CUR_TIMEOUT_NOTE="$(timeout_note "$scenario")"
-  timeout "$limit" "$JAVA" "${JVM[@]}" -cp "$CP" probe.ConcurrencyProbe "$scenario" "$control" "$B" > "$log" 2>&1
-  local rc=$?
+  CUR_ATTRIBUTION="-"
+  "$JAVA" "${JVM[@]}" -cp "$CP" probe.ConcurrencyProbe "$scenario" "$control" "$B" > "$log" 2>&1 &
+  local pid=$!
+  local rc
+  if wait_bounded "$pid" "$limit"; then
+    wait "$pid"
+    rc=$?
+  else
+    # Watchdog: capture the scene first, then kill. CRASH is the verdict - a timeout is never evidence.
+    CUR_ATTRIBUTION="$(thread_dump "$pid" "$log")"
+    kill -9 "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    rc=124
+    {
+      echo "########## WATCHDOG: child killed after ${limit}s ##########"
+      echo "OBS $scenario.$control.stalledIn = $CUR_ATTRIBUTION"
+    } >> "$log"
+  fi
   {
     echo "########## $scenario / $control (exit $rc) ##########"
     grep -E '^OBS ' "$log" || true
@@ -157,26 +232,35 @@ verdict_of() { # <expected: pass|reject> <rc> -> VERDICT / DETAIL
       else VERDICT="FAIL"; DETAIL="unexpected rejection"; fi ;;
     1)  VERDICT="FAIL"; DETAIL="assertion failed (exit 1)";;
     2)  VERDICT="CRASH"; DETAIL="harness usage error (exit 2)";;
-    124) VERDICT="CRASH"; DETAIL="$CUR_TIMEOUT_NOTE (possible deadlock)";;
+    124) VERDICT="CRASH"; DETAIL="$CUR_TIMEOUT_NOTE; stalled-in=$CUR_ATTRIBUTION (thread dump in the scenario log)";;
     126|127) VERDICT="CRASH"; DETAIL="harness error (exit $rc)";;
     *)  VERDICT="CRASH"; DETAIL="exit $rc";;
   esac
 }
 
-# check_controls <scenario> <has-irrelevant: yes|no> -> echoes control notes
+# check_controls <scenario> <has-irrelevant: yes|no>
+#
+# Sets CONTROL_NOTES (the panel cell) and CONTROL_BAD_DELTA (how many controls were bad). It must NOT echo its
+# result: the caller used to do `notes="$(check_controls ...)"`, and every `CONTROL_BAD=$((CONTROL_BAD+1))` then
+# ran inside the command-substitution subshell and was discarded - the summary reported control_bad=0 even for a
+# run whose own row said no-trigger=CRASH. A counter that cannot move is worse than no counter.
+CONTROL_NOTES=""
+CONTROL_BAD_DELTA=0
 check_controls() {
   local scenario="$1" with_irrelevant="$2" notes=""
   local hs_before hs_after rc
+  CONTROL_NOTES=""
+  CONTROL_BAD_DELTA=0
   hs_before="$(hs_err_count)"
   run_one "$scenario" no-trigger
   rc=$?
   hs_after="$(hs_err_count)"
   if [ "$rc" -eq 0 ]; then
     notes="$notes no-trigger=GREEN-BAD"
-    CONTROL_BAD=$((CONTROL_BAD + 1))
+    CONTROL_BAD_DELTA=$((CONTROL_BAD_DELTA + 1))
   elif [ "$rc" -eq 124 ] || [ "$hs_after" -gt "$hs_before" ]; then
     notes="$notes no-trigger=CRASH"
-    CONTROL_BAD=$((CONTROL_BAD + 1))
+    CONTROL_BAD_DELTA=$((CONTROL_BAD_DELTA + 1))
   else
     notes="$notes no-trigger=red(ok)"
   fi
@@ -187,15 +271,15 @@ check_controls() {
     hs_after="$(hs_err_count)"
     if [ "$rc" -ne 0 ]; then
       notes="$notes irrelevant=BAD(exit $rc)"
-      CONTROL_BAD=$((CONTROL_BAD + 1))
+      CONTROL_BAD_DELTA=$((CONTROL_BAD_DELTA + 1))
     elif [ "$hs_after" -gt "$hs_before" ]; then
       notes="$notes irrelevant=CRASH"
-      CONTROL_BAD=$((CONTROL_BAD + 1))
+      CONTROL_BAD_DELTA=$((CONTROL_BAD_DELTA + 1))
     else
       notes="$notes irrelevant=held(ok)"
     fi
   fi
-  echo "$notes"
+  CONTROL_NOTES="$notes"
 }
 
 # scenario <id> <expected> <has-irrelevant> <roles: e.g. "rw-hotswap reflection ...">
@@ -238,12 +322,14 @@ scenario() {
     FAIL)    FAIL=$((FAIL + 1));;
     CRASH)   CRASH=$((CRASH + 1));;
   esac
-  notes="$(check_controls "$id" "$irrelevant_ctl")"
+  check_controls "$id" "$irrelevant_ctl"
+  notes="$CONTROL_NOTES"
+  CONTROL_BAD=$((CONTROL_BAD + CONTROL_BAD_DELTA))
   if [ "$roles" = "pause" ]; then
     notes="$notes calib=$(grep -m1 'calibration.maxGapMs' "$B/logs/$id-main.log" | sed 's/.*= //')ms maxgap=$(grep -m1 'maxProgressGapMs' "$B/logs/$id-main.log" | sed 's/.*= //')ms"
   fi
   if [ "$roles" = "upstream-note" ]; then
-    notes="$notes rounds=$(obs "$id" main raw.rounds)/$(obs "$id" main raw.budgetMs)ms elapsed=$(obs "$id" main raw.elapsedMs)ms rawErrors=$(obs "$id" main raw.errors) attribution=$(obs "$id" main attribution | cut -c1-40)"
+    notes="$notes rounds=$(obs "$id" main raw.rounds)/$(obs "$id" main raw.budgetMs)ms elapsed=$(obs "$id" main raw.elapsedMs)ms rawErrors=$(obs "$id" main raw.errors) attribution=$(obs "$id" main attribution | cut -c1-40) stalledIn=$(obs "$id" main stalledIn)"
   fi
   if [ "$roles" = "trigger" ]; then
     notes="$notes peak=$(grep -m1 'peakConcurrentHotswaps' "$B/logs/$id-main.log" | sed 's/.*= //') reloads=$(grep -m1 'reloads ' "$B/logs/$id-main.log" | sed 's/.*= //')"

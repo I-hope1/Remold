@@ -46,6 +46,46 @@ REBUILD=1 bash run.sh           # 强制重建引擎+夹具+探针
 - 判定与退出码：`PASS`=0、`REJECT`=3（拒绝已确认）、`HAZARD`=5（见下）、`UPSTREAM`=4（归因上游，仅
   `gc-storm`）、`FAIL`=1；任一 `FAIL`/`CRASH`/对照坏掉 → `run.sh` 退出 1。
 
+### 超时留现场（看门狗触发时）
+
+`run.sh` 自己看孩子进程（不再用裸 `timeout`），到点先取现场再杀：
+
+1. `jcmd <pid> Thread.print`（不可用时退回 `kill -3`）把**完整线程栈**追加进该场景的日志
+   （`b/logs/<scenario>-<control>.log`），并写 `########## THREAD DUMP (watchdog fired ...) ##########` 横幅；
+2. 随后 `kill -9`，判定仍是 **`CRASH`**，DETAIL 追加 `stalled-in=<分类>`；
+3. 分类只看 `main` 线程栈顶：`vm-redefine`（卡在 `Instrumentation.redefineClasses` 里）、
+   `initfix-patch`、`probe-hotswap`（卡在探针自己的驱动/等待）、`probe-sleep`、`unknown`；同时把
+   `OBS <scenario>.<control>.stalledIn = <分类>` 落进日志，汇总行也会显示 `stalledIn=`。
+
+所以下次红的时候能一眼分开"VM 里卡住"与"探针在等一个永远不会来的信号"。
+`bash tests/adversarial/concurrency/timeout-control.sh` 是这条路径的**对照实验**（故意让子进程卡住 +
+`RUN_TIMEOUT=5`），断言：仍然 exit 1、行仍是 `no-trigger=CRASH`、`control_bad=1`、线程栈确实落盘。
+
+### `gc-storm` 的 `no-trigger` 控制组必须是确定性短路径
+
+历史故障（PR #106 连续两轮红）：`gc-storm` 的 `no-trigger` 控制组里**先起了 4 个 `while (!stop) System.gc()`
+的风暴线程**，而 `stop` 只在（被跳过的）热更之后才置位，于是控制组在 GC 风暴把 VM 拖住时会一直坐在那里，
+直到看门狗把它杀掉 → 汇总读作 `no-trigger=CRASH`。现在：
+
+- `no-trigger` 控制组**不起风暴、不进入裸重定义阶段**，只做"建实例 + 跳过触发 + 断言谓词为假"→
+  `red(ok)`，全程毫秒级（日志里 `OBS ...storm.bounded = false`、`raw.rounds = 0`）；
+- 主场景的风暴线程**同时受 `stop` 与截止时间约束**（预算 + `cg.gcStormHeadroomS`，与外壳看门狗的
+  派生口径一致），即使 `stop` 没被发布也不会活过看门狗；
+- `joinAll` 仍是 30s 有界并在超时后 `fail`（带栈）。
+
+### 汇总结论的计数器不能再被 subshell 吞掉
+
+`check_controls` 以前用 `echo` 回传结果，调用方 `notes="$(check_controls ...)"`，于是里面每一处
+`CONTROL_BAD=$((CONTROL_BAD+1))` 都发生在命令替换的子 shell 里、被丢弃 —— 实测过 `no-trigger=CRASH`
+却同时打印 `control_bad=0` 的自相矛盾行。现在 `check_controls` 只写全局 `CONTROL_NOTES` /
+`CONTROL_BAD_DELTA`，调用方负责累加；`timeout-control.sh` 断言 `control_bad=1` 守住这条。
+
+### CI artifact
+
+`.github/workflows/ci.yml` 的 `adversarial-logs` 现在同时收集各探针的日志目录：`build/logs`、
+**`b/logs`、`b/runs`**（concurrency）、`results/logs`、`results/criteria`，以及 `results/*.tsv`、
+`results/*.log`。此前只收 `build/logs`，而 concurrency 写的是 `b/`，等于这个场景从未上传过日志。
+
 ## 判定表（本机 2 核 aarch64 / JBR 21.0.8，seed=20261129 实测）
 
 | 场景 | 驱动 | 终局断言 | 判定 |

@@ -1963,6 +1963,9 @@ check.dependsOn "metadataDriftSinkProbe"
 check.dependsOn verifyDocStatusMarkers
 check.dependsOn verifyStatusSingleSource
 check.dependsOn verifyLogLanguage
+// PR #103 审查项：Stage C 故障注入只能存在于 test-only 产物里。这条验收是机器校验（解两个 jar 比对），
+// 纯 JUnit 证明不了"发行包真的没有那个入口"，所以挂进默认门；任务本体在 :core 里定义。
+check.dependsOn project(":core").tasks.named("verifyReleaseAgentHasNoTestSeam")
 
 // T10 拒绝语料的纯 JVM 组（A-F + CTRL）常驻 PR 门：0xCB 非法操作码、class-file major < 50、
 // StackMapTable 不一致三类回归每次都拦。G 组（增强 JBR 崩机回归，需要 JBR + 会主动触发 JVM 崩溃）与

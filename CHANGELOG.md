@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Stage C 故障注入曾是生产可达的（PR #103 审查阻断项）**：`TwoPhaseCoordinator` 会在默认关闭的缝上再读
+  `-Dremold.test.stageCInjectedFailure`，用 TCCL/系统加载器 `Class.forName` 任意类并反射调
+  `redefine(ClassDefinition[])`，返回 `true` 即视为"已处理"——于是真实 `Instrumentation.redefineClasses`
+  被**跳过**，而 Remold 继续推进缓存与 changeset 台账。任何插件一次 `System.setProperty(...)` 就能武装它；
+  `STAGE_C_OPERATION == null` 只证明默认关闭，不证明生产无法启用。现在生产类只剩一个**包可见、默认 `null`、
+  无人赋值**的槽（`if (op == null || !op.redefine(defs)) inst.redefineClasses(defs)`），武装/属性解析/
+  反射加载/轮次计数整体移到 test-only 源码集 `core/testseam/remold/StageCSeam.java`，只进
+  `remold-agent-testseam.jar`（`:core:testSeamJar`）；`:core:verifyReleaseAgentHasNoTestSeam`（挂 `check`）
+  解开两个 jar 断言发行包无 `remold/StageCSeam*`、无武装字符串、`TwoPhaseCoordinator.class` 无 `getProperty`，
+  并断言 testseam jar **确有**该类（避免验收恒真）。回归：`StageCSeamDefaultOffTest` 断言槽包可见且为 null、
+  设属性后仍真调 `redefineClasses`。
+- **`txcrit` 的 `real-jvm-reject` 是假阳性："真实 JVM 拒绝"从未发生（PR #103 审查阻断项）**：`run.sh` 传的模式串
+  是 `real-jvm-reject`，而探测端判的是 `"realreject"`，于是该场景静默落进普通热更 `runSwap()`，脚本又期待
+  RECOVERABLE，普通成功即满足——上一版战报"真实 JVM 拒绝 = RECOVERABLE"没有证据支撑。现在：模式名集中在
+  探测端常量并通过 `--list-modes` 与脚本逐个比对（不一致直接失败）；未知模式一律 `INCONCLUSIVE`（自检
+  `selfcheck-unknown-mode` 要求 exit 2）；`real-jvm-reject` 加不可缺失的硬判据——Stage A 结构生效、Stage B
+  补丁生效、**真实 `redefineClasses` 调用计数 ≥ 1**、**JVM 拒绝类型与因果链**、旧体仍可用、台账未推进、
+  **另一个类**上的后续合法热更落地且台账只 +1。同时删掉两条恒真断言（`awaitSettled` = `sleep + return true`、
+  `group-stuck` 的 `check(..., true, "")`），后者改为"武装期间不得推进 / 解除后必须推进"的真对照；汇总表分
+  `stateAtFailure` 与 `finalState` 两轴，历史 POISONED 不再等同于运行时永久不可用。
+- **"删方法会被 JVM 拒绝"的假设本身也是错的（同批实测修正）**：JBR 21 + `-XX:+AllowEnhancedClassRedefinition`
+  接受方法增删（`changed=1 applied=1`）；父类/接口变更先被 Remold 门禁拒（`HIERARCHY-CHANGED`）；返回类型
+  不匹配的方法体也被接受。目前唯一稳定可得且发生在 Stage C 的真实 JVM 拒绝是去掉具体方法的 `Code` 属性
+  （内部异常缓冲区 `ClassFormatError: Absent Code attribute ...`，上层抛 `java.lang.InternalError`），夹具据此
+  重建；该拒绝触发会话级熔断，恢复证明因此落在另一个类上。
+
 ### Known issues
 
 - **Stage C 失败后打的 "RESTART is required" 在本轮已恢复的情况下仍然出现（日志误导，未修）**

@@ -74,7 +74,7 @@
 | TX-X08 | VM 级不可恢复错误（InternalError/段错误）后的状态 | **NEEDS_REAL_JBR** | `BytecodeGateTransactionTest.java#emptyRoundRollsBackInsteadOfCommitting` | 纯 JVM 造不出“redefine 走到 VM 崩”的现场：需要 JBR + AllowEnhancedClassRedefinition，且必须子进程隔离观察退出码/hs_err | JBR |
 | TX-X09 | 重复提交同一 Changeset（幂等） | **PARTIAL** | `VcsCommitGateTest.java#commitsOnlyWhenTheWholeBatchApplied`<br>`CellPropertyLifecycleTest.java#concurrentStatsAndClearsDoNotThrow` | 提交门判据有断言；同一 Changeset 重复提交的幂等/去重无端到端用例（VCS 层有探针，见 PH-X10） | JBR |
 | TX-X10 | 回滚后再提交同一新版本 | **MISSING** | — | 无“回滚→再提交同一版本”的序列夹具。最小夹具：失败一轮后重提同字节，断言链前进恰一代、无重复 seq | JBR |
-| TX-CRIT | 核心判据：Stage C 失败后能否区分「旧版本仍可用」与「JVM 已不可信」 | **EXISTING** | `tests/adversarial/txcrit/run.sh`（子进程载体，非 JUnit 符号；五个场景：`control` / `injected` / `injected-persistent` / `injected-stuck` 负控 / `real-jvm-reject`） | 判据是四态 `RECOVERABLE`/`POISONED`/`VM_FATAL`/`INCONCLUSIVE` 二选一写死，行为终局口径（哪个体在跑、补丁值留存、源码基线是否推进、台账是否只前进一次、后续合法热更是否落地）；注入路只证明事务记账、真实拒绝路由 `real-jvm-reject` 单独报，负控 `injected-stuck` 必须判 `POISONED`。见 §4 | JBR |
+| TX-CRIT | 核心判据：Stage C 失败后能否区分「旧版本仍可用」与「JVM 已不可信」 | **EXISTING** | `tests/adversarial/txcrit/run.sh`（子进程载体，非 JUnit 符号；8 个场景 + 1 条未知模式自检：`control` / `injected` / `injected-persistent` / `group` / `group-inject` / `group-stuck` / `injected-stuck` 负控 / `real-jvm-reject`） | 四态 `RECOVERABLE`/`POISONED`/`VM_FATAL`/`INCONCLUSIVE` 二选一写死，且每场景分 `stateAtFailure` 与 `finalState` 两轴；**`real-jvm-reject` 曾因模式串不匹配（脚本 `real-jvm-reject` vs 探测端 `realreject`）静默降级为普通热更、产生假阳性 RECOVERABLE，已在 PR #103 修正**：模式名单一来源 + `--list-modes` 一致性断言 + 未知模式一律 `INCONCLUSIVE`，并以"真实 `redefineClasses` 计数 + JVM 拒绝类型/因果链 + Stage A 生效 + 旧体可用 + 台账不动 + 另一类后续合法热更只 +1"为硬判据。见 §4 | JBR |
 | MX-X01 | @Inject 方法增删 | **PARTIAL** | `MixinMemberAlignTest.java#methodOrderMatchesBaselineAndNewMembersGoLast`<br>`MixinMemberAlignTest.java#generatedNamesAreMappedBackAndCallSitesRewrite` | 成员顺序与生成名映射有断言；@Inject 增删后的注入点集合正确性依赖端到端探针（mixinProbe），单测层未断言注入点 | JBR |
 | MX-X02 | @At 注入点变更 | **MISSING** | — | 无“@At 目标变更”的夹具。最小夹具：v1 注入 RETURN、v2 注入 HEAD，断言旧调用点行为按新注入点生效且不重复注入 | JBR |
 | MX-X03 | @Unique 成员增删 | **PARTIAL** | `MixinMemberAlignTest.java#modifiedBodyIsKeptNotReverted`<br>`MixinMemberAlignTest.java#reorderedInputWithoutRenameStillGetsOrdered` | @Unique 与目标类缓存字段同址的风险由布局门兜底；@Unique 自身增删无专门用例 | JBR |
@@ -146,8 +146,11 @@
      `Instrumentation.redefineClasses`）。子进程用 `-Dremold.test.stageCInjectedFailure=<fqcn>` 武装，
      在 Stage C **调用边界**抛 JVM 自己也会抛的 `UnmodifiableClassException`。它只能证明 **Remold 的事务记账**，
      **不能**证明 JBR 真实拒绝重定义时的行为。
-   - **(b) 真实 JVM 拒绝**：改出 JVM 一定拒绝的重定义（删方法：Stage A 骨架保留它、Stage C 的字节不再声明它）。
-     只有这一路才谈得上"真实失败语义"。
+   - **(b) 真实 JVM 拒绝**：必须由 JVM 自己抛出。**实测更正**：删方法在 JBR 21 + 增强重定义下**被接受**
+     （`changed=1 applied=1`），父类/接口变更会先被 Remold 门禁拒掉（`HIERARCHY-CHANGED`），返回类型不匹配的
+     方法体也被接受；目前唯一稳定可得且在 Stage C 发生的拒绝是**去掉具体方法的 `Code` 属性**
+     （JVM 内部异常缓冲区 `ClassFormatError: Absent Code attribute ...`，对上层抛 `java.lang.InternalError`）。
+     该拒绝触发会话级熔断（该类需重启），故"后续合法热更成功"必须**在另一个类**上证明。
    **已废弃的错误做法（写在这里是为了不再有人照抄）**：把方法体换成"抛 `LinkageError` 的字节"**不是** redefine 失败——
    JVM 会**成功安装**这个体，异常发生在**下一次调用**里，既没有失败回滚，也没有 Stage C 失败语义，用它当注入只能得到假证据。
    观测落在四态之一，且状态表必须分列 `injected` / `real-jvm-reject`：

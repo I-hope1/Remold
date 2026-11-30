@@ -1,0 +1,2 @@
+remold.RedteamRuntimeBytecodeRegressionTest#staticOnReloadIsNotInvokedOnAnUninitializedClass()
+remold.RedteamRuntimeBytecodeRegressionTest#initInFlightDistinguishesNeverInitializedFromRunningClinit()

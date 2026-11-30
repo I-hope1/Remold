@@ -1,0 +1,3 @@
+2 1527 0
+remold.BytecodeCodeCheckTest#stackMapEntryCountBeyondCodeLengthIsRejected()
+remold.adversarial.RejectCorpusManifestTest#gateVerdictsMatchTheDeclaredExpectations()

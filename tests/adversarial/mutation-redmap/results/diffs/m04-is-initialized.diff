@@ -1,0 +1,2 @@
+-		return !UNSAFE.shouldBeInitialized(clazz);
++		return true;

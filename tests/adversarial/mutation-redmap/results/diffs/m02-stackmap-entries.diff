@@ -1,0 +1,2 @@
+-			return "StackMapTable declares " + entries + " entries for a " + codeLength + "-byte method";
++			return null;

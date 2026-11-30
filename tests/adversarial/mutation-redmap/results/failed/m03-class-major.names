@@ -1,0 +1,2 @@
+remold.RedefineEntryGateTest#legacyClassMajorIsRejected()
+remold.adversarial.RejectCorpusManifestTest#gateVerdictsMatchTheDeclaredExpectations()

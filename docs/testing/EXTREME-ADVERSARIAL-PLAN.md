@@ -183,3 +183,9 @@
 [`01-mutation-red-map.md`](01-mutation-red-map.md) 的 5 条 survived 已逐条落到本表对应行：`PENDING` 弱键 → `IF-X10`；
 `isolatableLinkFailure` 窄判定 → `IF-X07`；`afterRedefineFailed` → `IF-X09`/`TX-X07` 的缺口说明；
 `AnonHostResolver.groupHost` adopt 分支 → `MX-X07`；`METHOD_HASH_CACHE` 弱键 → `PH-X06` 的同族缺口。
+
+## 7. 载体索引
+
+- IF-X10（同字段条件 CAS 竞争）：载体 [`tests/adversarial/initfix-cas/`](../../tests/adversarial/initfix-cas/)，
+  入口 `bash tests/adversarial/initfix-cas/run.sh --strict`。它只回答"条件写与业务写在同一字段上竞争时的终局"，
+  判据落在已发布实例的字段值；PENDING 弱键生命周期缺口仍归本表 `IF-X10` 备注里那条独立缺口，不由该载体覆盖。

@@ -52,3 +52,15 @@ bash tests/adversarial/txcrit/run.sh --only injected-persistent
 
 `results/summary.tsv`（`场景/状态/退出码/耗时/hs_err`）、`results/logs/<场景>.log`（含 `OBS txcrit.*` 观测行与
 `TXCRIT-VERDICT` 判决行）、`results/logs/<场景>.hs_err`（有则判 `VM_FATAL`）。`results/` 已 gitignore。
+
+## 变异检查（口径：`battle_mutation` logic，跑 `bash tests/adversarial/txcrit/run.sh --strict`）
+
+| 变异 | 结果 | 被哪条判据击杀 |
+|:--|:--|:--|
+| `VcsCommitGate.shouldCommit` 恒返回 `true`（失败批次也允许提交） | KILLED | 失败批次后台账头必须不动 |
+| Stage C 逐类失败被计为 `successfulClasses`（失败被抹成成功） | KILLED | 失败轮不得推进台账 / 后续只前进一次 |
+| Stage C 把 rollback 组回填为成功（清空 `rolledBackClasses`） | **SURVIVED** | 无——夹具是单个普通类，从不构成"宿主 + 匿名类"组，该分支未被跑到 |
+
+第三条存活如实记录：它属于"批量里宿主与匿名类不一致"那条分支（`TX-X03` 的邻居），
+需要带 lambda / 匿名类的夹具才会进入，本批次夹具刻意保持最小以隔离 Stage C 失败语义，故不在本批补，
+作为已接受的覆盖缺口。

@@ -42,7 +42,7 @@ flowchart TD
 ```
 
 - **实现状态唯一真相源**：全部特性的研发进度、落地位置、验收证据与技术债务统一收录在 [**`docs/status.md`**](status.md)。各设计规格文档严格保持客观中立，不混入易腐进度标记。
-- **工程导航与归档**：[`代码地图 (code-map.md)`](code-map.md) · [`探针与变异检查手册 (testing-guide.md)`](testing-guide.md) · [`战役实证战报 (battles/)`](battles/README.md) · [`版本发布与历史归档 (releases/)`](releases/historical-rounds-archive.md)
+- **工程导航与归档**：[`代码地图 (code-map.md)`](code-map.md) · [`探针与变异检查手册 (testing-guide.md)`](testing-guide.md) · [`变异红图谱 (testing/01-mutation-red-map.md)`](testing/01-mutation-red-map.md) · [`专项对抗测试缺口审计 (testing/EXTREME-ADVERSARIAL-PLAN.md)`](testing/EXTREME-ADVERSARIAL-PLAN.md) · [`战役实证战报 (battles/)`](battles/README.md) · [`版本发布与历史归档 (releases/)`](releases/historical-rounds-archive.md)
 
 ---
 

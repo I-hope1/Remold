@@ -90,6 +90,14 @@ HAZARD=0
 CONTROL_BAD=0
 ROWS=()
 
+# obs <scenario> <control> <key> -> the OBS value, or "-" when the run died before printing it (e.g. a timeout)
+obs() {
+  local v
+  v="$(grep -m1 "^OBS $1.$2.$3 = " "$B/logs/$1-$2.log" 2>/dev/null | sed 's/.*= //')"
+  [ -n "$v" ] || v="-"
+  printf '%s' "$v"
+}
+
 hs_err_count() {
   compgen -G "$B/logs/hs_err_*.log" >/dev/null && ls "$B"/logs/hs_err_*.log 2>/dev/null | wc -l | tr -d ' ' || echo 0
 }
@@ -205,7 +213,7 @@ scenario() {
     notes="$notes calib=$(grep -m1 'calibration.maxGapMs' "$B/logs/$id-main.log" | sed 's/.*= //')ms maxgap=$(grep -m1 'maxProgressGapMs' "$B/logs/$id-main.log" | sed 's/.*= //')ms"
   fi
   if [ "$roles" = "upstream-note" ]; then
-    notes="$notes rounds=$(grep -m1 'raw.rounds' "$B/logs/$id-main.log" | sed 's/.*= //')/$(grep -m1 'raw.budgetMs' "$B/logs/$id-main.log" | sed 's/.*= //')ms elapsed=$(grep -m1 'raw.elapsedMs' "$B/logs/$id-main.log" | sed 's/.*= //')ms rawErrors=$(grep -m1 'raw.errors' "$B/logs/$id-main.log" | sed 's/.*= //') attribution=$(grep -m1 'attribution' "$B/logs/$id-main.log" | sed 's/.*= //' | cut -c1-40)"
+    notes="$notes rounds=$(obs "$id" main raw.rounds)/$(obs "$id" main raw.budgetMs)ms elapsed=$(obs "$id" main raw.elapsedMs)ms rawErrors=$(obs "$id" main raw.errors) attribution=$(obs "$id" main attribution | cut -c1-40)"
   fi
   if [ "$roles" = "trigger" ]; then
     notes="$notes peak=$(grep -m1 'peakConcurrentHotswaps' "$B/logs/$id-main.log" | sed 's/.*= //') reloads=$(grep -m1 'reloads ' "$B/logs/$id-main.log" | sed 's/.*= //')"

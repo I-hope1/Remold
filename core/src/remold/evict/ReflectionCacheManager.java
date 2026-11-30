@@ -206,6 +206,9 @@ public final class ReflectionCacheManager {
 
 	//region 参数注解 / 泛型签名漂移点名
 
+	/** 类级漂移在成员表里的键：类级属性不属于任何成员，但必须能被点名。 */
+	private static final String CLASS_LEVEL = "<class>";
+
 	/**
 	 * 比较两个版本的类字节码，点名"参数注解或泛型签名发生变化"的成员。
 	 *
@@ -214,13 +217,22 @@ public final class ReflectionCacheManager {
 	 * 与框架缓存里派生出的元数据仍按<b>旧签名</b>解释，且不会抛任何 {@code LinkageError}。
 	 * 因此这类变化必须至少被点出成员名，不能静默按旧行为走。</p>
 	 *
-	 * <p><b>比较口径</b>（只比较两版都存在、且 {@code name + descriptor} 相同的成员）：</p>
+	 * <p><b>比较口径</b>：</p>
 	 * <ul>
-	 *   <li>{@code Signature} 属性：字段的泛型类型、方法/构造器的泛型参数、返回类型与 throws；</li>
+	 *   <li><b>类级</b> {@code Signature}（{@code getGenericSuperclass()} / {@code getGenericInterfaces()}
+	 *       的元数据来源）——按类本身点名，不带成员后缀；</li>
+	 *   <li><b>两版都存在、且 {@code name + descriptor} 相同</b>的成员的 {@code Signature} 属性
+	 *       （字段泛型类型、方法/构造器的泛型参数、返回类型与 throws）；</li>
 	 *   <li>参数注解：{@code RuntimeVisibleParameterAnnotations} 与
 	 *       {@code RuntimeInvisibleParameterAnnotations}（按参数槽位 + 注解描述符 + 元素值比较；
 	 *       同槽位的注解顺序不参与比较，缺失属性与空数组视为等价，避免误报）。</li>
 	 * </ul>
+	 *
+	 * <p><b>只报不改判</b>：本检测不参与任何 PASS/REJECT 判定，放行/拒绝仍由布局门决定。</p>
+	 *
+	 * <p><b>declared fields 不在这里比</b>：字段的增/删/重排是真实热更的常态，按字节差每次发 WARN 只会变成噪音。
+	 * 这类变化只在<b>运行时反射视图与已生效字节码不一致</b>时才报 —— 见
+	 * {@link #describeStaleDeclaredFieldView}。</p>
 	 *
 	 * <p><b>不覆盖</b>：方法级注解、{@code AnnotationDefault}、{@code MethodParameters} 名字、
 	 * 注解在类内其它成员上的重排。这些属于各自的批次。</p>
@@ -253,13 +265,76 @@ public final class ReflectionCacheManager {
 		if (drift.isEmpty()) return Collections.emptyList();
 		List<String> lines = new ArrayList<>(drift.size() + 1);
 		for (Map.Entry<String, List<String>> e : drift.entrySet()) {
-			lines.add("[SIG-DRIFT] " + (className == null ? "?" : className) + "." + e.getKey()
-				+ ": " + String.join(" + ", e.getValue()) + " changed.");
+			String owner = className == null ? "?" : className;
+			String subject = CLASS_LEVEL.equals(e.getKey()) ? owner : owner + "." + e.getKey();
+			lines.add("[SIG-DRIFT] " + subject + ": " + String.join(" + ", e.getValue()) + " changed.");
 		}
 		lines.add("[SIG-DRIFT] " + (className == null ? "?" : className)
 			+ ": reflection handles resolved BEFORE this redefine are UNSAFE —"
 			+ " treat their readings as unreliable and do not keep using them."
 			+ " Handles held by user code are not repaired.");
+		return lines;
+	}
+
+	/**
+	 * 运行时反射视图 vs 已生效字节码声明：只报<b>陈旧</b>形态。
+	 *
+	 * <p>判据是<b>不一致</b>，不是"变化"：重定义已经生效，但 {@link Class#getDeclaredFields()} 仍报旧集合
+	 * /旧类型（或报了字节码已不再声明的字段），那说明反射元数据没跟上新版本 —— 基于它派生的缓存
+	 * （序列化、字段映射）会按旧契约工作。反之，"本轮加了几个字段"本身<b>不</b>算漂移：真实热更里加字段
+	 * 是常态，每轮都发 WARN 只会把真正需要看的告警淹掉。</p>
+	 *
+	 * <p>为什么偏移不在本判据里：偏移是运行期布局事实，字节码里没有对应声明可对；探针侧只把
+	 * 偏移当读数登记（见 {@code :tests:metadataDriftSinkProbe}）。</p>
+	 *
+	 * <p><b>只报不改判</b>：本方法不参与任何 PASS/REJECT 判定；也不缓存 {@code Class} 引用（比较完即弃）。</p>
+	 *
+	 * @param clazz    本轮重定义成功的类（须与 {@code newBytes} 对应）
+	 * @param newBytes 本轮生效的字节码
+	 * @return 每个陈旧条目一行；一致时返回空列表（最常见的正常路径）
+	 */
+	public static List<String> describeStaleDeclaredFieldView(Class<?> clazz, byte[] newBytes) {
+		if (clazz == null || newBytes == null || newBytes.length == 0) return Collections.emptyList();
+		Map<String, String> declared = new LinkedHashMap<>();
+		try {
+			ClassNode node = parse(newBytes);
+			if (node.fields != null) {
+				for (FieldNode f : node.fields) declared.put(f.name, Type.getType(f.desc).getClassName());
+			}
+		} catch (Throwable t) {
+			// 诊断只有告警价值：解析失败既不能打断热更，也不能伪装成"已一致"以外的结论。
+			if (RemoldAgent.DEBUG) RemoldAgent.log("[SIG-DRIFT] Cannot compare the runtime field view: " + t);
+			return Collections.emptyList();
+		}
+		Map<String, String> runtime = new LinkedHashMap<>();
+		try {
+			for (Field f : clazz.getDeclaredFields()) runtime.put(f.getName(), f.getType().getTypeName());
+		} catch (Throwable t) {
+			// 反射读取失败同样不能打断热更：诊断路径 fail-open（不报），且不伪装成"已一致"。
+			if (RemoldAgent.DEBUG) RemoldAgent.log("[SIG-DRIFT] Cannot read the runtime field view: " + t);
+			return Collections.emptyList();
+		}
+		List<String> lines = new ArrayList<>();
+		String className = clazz.getName();
+		for (Map.Entry<String, String> e : declared.entrySet()) {
+			String seen = runtime.get(e.getKey());
+			if (seen == null) {
+				lines.add("[SIG-DRIFT] " + className + "." + e.getKey()
+					+ ": reflection view is STALE — the applied bytecode declares " + e.getValue()
+					+ " but getDeclaredFields() does not report it.");
+			} else if (!seen.equals(e.getValue())) {
+				lines.add("[SIG-DRIFT] " + className + "." + e.getKey()
+					+ ": reflection view is STALE — getDeclaredFields() reports " + seen
+					+ " while the applied bytecode declares " + e.getValue() + ".");
+			}
+		}
+		for (Map.Entry<String, String> e : runtime.entrySet()) {
+			if (!declared.containsKey(e.getKey())) {
+				lines.add("[SIG-DRIFT] " + className + "." + e.getKey()
+					+ ": reflection view is STALE — getDeclaredFields() reports " + e.getValue()
+					+ " which the applied bytecode no longer declares.");
+			}
+		}
 		return lines;
 	}
 
@@ -273,6 +348,11 @@ public final class ReflectionCacheManager {
 			ClassNode oldNode = parse(oldBytes);
 			ClassNode newNode = parse(newBytes);
 
+			// 类级泛型签名（getGenericSuperclass / getGenericInterfaces 的元数据来源）不在成员表里，
+			// 也不改变任何描述符，因此成员级比较看不见它，重定义也不会抛 LinkageError。
+			if (!Objects.equals(oldNode.signature, newNode.signature)) {
+				addDrift(drift, CLASS_LEVEL, "class generic signature");
+			}
 			Map<String, FieldNode> oldFields = new LinkedHashMap<>();
 			if (oldNode.fields != null) {
 				for (FieldNode f : oldNode.fields) oldFields.put(f.name + ":" + f.desc, f);

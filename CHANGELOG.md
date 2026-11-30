@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **老于 Java 6 的 class file 能穿过入口门禁，在 JBR 25 增强重定义里直接崩进程**：门禁的 major 判据只看
+  区间 `45 <= major <= MAX`，只回答"JVM 能不能解析"，不回答"增强重定义能不能安全排序"。实测把一份合法类的
+  `major` 改写成 `45`（Java 1.1，无 `StackMapTable`）后送进 `redefineClasses`：JBR 25.0.4.1 在
+  `VM_EnhancedRedefineClasses::do_topological_class_sorting` SIGSEGV（exit 134），JBR 21 抛 `InternalError`，
+  标准 JDK 抛 `ClassFormatError`——没有异常可捕获、没有回滚可做，只能在进 JVM 之前挡。修法：新增
+  `majorSafetyProblem()`，① 拒绝 `major < 50`（Java 6 起 `StackMapTable` 才成为必填）；② 若该类活跃字节
+  还在 `bytecodeCache` 里，payload 的 `major` 与之不一致也拒（热更永远不该改变 class 版本，降级是畸形、
+  升级需要重启）。回归：T10 corpus 新增 `B08-legacy-class-major`，`reject/run.sh --strict` 45 条目
+  REJECT 36 / FAIL 0 / CRASH 0；单测覆盖"过老拒绝 / 与运行版本不一致拒绝 / 同版本放行"三例，变异
+  （回退该判据）转红 1/1。
 - **非法操作码能穿过入口门禁，在增强重定义下直接把进程打死**：门禁的"ASM 全结构解析"用空 `ClassVisitor`
   调 `ClassReader.accept(...)`，visitor 不返回 `MethodVisitor` 时 ASM **直接跳过 `Code` 属性**——于是方法体指令流
   从未被检查。corpus 条目 `B01-illegal-opcode`（`value()` 首字节改成保留操作码 `0xCB`）就这样走到

@@ -406,6 +406,17 @@
       "sha256": "1956d7b72dfce201f926a35094946a038d4eb21074faa7e5463e6a2360d8ac08"
     },
     {
+      "id": "B08-legacy-class-major",
+      "category": "B-bytecode",
+      "expect": "reject",
+      "expectSource": "gate",
+      "expectReason": "older than Java 6",
+      "target": "victim",
+      "payload": "payloads/B08-legacy-class-major.class",
+      "mutation": "class file major set to 45 (Java 1.1, no StackMapTable): JBR 25 aborts on it in the enhanced path",
+      "sha256": "9996e8fddb806470ee5767c4f2eadf531eed17be96a4787d8fe4f7171c4192a6"
+    },
+    {
       "id": "G01-truncated-one-byte",
       "category": "G-jbr-crash",
       "expect": "reject",

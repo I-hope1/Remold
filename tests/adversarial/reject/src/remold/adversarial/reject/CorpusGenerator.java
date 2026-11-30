@@ -289,6 +289,11 @@ public final class CorpusGenerator {
 			"v2 with the SourceFile value changed (semantically unrelated): must not be rejected", 2);
 		addPayload("CTRL-name-mismatch", CTRL, "reject", "gate", "does not match the target class", "victim", peer2,
 			"structurally valid Peer v2 bytes fed as a redefinition of Victim (binary name mismatch)");
+		// JBR 25 实测：major=45（Java 1.1，无 StackMapTable）能过"区间判据"，但增强重定义在
+		// VM_EnhancedRedefineClasses::do_topological_class_sorting 直接 SIGSEGV —— "能解析"≠"能安全热更"。
+		addPayload("B08-legacy-class-major", B, "reject", "gate", "older than Java 6", "victim",
+			patch(v1, b -> RejectBytes.patchU2(b, 6, 45)),
+			"class file major set to 45 (Java 1.1, no StackMapTable): JBR 25 aborts on it in the enhanced path");
 		addPayload("G01-truncated-one-byte", G, "reject", "gate", "shorter than the 8-byte header", "victim",
 			new byte[] { 0x00 }, "one-byte payload {0x00}: the input from docs/status.md risk 13");
 

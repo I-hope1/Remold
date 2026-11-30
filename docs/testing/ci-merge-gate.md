@@ -89,9 +89,9 @@ python3 .github/workflows/verify-ci-gate.py
 2. **行为断言**（把 YAML 里的步骤正文抽出来**真跑**，不是比对文本）：
    - `scope` 步在一个临时 git 仓库里跑三种 diff：只改 `docs/**` → `core_changed=false`；改 `core/testseam/**` → `true`；改 `core/src/**` → `true`；再用一个不可达的 base SHA → **必须非零退出**（fail-closed）；
    - `verdict` 步按 §1 判定表跑六种组合：`true+skipped` fail、`true+success` pass、`false+skipped` pass、`true+cancelled` fail、`true+failure` fail、`unknown+success` fail；每个 fail 用例还要求真的打印 `::error::` 注解。
-3. **负向对照**（反空转）：把 ci.yml 复制一份并注入两个已知缺陷——① `verdict` 把 `skipped` 当通过；② `types` 去掉 `labeled`——校验器**必须拒绝**它们。一个从不喊红的审计不算审计，这两条保证校验器本身有牙。
+3. **负向对照**（反空转）：把 ci.yml 逐份复制并注入六个已知缺陷（见下表），校验器**必须拒绝全部六份**。一个从不喊红的审计不算审计：这一步保证校验器本身有牙，而不是"文本里出现了 `always()` 就算过"。
 
-额外的六档负向变异（人工跑过，用于确认校验器抓得住接线回退，不属于日常门禁命令）：
+六档负向变异**已内建**在同一命令里（校验器每次都会构造这六份坏 YAML 并要求自己拒绝它们），因此它们不是可选步骤：
 
 | 注入的缺陷 | 校验器反应 |
 |:--|:--|

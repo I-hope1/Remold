@@ -301,6 +301,40 @@ def mutate_types_without_labeled(doc):
     return mutant
 
 
+def mutate_gate_if_without_always(doc):
+    mutant = copy.deepcopy(doc)
+    gate = mutant["jobs"][GATE_JOB]
+    gate["if"] = "success() && github.event_name == 'pull_request'"
+    return mutant
+
+
+def mutate_workflow_paths_filter(doc):
+    mutant = copy.deepcopy(doc)
+    pr_trigger(mutant)["paths"] = ["docs/**"]
+    return mutant
+
+
+def mutate_cancel_always(doc):
+    mutant = copy.deepcopy(doc)
+    mutant["concurrency"]["cancel-in-progress"] = "true"
+    return mutant
+
+
+def mutate_regular_job_without_guard(doc):
+    mutant = copy.deepcopy(doc)
+    mutant["jobs"]["test"]["if"] = "github.event_name != 'schedule'"
+    return mutant
+
+
+NEGATIVE_CONTROLS = [
+    ("verdict accepts `skipped` as pass", mutate_verdict_accepts_skipped),
+    ("pull_request.types without `labeled`", mutate_types_without_labeled),
+    ("gate if: without always()", mutate_gate_if_without_always),
+    ("workflow-level paths filter on pull_request", mutate_workflow_paths_filter),
+    ("cancel-in-progress unconditionally true", mutate_cancel_always),
+    ("regular job without the label guard", mutate_regular_job_without_guard),
+]
+
 # --------------------------------------------------------------------------- main
 
 
@@ -331,11 +365,8 @@ def main(argv):
             return 1
 
         # Negative controls: the checker itself must reject both known defects.
-        controls = [
-            ("verdict accepts `skipped` as pass", mutate_verdict_accepts_skipped(doc)),
-            ("pull_request.types without `labeled`", mutate_types_without_labeled(doc)),
-        ]
-        for title, mutant in controls:
+        for title, make_mutant in NEGATIVE_CONTROLS:
+            mutant = make_mutant(doc)
             if mutant is None:
                 print("VIOLATION negative control %r could not be built from %s" % (title, yaml_path))
                 print("CI GATE FAILED (1 violation(s))")
@@ -347,8 +378,8 @@ def main(argv):
                 print("CI GATE FAILED (1 violation(s))")
                 return 1
 
-        print("CI GATE OK (%d structural + behavioural checks, %d negative controls rejected)"
-              % (7 + len(REGULAR_JOBS), len(controls)))
+        print("CI GATE OK (structure + behaviour, %d negative controls rejected: %s)"
+              % (len(NEGATIVE_CONTROLS), "; ".join(title for title, _ in NEGATIVE_CONTROLS)))
         return 0
     finally:
         shutil.rmtree(workdir, ignore_errors=True)

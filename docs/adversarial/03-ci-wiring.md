@@ -38,7 +38,7 @@
 | `JBR25_HOME` | `steps.jbr25.outputs.path` | JBR 25 |
 | `JBR17_HOME` | `steps.jbr17.outputs.path` | JBR 17 |
 | `JDK11_HOME` / `JDK17_HOME` | `$JAVA_HOME_11_X64` / `$JAVA_HOME_17_X64` | runtime-matrix 的模板版本行；缺失时该行打 `ABSENT` |
-| `FULL` | `schedule` 或 `inputs.full_soak` | soak 的 1000 轮档开关 |
+| `FULL` | `schedule`，或 dispatch 时 `github.event.inputs.full_soak == 'true'` | soak 的 1000 轮档开关；读 dispatch 载荷而不是 `inputs` 上下文（后者只在 dispatch/reusable 存在，且布尔输入的字符串 `'false'` 按真值判断会变成真） |
 
 三个 JBR 都由 `actions/setup-java@v6` + `distribution: jetbrains` 安装，`id` 固定为
 `jbr17 / jbr21 / jbr25`。runtime-matrix 在**一次调用**里逐腿跑全部给定运行时（`JBR_HOME` /

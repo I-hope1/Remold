@@ -625,9 +625,23 @@ public final class TxCritProbe {
 			verdict(out, MODE_REAL_JVM_REJECT, "INCONCLUSIVE", "the recovery witness class did not load as o1");
 			return;
 		}
-		write("v8-verify");
-		compile();
-		observations.add("OBS txcrit.fixtureCorruption = " + stripCodeAttribute());
+		// Publishing the patched bytes races the agent's file shake: a round can pick an earlier, still-valid
+		// version up, install it, and then nothing refuses. Re-publish and POLL for the refusal under a bounded
+		// loop instead of trusting one attempt - the criterion stays "the JVM really refused", never "a round ran".
+		boolean refused = false;
+		for (int attempt = 1; attempt <= 4 && !refused; attempt++) {
+			publishRejectFixture();
+			long until = System.currentTimeMillis() + 12_000L;
+			while (System.currentTimeMillis() < until && !refused) {
+				Thread.sleep(200L);
+				List<String> seen = realRedefineFailures();
+				refused = lastVmLevelFailure() || vmPoisoned(INTERNAL_LITERAL.replace('/', '.'))
+					|| seen.stream().anyMatch(TxCritProbe::isJvmStructuralRefusal);
+			}
+			observations.add("OBS txcrit.attempt = " + attempt + " refused = " + refused
+				+ " realCalls = " + realRedefineCalls() + " failures = " + realRedefineFailures().size()
+				+ " added = " + intField(first, "added"));
+		}
 		// Stage A applied  <=>  the added field exists and stage B patched it to the new initialiser.
 		if (!awaitAdded(42)) {
 			verdict(out, MODE_REAL_JVM_REJECT, "INCONCLUSIVE",
@@ -640,14 +654,20 @@ public final class TxCritProbe {
 			"stage B must have patched the existing instances of the rejecting round");
 		int calls = realRedefineCalls();
 		List<String> failures = realRedefineFailures();
+		boolean poisoned = vmPoisoned(INTERNAL_LITERAL.replace('/', '.'));
+		observations.add("OBS txcrit.vmPoisoned = " + poisoned + " lastVmLevelFailure = " + lastVmLevelFailure());
 		String failure = failures.isEmpty() ? lastRedefineFailure() : String.join(" | ", failures);
 		observations.add("OBS txcrit.realRedefineCalls = " + calls);
 		observations.add("OBS txcrit.realRedefineFailure = " + failure);
 		observations.add("OBS txcrit.realRedefineFailureCount = " + failures.size());
 		check("stageC-reachedRealJvm", calls >= 1,
 			"stage C must have called Instrumentation.redefineClasses for real; counted " + calls);
-		check("stageC-jvmRejected", failures.stream().anyMatch(TxCritProbe::isJvmStructuralRefusal),
-			"the JVM must have refused the stage C bytes, got: " + failure);
+		// Two independent readings, either of which a plain hot swap cannot produce: the recorder's captured
+		// throwable, or the product's own session blacklist, which only markVmLevelFailure() populates after
+		// catching InternalError/VerifyError from the real call.
+		check("stageC-jvmRejected",
+			failures.stream().anyMatch(TxCritProbe::isJvmStructuralRefusal) || poisoned,
+			"the JVM must have refused the stage C bytes, got: " + failure + " (poisoned=" + poisoned + ")");
 		check("realReject-old-body-kept", "v1".equals(tag(first)),
 			"after a JVM refusal the old body must still be callable");
 		check("realReject-process-still-serving", "v1".equals(tag(second)),
@@ -858,6 +878,14 @@ public final class TxCritProbe {
 		return seamAvailable() ? ((Number) seamCall("realRedefineCalls")).intValue() : -1;
 	}
 
+	private static boolean vmPoisoned(String dotClassName) {
+		return seamAvailable() && Boolean.TRUE.equals(seamCall("vmPoisoned", dotClassName));
+	}
+
+	private static boolean lastVmLevelFailure() {
+		return seamAvailable() && Boolean.TRUE.equals(seamCall("lastVmLevelFailure"));
+	}
+
 	private static String lastRedefineFailure() {
 		return seamAvailable() ? (String) seamCall("lastRedefineFailure") : null;
 	}
@@ -937,7 +965,11 @@ public final class TxCritProbe {
 	}
 
 	private static boolean awaitAdded(int expected) throws InterruptedException {
-		long until = System.currentTimeMillis() + deadlineMs;
+		return awaitAdded(expected, deadlineMs);
+	}
+
+	private static boolean awaitAdded(int expected, long windowMs) throws InterruptedException {
+		long until = System.currentTimeMillis() + windowMs;
 		while (System.currentTimeMillis() < until) {
 			if (intField(first, "added") == expected) return true;
 			Thread.sleep(100);
@@ -1034,6 +1066,18 @@ public final class TxCritProbe {
 		}
 	}
 
+	private static void compileSourceInto(String internal, Path outDir) throws Exception {
+		Path src = classesDir.resolve("../src").resolve(internal + ".java").normalize();
+		Files.createDirectories(src.getParent());
+		Files.createDirectories(outDir);
+		JavaCompiler javac = ToolProvider.getSystemJavaCompiler();
+		if (javac == null) throw new IllegalStateException("no system javac in this JVM");
+		int rc = javac.run(null, null, null, "-g", "-nowarn", "-cp",
+			outDir + java.io.File.pathSeparator + classesDir + java.io.File.pathSeparator + agentJar(),
+			"-d", outDir.toString(), src.toString());
+		if (rc != 0) throw new IllegalStateException("fixture compilation failed rc=" + rc);
+	}
+
 	private static void compileSource(String internal) throws Exception {
 		Path src = classesDir.resolve("../src").resolve(internal + ".java").normalize();
 		Files.createDirectories(src.getParent());
@@ -1063,8 +1107,24 @@ public final class TxCritProbe {
 	 *
 	 * @return a description of what was changed, for the evidence log
 	 */
-	private static String stripCodeAttribute() throws Exception {
-		Path cls = classesDir.resolve(INTERNAL_LITERAL + ".class");
+	/**
+	 * Compiles {@code Case} into a staging directory, strips the {@code value()} Code attribute there, and only then
+	 * publishes the class into the watched directory in a single write.
+	 *
+	 * <p>Compiling straight into the watched directory races the agent's file shake: the round can pick the
+	 * <em>unpatched</em> bytes up, install them successfully (real redefine calls, no refusal) and the strip then
+	 * lands with no round left - which is exactly how this scenario produced a "no JVM refusal" reading.</p>
+	 */
+	private static void publishRejectFixture() throws Exception {
+		Path staging = classesDir.resolve("../stage").normalize();
+		Files.createDirectories(staging);
+		write("v8-verify");
+		compileSourceInto(INTERNAL_LITERAL, staging);
+		byte[] broken = stripCodeAttributeFrom(staging.resolve(INTERNAL_LITERAL + ".class"));
+		Files.write(classesDir.resolve(INTERNAL_LITERAL + ".class"), broken);
+	}
+
+	private static byte[] stripCodeAttributeFrom(Path cls) throws Exception {
 		byte[] original = Files.readAllBytes(cls);
 		var reader = new remold.internal.asm.ClassReader(original);
 		var writer = new remold.internal.asm.ClassWriter(0);
@@ -1074,8 +1134,7 @@ public final class TxCritProbe {
 			                                                     String signature, String[] exceptions) {
 				var delegate = super.visitMethod(access, name, descriptor, signature, exceptions);
 				if (!"value".equals(name)) return delegate;
-				// Keep the declaration (shape, modifiers, annotations) but drop the Code attribute entirely.
-				return null;
+				return null; // declaration kept, Code attribute dropped
 			}
 		};
 		reader.accept(stripper, 0);
@@ -1083,8 +1142,9 @@ public final class TxCritProbe {
 		if (Arrays.equals(original, patched)) {
 			throw new IllegalStateException("stripping the Code attribute changed nothing - the fixture moved");
 		}
-		Files.write(cls, patched);
-		return "stripped Code attribute of value() (" + original.length + " -> " + patched.length + " bytes)";
+		observations.add("OBS txcrit.fixturePatch = stripped Code attribute of value() ("
+			+ original.length + " -> " + patched.length + " bytes)");
+		return patched;
 	}
 
 	private static void writeOther(String body) throws Exception {

@@ -29,6 +29,7 @@ final class BytecodeCodeCheck {
 	private BytecodeCodeCheck() {}
 
 	private static final byte[] CODE_NAME = "Code".getBytes(StandardCharsets.UTF_8);
+	private static final byte[] STACK_MAP_NAME = "StackMapTable".getBytes(StandardCharsets.UTF_8);
 
 	/** @return {@code null} when every {@code Code} attribute decodes cleanly; otherwise an English reason. */
 	static String problem(byte[] bytes) {
@@ -50,9 +51,11 @@ final class BytecodeCodeCheck {
 		// Utf8 只记偏移/长度：判定按字节比较，不解码（与 RemoldAgent.walkClassFile 同一口径）。
 		int[] utf8Offset = new int[poolCount];
 		int[] utf8Length = new int[poolCount];
+		int[] poolTag = new int[poolCount];
 		java.util.Arrays.fill(utf8Offset, -1);
 		for (int i = 1; i < poolCount; i++) {
 			int tag = r.u1();
+			poolTag[i] = tag;
 			switch (tag) {
 				case 1 -> { utf8Length[i] = r.u2(); utf8Offset[i] = r.pos; r.skip(utf8Length[i]); }
 				case 7, 8, 16, 19, 20 -> r.skip(2);
@@ -81,7 +84,7 @@ final class BytecodeCodeCheck {
 				long length = r.u4();
 				int attributeStart = r.pos;
 				if (isCodeName(b, utf8Offset, utf8Length, nameIndex)) {
-					String problem = checkCode(b, attributeStart, (int) length);
+					String problem = checkCode(b, attributeStart, (int) length, utf8Offset, utf8Length, poolTag);
 					if (problem != null) return "method #" + i + ": " + problem;
 				}
 				r.skip((int) length);
@@ -91,12 +94,16 @@ final class BytecodeCodeCheck {
 	}
 
 	private static boolean isCodeName(byte[] b, int[] offsets, int[] lengths, int index) {
+		return isNamed(b, offsets, lengths, index, CODE_NAME);
+	}
+
+	private static boolean isNamed(byte[] b, int[] offsets, int[] lengths, int index, byte[] name) {
 		if (index <= 0 || index >= offsets.length) return false;
 		int offset = offsets[index];
 		int length = lengths[index];
-		if (offset < 0 || length != CODE_NAME.length) return false;
+		if (offset < 0 || length != name.length) return false;
 		for (int i = 0; i < length; i++) {
-			if (b[offset + i] != CODE_NAME[i]) return false;
+			if (b[offset + i] != name[i]) return false;
 		}
 		return true;
 	}
@@ -113,7 +120,8 @@ final class BytecodeCodeCheck {
 
 	// ---------------------------------------------------------------- Code attribute
 
-	private static String checkCode(byte[] b, int start, int declaredLength) {
+	private static String checkCode(byte[] b, int start, int declaredLength,
+	                                int[] utf8Offset, int[] utf8Length, int[] poolTag) {
 		Reader r = new Reader(b);
 		r.pos = start;
 		r.skip(4); // max_stack, max_locals is read below
@@ -126,10 +134,12 @@ final class BytecodeCodeCheck {
 		r.require(codeLength);
 		int nestedStart = codeStart + codeLength;
 
+		boolean[] instructionStarts = new boolean[codeLength];
 		int pc = 0;
 		while (pc < codeLength) {
 			String problem = decodeOne(b, codeStart, codeLength, pc, maxLocals);
 			if (problem != null) return problem;
+			instructionStarts[pc] = true;
 			pc = nextPc(b, codeStart, codeLength, pc);
 		}
 		if (pc != codeLength) return "instruction stream overruns code_length at offset " + pc;
@@ -150,11 +160,137 @@ final class BytecodeCodeCheck {
 				return "exception handler pc " + handlerPc + " is outside code_length " + codeLength;
 			}
 		}
-		skipAttributes(t);
+		int codeAttributes = t.u2();
+		for (int i = 0; i < codeAttributes; i++) {
+			int nestedName = t.u2();
+			long nestedLength = t.u4();
+			int nestedAttributeStart = t.pos;
+			if (isNamed(b, utf8Offset, utf8Length, nestedName, STACK_MAP_NAME)) {
+				String problem = checkStackMapTable(b, nestedAttributeStart, (int) nestedLength, codeStart, codeLength,
+				                                    instructionStarts, poolTag);
+				if (problem != null) return problem;
+			}
+			t.skip((int) nestedLength);
+		}
 		if (t.pos > start + declaredLength) {
 			return "code attribute overruns its declared length " + declaredLength;
 		}
 		return null;
+	}
+
+	/**
+	 * Structural validation of a {@code StackMapTable} attribute (JVMS 4.7.4).
+	 *
+	 * <p><b>Scope</b>: entry formats, {@code offset_delta} accumulation, constant-pool indices and
+	 * {@code uninitialized} offsets only. It deliberately does <b>not</b> re-run type inference — the JVM
+	 * verifier owns that, and a second implementation would reject legal Kotlin/record/lambda shapes.</p>
+	 *
+	 * <p>Why it belongs here at all: a {@code StackMapTable} whose declared entry count or offsets run past
+	 * {@code code_length} is another "parses fine, cannot be safely redefined" shape — the class-file reader
+	 * happily builds it, and the enhanced redefinition path is what pays for it.</p>
+	 */
+	static String checkStackMapTable(byte[] b, int start, int declaredLength, int codeStart, int codeLength,
+	                                         boolean[] instructionStarts, int[] poolTag) {
+		Reader r = new Reader(b);
+		r.pos = start;
+		int entries = r.u2();
+		if (entries > codeLength) {
+			return "StackMapTable declares " + entries + " entries for a " + codeLength + "-byte method";
+		}
+		int previousOffset = -1;
+		for (int i = 0; i < entries; i++) {
+			int frameType = r.u1();
+			int offsetDelta;
+			int localsToRead;
+			int stackToRead;
+			if (frameType <= 63) {                       // same_frame
+				offsetDelta = frameType;
+				localsToRead = 0;
+				stackToRead = 0;
+			} else if (frameType <= 127) {               // same_locals_1_stack_item_frame
+				offsetDelta = frameType - 64;
+				localsToRead = 0;
+				stackToRead = 1;
+			} else if (frameType < 247) {
+				return "StackMapTable entry #" + i + " uses reserved frame type " + frameType;
+			} else if (frameType == 247) {               // same_locals_1_stack_item_frame_extended
+				offsetDelta = r.u2();
+				localsToRead = 0;
+				stackToRead = 1;
+			} else if (frameType <= 250) {               // chop_frame
+				offsetDelta = r.u2();
+				localsToRead = 0;
+				stackToRead = 0;
+			} else if (frameType == 251) {               // same_frame_extended
+				offsetDelta = r.u2();
+				localsToRead = 0;
+				stackToRead = 0;
+			} else if (frameType <= 254) {               // append_frame
+				offsetDelta = r.u2();
+				localsToRead = frameType - 251;
+				stackToRead = 0;
+			} else {                                     // full_frame: locals array comes BEFORE the stack count
+				offsetDelta = r.u2();
+				int locals = r.u2();
+				for (int v = 0; v < locals; v++) {
+					String problem = checkVerificationType(b, r, codeStart, codeLength, instructionStarts, poolTag, i);
+					if (problem != null) return problem;
+				}
+				int stack = r.u2();
+				for (int v = 0; v < stack; v++) {
+					String problem = checkVerificationType(b, r, codeStart, codeLength, instructionStarts, poolTag, i);
+					if (problem != null) return problem;
+				}
+				localsToRead = 0;
+				stackToRead = 0;
+			}
+			for (int v = 0; v < localsToRead + stackToRead; v++) {
+				String problem = checkVerificationType(b, r, codeStart, codeLength, instructionStarts, poolTag, i);
+				if (problem != null) return problem;
+			}
+			int offset = previousOffset < 0 ? offsetDelta : previousOffset + offsetDelta + 1;
+			if (offset < 0 || offset >= codeLength) {
+				return "StackMapTable frame #" + i + " points at bytecode offset " + offset
+				     + ", outside code_length " + codeLength;
+			}
+			if (!instructionStarts[offset]) {
+				return "StackMapTable frame #" + i + " points at bytecode offset " + offset
+				     + ", which is not an instruction boundary";
+			}
+			previousOffset = offset;
+		}
+		if (r.pos > start + declaredLength) {
+			return "StackMapTable overruns its declared length " + declaredLength;
+		}
+		return null;
+	}
+
+	/** {@code verification_type_info}: tag 0..6 carry no operand, 7/8 carry a pool index / an offset. */
+	static String checkVerificationType(byte[] b, Reader r, int codeStart, int codeLength,
+	                                            boolean[] instructionStarts, int[] poolTag, int frame) {
+		int tag = r.u1();
+		if (tag <= 6) return null;
+		if (tag == 7) {
+			int index = r.u2();
+			if (index <= 0 || index >= poolTag.length || poolTag[index] != 7) {
+				return "StackMapTable frame #" + frame + " references constant-pool entry " + index
+				     + ", which is not a Class entry";
+			}
+			return null;
+		}
+		if (tag == 8) {
+			int offset = r.u2();
+			if (offset >= codeLength || !instructionStarts[offset]) {
+				return "StackMapTable frame #" + frame + " marks uninitialized value at offset " + offset
+				     + ", which is not an instruction boundary inside the method";
+			}
+			if ((b[codeStart + offset] & 0xFF) != 0xBB) {
+				return "StackMapTable frame #" + frame + " marks uninitialized value at offset " + offset
+				     + ", which is not a 'new' instruction";
+			}
+			return null;
+		}
+		return "StackMapTable frame #" + frame + " has reserved verification type tag " + tag;
 	}
 
 	/** Validates one instruction; returns {@code null} when it is a legal JVMS instruction. */

@@ -114,6 +114,6 @@ Oracle 读数**逐字相同**，要杀只能直接读 `RedefineOutcome.rolledBac
 
 ## 6. 产物
 
-`results/summary.tsv`（`场景/最终态/失败当刻态/退出码/耗时/hs_err`）、`results/criteria/<场景>.tsv`、
+`results/summary.tsv`（首行表头 `mode/stateAtFailure/finalState/exit/secs/hs_err`，列序与屏幕表格一致）、`results/criteria/<场景>.tsv`、
 `results/logs/<场景>.log`（`OBS txcrit.*` + `TXCRIT-VERDICT`）、`results/logs/<场景>.hs_err`（有则判 `VM_FATAL`）。
 `hs_err` 搜索路径在汇总表上方显式打印。`results/` 已 gitignore。

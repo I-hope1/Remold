@@ -92,11 +92,13 @@ run_mode() { # run_mode <mode> <extra -D args...>
   [ -f "$hs" ] && hsflag="yes"
   if [ "$hsflag" = "yes" ]; then state="VM_FATAL"; fi
   [ -n "$state" ] || state="NO-VERDICT"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$mode" "$state" "$at_failure" "$rc" "$secs" "$hsflag" >> "$OUT/summary.tsv"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$mode" "$at_failure" "$state" "$rc" "$secs" "$hsflag" >> "$OUT/summary.tsv"
   echo "  $mode: state=$state stateAtFailure=$at_failure rc=$rc ${secs}s hs_err=$hsflag"
 }
 
-: > "$OUT/summary.tsv"
+# Header row: the column order here is the column order on screen (stateAtFailure before finalState), so a human
+# reading the TSV cannot mistake the two axes for a swapped pair.
+printf 'mode\tstateAtFailure\tfinalState\texit\tsecs\ths_err\n' > "$OUT/summary.tsv"
 echo "== TX-CRIT: stage C redefine failure -> can the runtime still be trusted? (runtime: $("$JBR/bin/java" -version 2>&1 | head -1)) =="
 
 # One list, two consumers: the probe prints the same set via -Dtxcrit.listModes=true and the check below fails
@@ -132,7 +134,7 @@ self_check_unknown_mode() {
   local rc=$?
   local state; state=$(sed -n 's/^TXCRIT-VERDICT .*state=\([A-Z_]*\).*/\1/p' "$log" | tail -1)
   echo "  unknown mode: state=${state:-<none>} rc=$rc (expect INCONCLUSIVE / 2)"
-  printf 'selfcheck-unknown-mode\t%s\t%s\t%s\t%s\tno\n' "${state:-NO-VERDICT}" "none" "$rc" "0" \
+  printf 'selfcheck-unknown-mode\tnone\t%s\t%s\t%s\tno\n' "${state:-NO-VERDICT}" "$rc" "0" \
     >> "$OUT/summary.tsv"
   [ "$state" = "INCONCLUSIVE" ] && [ "$rc" = "2" ]
 }
@@ -187,7 +189,8 @@ expected_axes() {
 }
 
 fail=0
-while IFS=$'\t' read -r mode state at_failure rc secs hs; do
+while IFS=$'\t' read -r mode at_failure state rc secs hs; do
+  [ "$mode" = "mode" ] && continue   # header row
   read -r want_at want_final <<< "$(expected_axes "$mode")"
   printf '%-22s %-13s %-13s %-6s %-6s %s\n' "$mode" "$at_failure" "$state" "$rc" "$secs" "$hs"
   if [ "$mode" = "selfcheck-unknown-mode" ]; then

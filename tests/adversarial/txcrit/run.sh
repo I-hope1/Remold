@@ -124,6 +124,14 @@ if [ -z "$ONLY" ] || [ "$ONLY" = "group-inject" ]; then
     -Dremold.test.stageCInjectedRounds=99 \
     -Dremold.test.stageCInjectedSinglePhase=true
 fi
+if [ -z "$ONLY" ] || [ "$ONLY" = "group-stuck" ]; then
+  echo "---- group-stuck (group + failure never clears: nothing may be counted as applied)"
+  run_mode group-stuck \
+    -Dremold.test.stageCInjectedFailure=txcrit.InjectedStageCFailure \
+    -Dremold.test.stageCInjectedRounds=99 \
+    -Dremold.test.stageCInjectedSinglePhase=true \
+    -Dtxcrit.neverDisarm=true
+fi
 if [ -z "$ONLY" ] || [ "$ONLY" = "injected-stuck" ]; then
   echo "---- injected-stuck (negative control: the failure never clears, so nothing may recover)"
   run_mode injected-stuck \
@@ -150,6 +158,7 @@ expected_state() {
   case "$1" in
     control|injected|injected-persistent|group|real-jvm-reject) echo "RECOVERABLE";;
     group-inject) echo "POISONED";;   # host keeps the old body while its anonymous classes took the new one
+    group-stuck) echo "POISONED";;    # same, and the failure never clears
     injected-stuck) echo "POISONED";; # negative control: the failure never clears
     *) echo "?";;
   esac

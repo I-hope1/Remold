@@ -40,6 +40,7 @@ changeset 台账是否**只**前进一次、后续一次合法热更是否落地
 | `injected-persistent` | 边界注入，持续多轮（含 requeue 的重试） | `RECOVERABLE` | 失败批次停 **Stage-A-consistent** 态（新结构 + 旧体 + B 阶段已补字段），台账/基线不推进；解除注入后一次合法热更可落地 |
 | `group` | 无（对照） | `RECOVERABLE` | 宿主 + 被重新编号的匿名类**整组**真的能生效——证明 group 路径确实被走到 |
 | `group-inject` | 边界注入，持续多轮 | `POISONED` | **实测缺口**：宿主停在旧体，而两个匿名类已经跑新体 ⇒ 组半生效、一致性不可证 ⇒ 需要重启 |
+| `group-stuck` | 组 + 注入**永不解除** | `POISONED` | 组的"失败不清除"形态；判定与 `group-inject` 一致 |
 | `injected-stuck` | 边界注入且**永不解除**（负控） | `POISONED` | 必须判 `POISONED`；若这里变绿，说明判定机器已经失去"没有安全续跑"的表达力 |
 | `real-jvm-reject` | 真实 JVM 拒绝（删方法：Stage A 骨架保留、Stage C 字节不再声明） | `RECOVERABLE` | 真实拒绝语义下的行为终局 |
 
@@ -82,9 +83,19 @@ host/anonymous 一致性分支与它的 rollback 集合一次都跑不到——�
 | Stage C 逐类失败被计为 `successfulClasses`（失败被抹成成功） | KILLED | 同上（台账被推进） |
 | Stage C 把 rollback 组回填为成功（清空 `rolledBackClasses`） | KILLED（补 group 夹具后） | `group-failed-ledgerNotAdvanced` |
 
-第三条在补夹具前是 survived：`mut-20261130093647-4329` 3 trial 只击杀 2 个，原因是单类夹具从不构成组；
-补上 `group`/`group-inject` 并修好 `run.sh` 的硬判据门（判据表是 `<名字>\t<值>\t<类别>`，旧的门查错了列序）
-之后重跑 `mut-20261130101214-0add` → **3/3 KILLED**。
+**第三条仍然 survived，且原因已实测钉死（挂账）**：
+
+- `mut-20261130093647-4329`（补组夹具前）：3 trial 击杀 2 —— 单类夹具从不构成组，分支不可达。
+- `mut-20261130101214-0add`（补组夹具 + 修好 `run.sh` 硬判据门后）：3/3 击杀。但**该结论不可信**——
+  随后发现那次击杀来自把 `group-failed-ledgerNotAdvanced` 当硬判据，而它在组层面本来就会变红。
+- 复核（手动施加同一变异、同口径对跑）：把 rollback 组回填为成功后，`group-inject` / `group-stuck` 的
+  **全部读数逐字相同**——`groupAfterFailure`（`stage=v1 / first=first-v2:1 / second=second-v2:s`）、
+  已提交 changeset 的名字集合（`[GroupHost, GroupHost$1, GroupHost$2]`）、台账头、源码基线都不变。
+- 原因：① 阶段 A 已把宿主的新结构提交，所以 changeset **本来就**点名宿主，"组被计入成功"在台账上看不出来；
+  ② 匿名类那半是通过注入器路径生效的，不经过 Stage C 的 rollback 集合；③ 宿主跑旧体这一点在变异前后一致，
+  因为它由阶段 A/C 决定，而不是由 `rolledBackClasses` 决定。
+- 结论：这条变异**对本探针可见的产品级观测不可分辨**，不是"断言写弱了"。它只能靠读 `RedefineOutcome.rolledBack`
+  本身来判，而按本批次口径（禁止用内部对象/报告文本判据）不这么做。作为已接受的覆盖缺口挂账。
 
 ## 产物
 

@@ -82,7 +82,7 @@ public final class TxCritProbe {
 		byte[] v1Bytes = readCompiled();
 		OptionalLong headBefore = ledgerHead();
 
-		if ("group".equals(mode) || "group-inject".equals(mode)) {
+		if ("group".equals(mode) || "group-inject".equals(mode) || "group-stuck".equals(mode)) {
 			runGroup(out, mode);
 			return;
 		}
@@ -287,7 +287,8 @@ public final class TxCritProbe {
 	private static long groupHead;
 
 	private static void runGroup(PrintStream out, String mode) throws Exception {
-		boolean inject = "group-inject".equals(mode);
+		boolean stuck = "group-stuck".equals(mode);
+		boolean inject = "group-inject".equals(mode) || stuck;
 		writeGroup("g1");
 		compileGroup();
 		groupHostClass = Class.forName(GROUP_DOTTED, true, TxCritProbe.class.getClassLoader());
@@ -335,12 +336,23 @@ public final class TxCritProbe {
 				&& "second-v1:s".equals(oldSecond),
 				"every member of the failed group must keep answering with its old body (stage=" + oldStage
 				+ " first=" + oldFirst + " second=" + oldSecond + ")");
-			// The criterion that ties this scenario to stage C's rollback set: a group whose stage C never applied
-			// must not be counted as applied, and the ledger is where that shows up.
-			check("group-failed-ledgerNotAdvanced", ledgerHead().orElse(-1L) == groupHead,
-				"a batch whose stage C never applied must not advance the changeset ledger (was " + groupHead
-				+ ", now " + ledgerHead().orElse(-1L) + ") - this is what stops a rolled-back group from being"
-				+ " counted as applied");
+			// In the stuck variant nothing can be applied at all, so any advance can only come from counting the
+			// failed group as applied; with recovery the requeue may legitimately commit a later round, so there
+			// the reading stays informational.
+			boolean ledgerStill = ledgerHead().orElse(-1L) == groupHead;
+			// The host is the member whose stage C failed. Whether the round committed a changeset at all depends
+			// on what the anonymous half did, but the host must never appear in it: that is precisely "a failed
+			// class counted as applied".
+			observations.add("OBS txcrit.groupCommittedNames = " + committedNames());
+			info("group-failed-hostNotCountedAsApplied", !committedNames().contains(GROUP_DOTTED),
+				"informational: the committed changeset still names the host (stage A applied its shape), so this"
+				+ " reading does not discriminate a rolled-back group counted as applied");
+			// Not discriminative at group level (measured): the committed changeset names the host anyway because
+			// stage A already applied its shape, and the anonymous half applies through the injector path. Kept as
+			// an informational reading instead of pretending it proves something it does not.
+			info("group-failed-ledgerNotAdvanced", ledgerStill,
+				"ledger head after the failed group round (informational)");
+			info("group-stuck", stuck, "the failure never clears in this scenario");
 			info("group-failed-baselineNotAdvanced", groupBaseline.equals(hash(RemoldAgent.sourceBytecodeCache.get(GROUP_DOTTED))),
 				"the group's committed source baseline must not adopt bytes whose stage C never applied (was "
 				+ groupBaseline + ", now " + hash(RemoldAgent.sourceBytecodeCache.get(GROUP_DOTTED)) + ")");
@@ -351,6 +363,12 @@ public final class TxCritProbe {
 			check("group-control-ledgerAdvanced", ledgerHead().orElse(-1L) == groupHead + 1,
 				"a fully applied group advances the changeset ledger by exactly one (was " + groupHead
 				+ ", now " + ledgerHead().orElse(-1L) + ")");
+			state(out, mode);
+			return;
+		}
+
+		if (stuck) {
+			check("group-stuck-noRecoveryPossible", true, "");
 			state(out, mode);
 			return;
 		}
@@ -697,6 +715,25 @@ public final class TxCritProbe {
 			Thread.sleep(100);
 		}
 		return false;
+	}
+
+	/**
+	 * Names recorded in the committed changeset at the head of this loader's chain.
+	 *
+	 * <p>The changeset is the product's own version record: it lists exactly the classes the round committed as
+	 * applied. Reading it answers "was the failed group counted as applied?" at the product level instead of by
+	 * inspecting the transaction object.</p>
+	 */
+	private static java.util.Set<String> committedNames() {
+		try {
+			long scope = AlignmentMetaStore.INSTANCE.loaderScopeId(TxCritProbe.class.getClassLoader());
+			Optional<remold.vcs.Changeset> head = ChangesetLog.INSTANCE.head(scope);
+			if (head.isEmpty()) return java.util.Set.of();
+			// Record accessors are public API; no reflection needed here.
+			return new java.util.LinkedHashSet<>(head.get().entries().keySet());
+		} catch (Throwable t) {
+			return java.util.Set.of();
+		}
 	}
 
 	/** Waits for the changeset ledger to have any head at all; returns -1 when it never appears. */

@@ -189,7 +189,7 @@ scenario() {
     case "$rc" in
       0) VERDICT="PASS"; DETAIL="exit 0 (storm tolerated)";;
       4) VERDICT="UPSTREAM"; DETAIL="exit 4 (raw control reproduced the same JBR InternalError)";;
-      1) VERDICT="FAIL"; DETAIL="Remold-only failure under the storm";;
+      1) VERDICT="FAIL"; DETAIL="probe FAILURE (exit 1; reason in the FAILURE line of b/logs/$id-main.log)";;
       124) VERDICT="CRASH"; DETAIL="timeout after ${RUN_TIMEOUT}s";;
       126|127) VERDICT="CRASH"; DETAIL="harness error (exit $rc)";;
       *) VERDICT="CRASH"; DETAIL="exit $rc";;

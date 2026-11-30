@@ -18,7 +18,7 @@ ROOT="$(cd ../../.. && pwd)"
 MAP=mutations.tsv
 OUT=results
 RUN_TIMEOUT="${RUN_TIMEOUT:-900}"
-GRADLE_ARGS=(":tests:test" "--console=plain")
+GRADLE_ARGS=(":tests:test" "--console=plain" "--no-daemon")
 
 MODE=full
 ONLY=""
@@ -74,6 +74,8 @@ while IFS=$'\t' read -r id file find replace mechanism; do
     continue
   fi
   python3 mutate.py diff "$ROOT/$file" > "$OUT/diffs/$id.diff"
+  # The XML set must belong to *this* run: an aborted predecessor leaves a partial/stale tree behind.
+  rm -rf "$ROOT/tests/build/test-results/test"
   start=$(date +%s)
   timeout "$RUN_TIMEOUT" "$ROOT/gradlew" -p "$ROOT" "${GRADLE_ARGS[@]}" > "$OUT/logs/$id.log" 2>&1
   rc=$?
@@ -110,6 +112,12 @@ while IFS=$'\t' read -r id file find replace mechanism; do
     status="NOT-RERUN"
   elif [ "${nfailed:-0}" -gt 0 ]; then
     status="killed"
+  elif [ "$rc" -ne 0 ]; then
+    # No failing test case but the build failed: the suite never really judged this mutation
+    # (worker crash, XML loss, ...). Never report that as "survived".
+    status="INCONCLUSIVE"
+  elif ! grep -q 'BUILD SUCCESSFUL' "$OUT/logs/$id.log"; then
+    status="INCONCLUSIVE"
   else
     status="survived"
   fi

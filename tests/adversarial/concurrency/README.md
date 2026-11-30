@@ -26,7 +26,13 @@ REBUILD=1 bash run.sh           # 强制重建引擎+夹具+探针
 - `JBR_HOME` 必须是 JBR（`-XX:+AllowEnhancedClassRedefinition`）；`--version` 实测 `21.0.8+9-1163.69`。
 - 一个场景一个 JVM；`run.sh` 负责判定表、负对照、以及 `rw-hotswap` 的双跑判据比较（C3 种子固定）。
 - 每个场景有 `timeout`（默认 180s，`RUN_TIMEOUT=` 可调）、`-XX:ErrorFile=b/logs/hs_err_%p.log`；
-  崩溃/超时/`hs_err` 一律记为 `CRASH`，不参与通过率。
+  崩溃/超时/`hs_err` 一律记为 `CRASH`，不参与通过率。**超时永远是 `CRASH`，不会被改判成 `PASS`/`UPSTREAM`。**
+- `gc-storm` 的"裸重定义"阶段按**墙钟预算**跑（默认 60s，`GC_STORM_BUDGET_MS=` 或
+  `-Dcg.gcStormBudgetMs` 可调，另有 `-Dcg.gcStormMaxRounds`=60 的轮数上限），不再按固定 20 次：
+  每轮是一次 VM 级 `redefineClasses`，慢 runner 上单轮就要数秒，固定次数会撞穿 180s 被判 `CRASH`
+  （"不是证据"）。预算与 `RUN_TIMEOUT` 的经验关系：预算 ×3 ≈ `RUN_TIMEOUT`，因为预算只在轮间检查，
+  最多再超一轮；预算内**一轮都没跑完**、或风暴没命中而 Remold 失败 → 判 `FAIL`（显式报出
+  `rounds/budget/elapsed`），绝不静默 `PASS`。
 - 判定与退出码：`PASS`=0、`REJECT`=3（拒绝已确认）、`HAZARD`=5（见下）、`UPSTREAM`=4（归因上游，仅
   `gc-storm`）、`FAIL`=1；任一 `FAIL`/`CRASH`/对照坏掉 → `run.sh` 退出 1。
 
@@ -39,7 +45,7 @@ REBUILD=1 bash run.sh           # 强制重建引擎+夹具+探针
 | `enummaps` | 预填 `EnumMap`/`EnumSet` 后边遍历边热更枚举（常量集不变，仅方法体） | 无 `ConcurrentModificationException`、内容/顺序/identity 不变、收敛后是新 `label()` | PASS |
 | `enum-append-reject` | 枚举**追加常量**过布局门 | 决策必须是 `REJECT`；旧宇宙完好（`values().length`、ordinal、`valueOf("C")` 仍 `IllegalArgumentException`） | REJECT |
 | `gc-pressure` | 分配线程持续 `new byte[32KB]`，阶段 A 与补丁之间强制一次 `System.gc()` | 窗口内确有 GC 完成；引用同一性与数组内容存活；补丁仍落到存活实例；收敛后新方法体 | PASS |
-| `gc-storm` | 4 线程 `System.gc()` 风暴 + 结构热更；先用**纯 `redefineClasses`**（不经 Remold）做同条件对照 | 终局要么完全未生效（v1）要么完全生效（v2+补丁），**绝不半完成**；Remold 失败但纯重定义同样失败时归因上游 | PASS / UPSTREAM |
+| `gc-storm` | 4 线程 `System.gc()` 风暴 + 结构热更；先用**纯 `redefineClasses`**（不经 Remold）在**墙钟预算 60s** 内做同条件对照 | 终局要么完全未生效（v1）要么完全生效（v2+补丁），**绝不半完成**；Remold 失败但纯重定义同样失败时归因上游；预算内 0 轮 = 无对照 = `FAIL` | PASS / UPSTREAM / FAIL（0 轮或无对照失败） |
 | `concurrent-trigger` | 8 线程同时走真实入口 `handleFileChange`+`triggerHotswap`（同一份变更） | 只真跑一轮（`@OnReload` 计数 == 1）、字段只补一次、`peakConcurrentHotswaps == 1`、重复请求幂等 | PASS |
 | `serialization` | v1 实例序列化 → 热更到 v2（新增字段）→ 旧字节反序列化；另含 `readObject` 夹具 | 旧字段完好；普通夹具新字段是类型默认 **0**（构造器初值 7 不执行）；`readObject` 夹具新字段是 **42** | PASS |
 | `serialization-old-ois` | 热更**前**创建并已读过对象的 `ObjectInputStream`，热更后继续读下一对象 | 旧字段完好；新字段若是 0/7 之外的**不确定值**则记 HAZARD（JDK 层静默损坏） | HAZARD |
@@ -64,7 +70,9 @@ REBUILD=1 bash run.sh           # 强制重建引擎+夹具+探针
 | `enummaps` 迭代次数 / 条目 / 收敛 `label()` | 478968 / 1436904 / `kind-v2`；无 CME |
 | `enum-append-reject` 决策 | `REJECT`（`enum constant set changed: [+[C] -[]]`）；旧宇宙未变 |
 | `gc-pressure` GC 次数（前→后）、窗口内 GC | 3 → 23，窗口内 1 次；引用同一性/内容存活；`v2:...:7` |
-| `gc-storm`（风暴命中时） | 纯重定义 20 次中 13 次 `InternalError`；Remold 同样失败但终局仍为 v1（未半完成）→ 归因上游 |
+| `gc-storm`（风暴命中时，`GC_STORM_BUDGET_MS=60000` 默认预算） | 纯重定义 **60 轮 / 8.8s**（先撞轮数上限 60）：18 次成功、**42 次 `InternalError`**；Remold 同样失败但终局仍为 v1（未半完成）→ `UPSTREAM`（退出码 4） |
+| `gc-storm`（预算生效档，`GC_STORM_BUDGET_MS=3000`） | 纯重定义 **20 轮 / 3.05s**（预算在轮间检查，超一轮），15 次 `InternalError` → 仍 `UPSTREAM` |
+| `gc-storm`（反空转档，`GC_STORM_BUDGET_MS=1`） | 1 轮 / 0.19s、0 次 `InternalError`；Remold 侧失败但无对照可归因 → **`FAIL`**，`run.sh` 退出码 1（`rounds=1/1ms elapsed=187ms rawErrors=0` 写进判定行） |
 | `concurrent-trigger` | `peak=1`、`reloads=1`、`applied=1`、`gen=gen-v2`；重复请求后仍 1 |
 | `serialization` 旧流 / readObject / 旧 OIS | `b=0`（`rec-v2:1:n1:0`）/ `b=42` / `b=-367429638`（每次不同） |
 | `pause-protocol` | 21129 实例、`twoPhase=true`、补丁 21129/21129、窗口内进度 12572、最大停顿 75ms（多轮 26~75ms）、校准 300ms |
@@ -98,9 +106,11 @@ REBUILD=1 bash run.sh           # 强制重建引擎+夹具+探针
 ## 归因边界（上游 JBR vs Remold）
 
 1. **`System.gc()` 风暴下的 `redefineClasses`**：4 线程紧循环 `System.gc()` 时，纯 `Instrumentation.
-   redefineClasses`（不经 Remold）20 次里 13 次抛裸 `java.lang.InternalError`；同一 JVM 里 Remold 的
-   两阶段也会失败，终局仍未半完成。→ 归因**上游 JBR**，`gc-storm` 判 `UPSTREAM`（退出码 4）；风暴没
-   命中时该场景正常 `PASS`（表示这一次被容忍），两种读数都不算 Remold 缺陷。
+   redefineClasses`（不经 Remold）在**墙钟预算内**反复重定义同一个类，裸 `java.lang.InternalError` 命中率
+   很高（本机默认预算下 60 轮命中 42 次）；同一 JVM 里 Remold 的两阶段也会失败，终局仍未半完成。→ 归因
+   **上游 JBR**，`gc-storm` 判 `UPSTREAM`（退出码 4）；风暴没命中（预算内 0 次 error）而 Remold 也成功 = 
+   `PASS`（这一次被容忍）；风暴没命中但 Remold 失败 = `FAIL`（无对照可归因）。预算大小只影响"给裸对照
+   多少次机会"，不影响判定口径。
 2. **绕过锁直接并发 `processChanges`**：探针早期版本这样做，JBR 直接 SIGSEGV
    （`ConstantPool::klass_ref_at_noresolve`，aarch64 JBR 21.0.8）。真实入口 `triggerHotswap` 先在
    `HOTSWAP_LOCK` 内取快照再进 `processChanges`，所以这不是产品路径；本次把它作为"入口契约"记录在案
@@ -116,4 +126,8 @@ REBUILD=1 bash run.sh           # 强制重建引擎+夹具+探针
   `no-trigger` 负对照（去掉重定义断言必红）与 `run.sh` 的判定门槛代替，真实实现变更的变异检查由对应
   实现批次承担。
 - 单机 2 核：各场景串行、单 JVM；`gc-storm` 的风暴命中是概率性的（同一 seed 可能 `PASS` 或
-  `UPSTREAM`，但不会 `FAIL`）；停顿/吞吐数字只用于"是否停世界/是否有 >2s 停顿"的定性判定，不作性能结论。
+  `UPSTREAM`）；`FAIL` 只在"预算内 0 轮"或"风暴未命中而 Remold 失败"时出现，这两种都是**判定**而不是噪声。
+  停顿/吞吐数字只用于"是否停世界/是否有 >2s 停顿"的定性判定，不作性能结论。
+- 墙钟预算的代价：单轮 `redefineClasses` 不可中断，所以最坏情况会超预算一轮；默认 60s 预算配 180s
+  `RUN_TIMEOUT` 留了 3 倍余量。若某台 runner 单轮就要 >60s，说明它本身已不适合跑该场景——此时应当
+  显式报 `FAIL/CRASH`（可读的"没跑完一轮"）而不是靠加循环次数去赌。

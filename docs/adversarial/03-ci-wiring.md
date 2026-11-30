@@ -1,0 +1,61 @@
+文档类型：索引（对抗探针的 CI 接线契约；实现状态以 [`docs/status.md`](../status.md) 为准）
+
+# 对抗探针的 CI 接线（nightly / 手动 / PR label）
+
+本文件只登记**接线契约**：哪些探针在什么通道上跑、用哪个运行时、凭什么判红。探针自身的场景与读数见
+各目录 `README.md`；单条命令与本地复现见 [`docs/testing-guide.md`](../testing-guide.md) §4。
+
+## 1. 触发矩阵
+
+`adversarial` job 定义在 `.github/workflows/ci.yml`，job 级 `if` 只放行三条通道：
+
+| 通道 | 触发条件 | 跑什么 |
+|:--|:--|:--|
+| nightly | `schedule: cron '0 18 * * *'` | 全套 + soak **1000 轮**档 |
+| 手动 | `workflow_dispatch`（输入 `full_soak: true` 打开 1000 轮档，默认 false） | 全套（soak 默认 100 轮） |
+| PR 保险 | `pull_request` 事件且 `github.event.label.name == 'ci:adversarial'` | 全套（soak 默认 100 轮） |
+
+三条通道各跑一次 `needs: build-native`：对抗探针会 `:core:shadowJar`，原生库必须来自**同一次运行**的
+`native-libraries` artifact（`actions/download-artifact@v7` → `core/libs`）。跨 workflow 文件无法表达
+`needs`，所以本 job 放在 `ci.yml` 内而不是独立的 `adversarial.yml`。
+
+## 2. 日常 PR 不受影响的机制
+
+两条独立约束，缺一不可：
+
+1. `pull_request.types` 显式只列 `opened / synchronize / reopened`（与 GitHub 默认一致）。`labeled`
+   不在其中，所以**给 PR 贴 label 不会重跑常规矩阵**；只有 `adversarial` job 的 `if` 认这个 label。
+2. `test` / `test-dcevm` / `build-jars` / `verify-macos` / `verify-windows` 全部带
+   `if: github.event_name != 'schedule'`；`build-native` 不设门（adversarial 要它的 artifact）。
+   于是 nightly 只产生 `build-native` + `adversarial` 两个 job，常规 CI 的耗时不变。
+
+## 3. 环境契约
+
+| 变量 | 来源 | 说明 |
+|:--|:--|:--|
+| `JAVA_HOME` | `$JAVA_HOME_25_X64`（temurin 25） | 每条探针 step 显式设置：后装的 JBR 会覆盖 setup-java 的 `JAVA_HOME`，不显式绑定就会用 JBR 17 跑 Gradle |
+| `JBR_HOME` | `steps.jbr21.outputs.path` | JBR 21（增强重定义参考腿） |
+| `JBR25_HOME` | `steps.jbr25.outputs.path` | JBR 25 |
+| `JBR17_HOME` | `steps.jbr17.outputs.path` | JBR 17 |
+| `JDK11_HOME` / `JDK17_HOME` | `$JAVA_HOME_11_X64` / `$JAVA_HOME_17_X64` | runtime-matrix 的模板版本行；缺失时该行打 `ABSENT` |
+| `FULL` | `schedule`，或 dispatch 时 `github.event.inputs.full_soak == 'true'` | soak 的 1000 轮档开关；读 dispatch 载荷而不是 `inputs` 上下文（后者只在 dispatch/reusable 存在，且布尔输入的字符串 `'false'` 按真值判断会变成真） |
+
+三个 JBR 都由 `actions/setup-java@v6` + `distribution: jetbrains` 安装，`id` 固定为
+`jbr17 / jbr21 / jbr25`。runtime-matrix 在**一次调用**里逐腿跑全部给定运行时（`JBR_HOME` /
+`JBR25_HOME` / `JBR17_HOME` / `JDK17_HOME` / `JDK11_HOME` / `JDK25_HOME`），缺失的腿自己打
+`ABSENT` 行——所以不需要再用 GitHub matrix 复制 job，也不会把 reject/soak/concurrency 重复跑三遍。
+
+## 4. 判定与证据
+
+- 四条门全部 `--strict`（reject / soak）或默认严格（concurrency / runtime-matrix）：脚本内部按业务终局
+  与退出码判红，**CI 不 grep 日志**（C1：拒绝必须可报告且可机读）。
+- `--strict` 把已知缺陷（`KNOWN-DEFECT`）从"大声报告"提升为 FAIL；`FINDING` 行（畸形输入导致的 VM 级
+  拒绝/崩溃）是读数，不计入失败计数。
+- 失败/成功都上传 `tests/adversarial/*/build/logs`（artifact `adversarial-logs`），现场不被 CI 日志截断。
+
+## 5. 边界
+
+- `schedule` 只在**默认分支**上触发；在特性分支上验证 nightly 语义只能用 `workflow_dispatch`。
+- runner 上的 JBR 17/25 由 setup-java 提供；本地开发机通常只有 JBR 21 与 JBR 25，因此本地能证明的是
+  21/25 两腿 + 模板 11/17 的 `ABSENT`/降级行，17 腿只能在 runner 上验证。
+- job 级 `timeout-minutes: 360`，soak 步 240 分钟：1000 轮档在 2 核 runner 上是最长的一步。

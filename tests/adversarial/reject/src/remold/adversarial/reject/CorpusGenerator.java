@@ -203,7 +203,7 @@ public final class CorpusGenerator {
 				RejectBytes.patchU1(b, addBody.codeOffset, 0xA7);      // goto
 				RejectBytes.patchU2(b, addBody.codeOffset + 1, 0x7FFF); // +32767, far past code_length
 			}), "add(II)I starts with goto +32767, a branch target far outside the method body");
-		addPayload("B03-stackmap-inconsistent", B, "reject", "jvm", "VerifyError", "victim",
+		addPayload("B03-stackmap-inconsistent", B, "reject", "gate", "StackMapTable declares", "victim",
 			patch(v1, b -> RejectBytes.patchU1(b, labelBody.attribute("StackMapTable").payloadOffset, 0xFF)),
 			"label(I) StackMapTable frames rewritten to full_frame where the reader expects same_frame");
 		addPayload("B04-max-stack-underflow", B, "reject", "jvm", "VerifyError", "victim",

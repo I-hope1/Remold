@@ -7,7 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **两台拓扑对抗载体落地（100 类大规模重排 / 同形 N 对 N 歧义）**：`tests/adversarial/anon-bulk` 用真实 javac 在运行期
+  生成 100 个结构相同的匿名类，按固定种子重排声明顺序、并按需改子集方法体 / 前插 / 删除，再走真实的
+  `AnonClassAligner` + `Instrumentation.redefineClasses`；终局断言是**逐个旧存活实例调用自己的业务方法报回自己身份**
+  （8 场景 × 3 种子 = 24 行，错误映射 0）。`tests/adversarial/anon-ambiguity` 造出 3 个全证据面不可区分的候选，
+  分析 / 提交 / 实例三层分开判，并配唯一证据对照组防"全拒绝也变绿"。两台载体都已登记进
+  [`tests/adversarial/plan-audit/plan.tsv`](tests/adversarial/plan-audit/plan.tsv)（`LA-X02`/`LA-X03` 由 `PARTIAL`
+  改判 `EXISTING`），读数见 [`docs/adversarial/04-lax02-anon-bulk-reorder.md`](docs/adversarial/04-lax02-anon-bulk-reorder.md)、
+  [`docs/adversarial/05-lax03-anon-ambiguity.md`](docs/adversarial/05-lax03-anon-ambiguity.md)；残余风险登记为
+  [`docs/status.md`](docs/status.md) 风险 37。
+- **"伪双射会静默对调旧实例实现"从推理变成实测**：`anon-ambiguity` 的 `live/naive-ordinal` 对照把 fail-closed 判决换成
+  "按 ordinal 造双射"，三个旧实例的 `kind()` 立刻互相串位（`a1→b2`、`a2→b1`、`kept=0/3`），该行按预期红。这条是
+  "歧义必须整族拒绝、不得从物理名/序号猜一个双射"的直接证据，不再是纸面论证。
+
 ### Fixed
+
+- **对抗 Oracle 的第一版是自我证明的（方法论教训）**：`anon-bulk` 最初用对齐器自己的 `renameMap` 推导"每个槽位应该跑
+  哪个体"，于是任何映射都"符合预期"——它把一次 99 对的交叉错配报成了绿。现在期望值只从**生成源码**推导：旧槽位要么
+  跑自己出生时那个体的文本，要么跑自己对应物的新文本，别的一律算错误映射；配套变异 M1（把第一个槽位的类文件换成
+  第二个槽位的，JVM 合法）与 M2（跳过 `redefineClasses`）都必须让场景变红，实测均被击杀。
 
 - **`serialization-old-ois` 的 exit 5 归因是错的（缺陷现场与根因）**：concurrency 探针此前把 HAZARD 写成
   "a stale ObjectStreamClass … JDK-level silent corruption"，读起来像 Remold 侧或 JVM 级描述符缓存的问题，且从未与

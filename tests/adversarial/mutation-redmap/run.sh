@@ -40,11 +40,20 @@ if [ "$MODE" = "summary" ]; then
 fi
 
 [ -f "$MAP" ] || { echo "missing $MAP" >&2; exit 1; }
-if ! git -C "$ROOT" diff --quiet; then
-  echo "worktree has tracked modifications; refusing to sweep (mutations must be the only change)" >&2
-  git -C "$ROOT" status --porcelain >&2
-  exit 1
-fi
+
+# The sweep's own output directory is the only tracked path allowed to differ: everything else means a
+# source mutation (or a stray edit) is already in the tree and the red map would be measuring that.
+clean_except_results() {
+  local dirty
+  dirty=$(git -C "$ROOT" diff --name-only | grep -v '^tests/adversarial/mutation-redmap/results/' || true)
+  if [ -n "$dirty" ]; then
+    echo "worktree has tracked modifications outside the sweep output; refusing to run:" >&2
+    echo "$dirty" >&2
+    return 1
+  fi
+  return 0
+}
+clean_except_results || exit 1
 
 mkdir -p "$OUT/logs" "$OUT/failed" "$OUT/diffs"
 [ -f "$OUT/map.tsv" ] || printf 'id\tstatus\tfailed\tjudged\ttask\texit\tsecs\n' > "$OUT/map.tsv"
@@ -82,7 +91,7 @@ while IFS=$'\t' read -r id file find replace mechanism; do
   elapsed=$(( $(date +%s) - start ))
   # Restore first: nothing below may leave the tree mutated even if parsing fails.
   git -C "$ROOT" checkout -- "$file"
-  if ! git -C "$ROOT" diff --quiet; then
+  if ! clean_except_results; then
     echo "  RESTORE FAILED for $file - stopping" >&2
     printf '%s\tRESTORE-FAIL\t0\t0\t-\t%s\t%s\n' "$id" "$rc" "$elapsed" >> "$OUT/map.tsv"
     exit 1

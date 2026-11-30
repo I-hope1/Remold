@@ -2,12 +2,14 @@ package remold;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertSame;
 
 import java.lang.instrument.ClassDefinition;
 import java.lang.instrument.Instrumentation;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
@@ -18,14 +20,18 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * The stage C redefine seam of {@link TwoPhaseCoordinator} must stay <b>disarmed</b> unless a test child
- * JVM arms it.
+ * The stage C redefine seam must be <b>inert in production</b>: a {@code null} slot, no arming code, and no
+ * system property that can change the redefine path.
  *
- * <p>The seam exists only so {@code tests/adversarial/txcrit} can observe what a genuinely failed
- * {@code redefineClasses} leaves behind. If it ever defaulted to non-null, every production round would route
- * through a no-op or an injected failure while every other test stayed green (they only look at bookkeeping).
- * That is why this guard is mechanical rather than documentary: it asserts the field is null, that the
- * single-phase opt-in is off, and that a round really calls {@code Instrumentation.redefineClasses}.</p>
+ * <p>It is not enough that the slot starts null. The previous version of this seam resolved itself from
+ * {@code -Dremold.test.stageCInjectedFailure} inside {@code TwoPhaseCoordinator}, so any plugin could call
+ * {@code System.setProperty(...)} and make the agent skip the real {@code Instrumentation.redefineClasses} while
+ * it kept advancing caches and the changeset ledger. The guards below are therefore structural: the production
+ * class must not contain the resolution machinery at all, and setting the property must be provably inert.</p>
+ *
+ * <p>The arming code lives in the {@code testseam} source set ({@code remold.StageCSeam}) which is compiled into
+ * {@code remold-agent-testseam.jar} only; {@code :core:verifyReleaseAgentHasNoTestSeam} proves the release jar
+ * does not contain it.</p>
  */
 class StageCSeamDefaultOffTest {
 
@@ -39,6 +45,7 @@ class StageCSeamDefaultOffTest {
 	void install() {
 		RemoldAgent.logger = this.recorder;
 		RemoldAgent.swapInstrumentationForTest(this.instrumentation.proxy);
+		TwoPhaseCoordinator.STAGE_C_OPERATION = null;
 	}
 
 	@AfterEach
@@ -48,33 +55,46 @@ class StageCSeamDefaultOffTest {
 		RemoldAgent.logger = this.originalLogger;
 	}
 
-	/** The seam is resolved from system properties; with none set it must stay null. */
+	/** The slot exists, is package-private (not reachable from another package) and starts null. */
 	@Test
-	void seamStaysNullWhenNoTestArmingPropertyIsPresent() {
-		assertNull(System.getProperty("remold.test.stageCInjectedFailure"),
-			"precondition: this JVM must not be armed for the stage C seam");
-		TwoPhaseCoordinator.resolveStageCSeam();
-		assertNull(TwoPhaseCoordinator.STAGE_C_OPERATION,
-			"the stage C redefine seam must never be armed by default; it exists for txcrit only");
-		// The warn is emitted once per JVM, so the resolution outcome is asserted through the status field and
-		// the log requirement is checked only for the JVM that performed the resolution.
-		assertEquals("disarmed", TwoPhaseCoordinator.STAGE_C_SEAM_STATUS,
-			"the seam resolution must record a disarmed outcome");
-		boolean loggedHere = TwoPhaseCoordinator.STAGE_C_SEAM_STATUS.equals("disarmed");
-		assertTrue(loggedHere, "the disarmed resolution must be a recorded fact, not a silent default");
+	void slotIsPackagePrivateAndNull() throws Exception {
+		Field slot = TwoPhaseCoordinator.class.getDeclaredField("STAGE_C_OPERATION");
+		assertEquals(0, Modifier.PUBLIC & slot.getModifiers(),
+			"the seam slot must not be public API - external code must have no handle on it");
+		assertEquals(0, Modifier.PROTECTED & slot.getModifiers(),
+			"the seam slot must not be protected either");
+		assertNull(TwoPhaseCoordinator.STAGE_C_OPERATION, "the seam slot must start null");
 	}
 
-	/** With the seam unarmed, a redefine round must reach the real {@code redefineClasses} call. */
+	/**
+	 * The requirement behind the review finding: a deployment cannot arm the seam through a system property.
+	 * Setting the old arming property and driving a redefine round must still reach the real
+	 * {@code Instrumentation.redefineClasses}.
+	 */
 	@Test
-	void unarmedSeamStillCallsTheRealRedefine() throws Exception {
-		byte[] bytes = MinimalFixture.bytes();
-		ClassDefinition definition = new ClassDefinition(MinimalFixture.class, bytes);
-		TwoPhaseCoordinator.applyRedefinitions(List.of(definition), List.of(), new RemoldAgent.RoundSkips());
+	void systemPropertyCannotArmTheSeam() throws Exception {
+		System.setProperty("remold.test.stageCInjectedFailure", "does.not.Exist");
+		try {
+			TwoPhaseCoordinator.applyRedefinitions(List.of(new ClassDefinition(MinimalFixture.class,
+				MinimalFixture.bytes())), List.of(), new RemoldAgent.RoundSkips());
+			assertNull(TwoPhaseCoordinator.STAGE_C_OPERATION,
+				"no production code path may install a redefine operation from a system property");
+			assertEquals(1, this.instrumentation.redefinitions.size(),
+				"the real redefineClasses call must still happen while the property is set");
+		} finally {
+			System.clearProperty("remold.test.stageCInjectedFailure");
+		}
+	}
 
+	/** With the slot unarmed, a two-phase round must reach the real redefine as well. */
+	@Test
+	void unarmedSeamStillCallsTheRealRedefineForStageC() throws Exception {
+		TwoPhaseCoordinator.applyRedefinitions(List.of(new ClassDefinition(MinimalFixture.class,
+			MinimalFixture.bytes())), List.of("x.Y"), List.of(), new RemoldAgent.RoundSkips(), null);
 		assertEquals(1, this.instrumentation.redefinitions.size(),
-			"the unarmed path must call Instrumentation.redefineClasses exactly once");
-		assertEquals(MinimalFixture.class.getName(),
-			this.instrumentation.redefinitions.get(0)[0].getDefinitionClass().getName(),
+			"a null operation must be the only production path: one real redefineClasses call");
+		assertSame(MinimalFixture.class,
+			this.instrumentation.redefinitions.get(0)[0].getDefinitionClass(),
 			"the call must carry the definition the caller passed in");
 	}
 

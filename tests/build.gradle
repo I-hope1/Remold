@@ -1968,7 +1968,9 @@ check.dependsOn verifyLogLanguage
 // StackMapTable 不一致三类回归每次都拦。G 组（增强 JBR 崩机回归，需要 JBR + 会主动触发 JVM 崩溃）与
 // soak / concurrency / runtime-matrix 留在 nightly 与 `ci:adversarial` label 通道（docs/adversarial/03-ci-wiring.md）。
 // 判定仍由 tests/adversarial/reject/run.sh 自己给出：本任务只负责选组（--skip-jbr）与退出码透传，
-// 不复制第二份判定表。`-PrejectCorpusFull=true` 跑全部 A-F + CTRL 条目。
+// 不复制第二份判定表。默认只跑 4 条代表形态（每条对应一类独立失败原因 + 负向对照）；`-PrejectCorpusFull=true`
+// 跑全部 A-F + CTRL 条目（约 33s，nightly / `ci:adversarial` label 通道等价覆盖）。
+// 语料/运行时校准记录在 corpus/calibration.json，run.sh 与 build.sh 都会在主版本漂移时响亮失败。
 def rejectCorpusJdk21 = providers.provider {
 	try {
 		javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(21) }
@@ -1978,6 +1980,11 @@ def rejectCorpusJdk21 = providers.provider {
 	}
 }
 
+// PR `check` stays on one representative per independent failure cause (illegal opcode / StackMapTable
+// structure / legacy class major) plus the CTRL negative control - that is the tiering rule: one test, one
+// failure reason; a table-driven corpus is a runner + data table, not a test per row. The full A-F + CTRL
+// corpus (~33 s) runs on nightly / the `ci:adversarial` label channel, or locally via `-PrejectCorpusFull=true`.
+// The corpus guards its own calibration (javac major and judging-runtime major live in corpus/calibration.json).
 def rejectCorpusFastEntries = "B01-illegal-opcode,B03-stackmap-inconsistent,B08-legacy-class-major,CTRL-valid-v2"
 
 tasks.register("rejectCorpusJvm", Exec) {

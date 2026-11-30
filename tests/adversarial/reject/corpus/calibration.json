@@ -1,0 +1,8 @@
+{
+  "schema": "remold-reject-corpus-calibration/1",
+  "note": "The committed payload bytes are a function of the javac that compiled fixtures/, and the expected verdicts are calibrated on one runtime major: B04 max_stack, C04 bad bootstrap index and E01 wrong return type were measured to behave differently on a JDK 25 child. A major-version change in either side must fail the runner loudly instead of silently re-baselining the gate; re-calibrate deliberately (regenerate, review the corpus diff, update this file) and record why.",
+  "javacVersion": "21.0.13",
+  "javacMajor": 21,
+  "runtimeVersion": "21.0.13",
+  "runtimeMajor": 21
+}

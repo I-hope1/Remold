@@ -1,0 +1,169 @@
+# 专项对抗测试计划：七方向逐条缺口审计与派工任务书
+
+> **文档类型**：设计规格（本文件只定义"要写什么测试、按什么口径判定"；机制状态、残余风险与验收证据一律以 [`docs/status.md`](../status.md) 为准）
+>
+> 机器可校验的数据表是与本文件同目录交付的 [`tests/adversarial/plan-audit/plan.tsv`](../../tests/adversarial/plan-audit/plan.tsv)，
+> 用 `bash tests/adversarial/plan-audit/check.sh` 校验（行数、状态枚举、证据路径存在性、`EXISTING` 行的符号可 grep）。
+
+## 1. 审计方法
+
+**输入**：用户给出的七方向攻击清单（IF/LA 各 10 条、两阶段事务 10 条 + 1 条核心判据、Mixin 10 条 + 3 条不变量、
+物理布局/缓存 10 条、Enum/静态/JIT 7 条、真实环境 11 条，合计 **72 行**）。
+
+**读了什么**（只读取证，未改任何被测代码）：
+
+| 类别 | 具体对象 |
+|:--|:--|
+| 状态与索引 | `docs/status.md`、`docs/code-map.md`、`docs/testing-guide.md`、`docs/adversarial/00-coverage-map.md`、`docs/adversarial/02-gap-backlog.md` |
+| JUnit 层 | `tests/src/**`（234 个测试类、1527 条用例；逐类抽出 `@Test` 方法名建索引后再逐条对齐） |
+| 探针层 | `tests/adversarial/{reject,soak,concurrency,runtime-matrix,runtimecache,objectgraph,mutation-redmap}/`、`tests/ktfix/` |
+| 任务接线 | `tests/build.gradle` 的 `initFixOracle` / `p05Probe` / `dcevmProbeSuite` / `mixinProbe` / `e2eProbe` / `fullCheck` / `probeAll` / `rejectCorpusJvm` 定义 |
+| 上一轮实测 | [`docs/testing/01-mutation-red-map.md`](01-mutation-red-map.md)（13 条变异，8 killed / 5 survived） |
+
+**判定口径**（`EXISTING` 的门槛刻意设高，README 说"有"一律不算）：
+
+| 状态 | 判定 |
+|:--|:--|
+| `EXISTING` | 有真实载体（`类#方法` 或探针脚本/任务），且断言落在**业务终局**（字段值/引用同一性/进程存活/报告内容），能指出断言到哪一层 |
+| `PARTIAL` | 有载体但只覆盖二维中的一维（如只测顺序不测并发、只测单元层不测端到端、只测驱动不测 VM），缺口写在"缺什么"列 |
+| `MISSING` | 仓库内没有可用载体；"缺什么"列给出 ≤2 行最小可行夹具 |
+| `NEEDS_REAL_JBR` | 机制依赖**增强重定义 / VM 层行为**（`AllowEnhancedClassRedefinition` 下的槽位、VM 级崩溃、C1/C2 折叠），纯 JVM 造不出 |
+| `UNVERIFIED` | 本审计无法确证（无源码/无夹具/无读数），不冒充 `MISSING` |
+
+**证据校验机制**：`plan.tsv` 每行的 `evidence` 列是 `PATH#Symbol`（`;` 分隔）。`check.sh` 逐行验证
+① 状态∈五枚举；② 每个 PATH 在仓库内真实存在；③ `EXISTING` 行至少一个 Symbol，且该 Symbol 以
+`方法名(` 或整词形式出现在该载体里（防止截断名/凭空名蒙混）；④ 数据行数 = 表头 `# COUNT 72`。
+**本表通过**：`PLAN AUDIT OK`，`rows=72`。
+
+## 2. 七方向大表（72 行）
+
+计数：`EXISTING=17`、`PARTIAL=36`、`MISSING=17`、`NEEDS_REAL_JBR=2`、`UNVERIFIED=0`。
+
+> `env` 列：`stock`＝标准 HotSpot 即可；`JBR`＝需要增强重定义运行时；`real`＝需要真实游戏/服务端。
+> 一行同时有 stock 与 JBR 证据时以缺口所需环境为准。
+
+| 编号 | 攻击内容 | 状态 | 证据（载体内符号） | 缺什么 / 备注 | env |
+|:--|:--|:--|:--|:--|:--|
+| IF-X01 | 依赖拓扑：批次内 A 依赖 B 的初始化结果时，补丁顺序/可见性正确 | **PARTIAL** | `InitFixBatchLoopTest.java#batchFailureIsolatesBadInstancesRespectsBudgetAndPropagatesFatalLinkageError`<br>`InitFixBatchLoopTest.java#batchMethodUpdatesInstancesWithExactStatsAndPreservesForceAndSelfScope` | 只覆盖同一批次内逐实例隔离与统计口径，没有“A 的初值依赖 B 先补”的有向拓扑夹具；依赖链目前由 closure 静态分析保证，无运行期终局断言 | stock |
+| IF-X02 | 多 RETURN 构造器：每个 return 路径都注入补丁 | **PARTIAL** | `InitFixUnexpressibleInitTest.java#missingInitializerInConstructorsIsNotTreatedAsUnexpressible` | 断言的是“缺构造器不报 unexpressible”，没有“构造器含 3 个以上 return / 提前 return”时每个出口都注入的终局断言 | stock |
+| IF-X03 | 多层继承 + 同名字段遮蔽：补到声明层而不是子类槽位 | **PARTIAL** | `InitializerDriftTest.java#inheritedFieldWithParentReinitGetsDedicatedWarning`<br>`RemovedMemberReadersTest.java#hidingSubclassFieldIsNotAReader` | 遮蔽只在“读者扫描/漂移告警”层被断言；热更后“父类字段被写、子类同名字段不被写”的实例终局无用例（另见 docs/runtime/05 的 JBR 槽位污染边界） | JBR |
+| IF-X04 | 子类具名类 + 匿名类混合实例：两类实例都要补到 | **EXISTING** | `InitFixBatchLoopTest.java#fusedBatchGroupUpdatesMultiFieldHostWithExactStatsAndActiveMask`<br>`StageASkeletonTest.java#liveConstructorVariantInitialisesInstancesCreatedInTheWindow` | 批次驱动同时覆盖具名宿主与 fused 组；断言落在实例字段终值 + 统计口径 | stock |
+| IF-X05 | 扫描前后创建的实例：扫描后新建的实例也要拿到补丁 | **EXISTING** | `InitFixSnapshotTimingTest.java#instanceCreatedAfterSnapshotIsStillPatched`<br>`StageASkeletonTest.java#newInstancesStayAtDefaultUntilInjectionRuns` | 快照后建实例仍被补；Stage A 窗口内新实例的默认值语义也有断言 | stock |
+| IF-X06 | 扫描期并发创建实例（读写竞争） | **MISSING** | — | 无并发夹具：现有用例都是单线程建实例。最小夹具：N 线程在 redefine 期间持续 new + 读字段，断言不出现半初始化值或至少 fail-closed 跳过 | stock |
+| IF-X07 | 中途 LinkageError 的熔断范围（只停当前类 vs 整个批次） | **PARTIAL** | `InitFixBatchLoopTest.java#fusedBatchDriverIsolatesMidLoopFailuresRespectsBudgetAndPropagatesFatalLinkageError` | 批次级熔断有断言；但“LinkageError 熔断后同批其余类是否继续”只到探针方法级，缺少“熔断类后续轮次不再被记账”的终局；另见红图谱 m06：isolatableLinkFailure 的窄判定无测试（docs/testing/01-mutation-red-map.md） | stock |
+| IF-X08 | 依赖链中间失败隔离：中间节点失败不得污染上下游 | **PARTIAL** | `InitFixBatchLoopTest.java#batchFailureIsolatesBadInstancesRespectsBudgetAndPropagatesFatalLinkageError` | 隔离在“同批逐实例”层有断言；跨类依赖链（A→B→C 中间失败）无夹具 | stock |
+| IF-X09 | 连续多轮初值修改与 FieldLedger 代际 | **EXISTING** | `RemovedFieldDebtTest.java#deletingTheFieldReleasesOnlyItsOwnDebt`<br>`LedgerResetAndBootstrapSlotTest.java#resetClearsForgottenCounters` | 代际台账的“删除即释放本字段债务”与“重置清计数”都有断言；连续多轮由 VCS 探针补充（见 PH-X10） | stock |
+| IF-X10 | 同字段多线程竞争 CAS（条件写不得覆盖新值） | **PARTIAL** | `UpdateRefConcurrencyTest.java#testCompositeActionConcurrency`<br>`InitFixBatchLoopTest.java#batchConditionalExpectedWritesAndRecordsReplayStats` | 有并发容器与条件写计数断言；缺少“两个线程同时按旧初值 CAS 打同一字段，只有一个成功、另一个跳过”的终局；红图谱 m05 显示 PENDING 弱键本身无测试（docs/testing/01-mutation-red-map.md） | JBR |
+| LA-X01 | 100 个相似 Lambda 中间插入一个：旧 callsite 不得错绑 | **EXISTING** | `LambdaAlignTortureTest.java#appendingLambdaShiftsEveryOldSlot`<br>`LambdaAlignTortureTest.java#multiRoundInsertionKeepsEveryOldSlot` | 插入位移 + 多轮插入后每个旧槽位仍绑旧体的断言；规模为夹具生成而非字面 100 | stock |
+| LA-X02 | 100 个相似匿名类重排 | **PARTIAL** | `AnonClassReproJUnitTest.java#s02_swapPositions`<br>`AnonClassAmbiguityTest.java#renumberingDoesNotChangeContentHash` | 有 2 元重排与内容哈希稳定性；百级规模与“重排后宿主 group 仍完整”无断言 | JBR |
+| LA-X03 | 同形 N 对 N 歧义（多个结构相同候选） | **PARTIAL** | `AnonLayoutGateAmbiguityTest.java#layoutGateMustNotTurnTwoToOneAmbiguityIntoAFakeBiUniquePair`<br>`LambdaAlignTortureTest.java#consumerDistinguishesSameShapeLambdasInOneMethod` | 歧义必须放行而不是伪造双射这条有断言；但 N>2 的同形歧义与“歧义时整族拒绝”的终局缺失 | JBR |
+| LA-X04 | 捕获变量类型变更 | **PARTIAL** | `FieldDescriptorMaskTest.java#primitiveTypeChangeStillDistinguished`<br>`LambdaBridgeAlignTest.java#droppingACaptureBuildsABridgeOntoTheNewBody` | 字段描述符层的类型变更区分有断言；Lambda 捕获变量类型变更后的对齐/桥接无专门用例 | JBR |
+| LA-X05 | 捕获数量变更 | **EXISTING** | `LambdaBridgeAlignTest.java#droppingACaptureBuildsABridgeOntoTheNewBody`<br>`CellLambdaBatchAlignTest.java#earlierClassInBatchKeepsItsAuthoritativeMapping` | 捕获减少会桥接到新体；“每类各自权威映射不被借用”也有断言 | JBR |
+| LA-X06 | 局部类内嵌匿名类连续位移 | **PARTIAL** | `HostAnchorTest.java#nestedLambdaLeafDisambiguation`<br>`AnonRenamePropagationTest.java#aRenumberedClassMustBeInjectedNotLazyLoaded` | 嵌套叶节点消歧与重编号注入有断言；连续多轮位移下的组完整性无用例 | JBR |
+| LA-X07 | Lambda + 匿名类同时增删 | **PARTIAL** | `SwitchMapAlignTest.java#c_fieldInitAnonDeleted_switchAdded`<br>`AlignedAnonSlotCompletenessTest.java#everyNewAnonymousClassGetsATargetSlot` | switch-map 维度的混合增删有断言；Lambda 与匿名同批增删的整族提交无断言 | JBR |
+| LA-X08 | 同宿主多轮前插/删除 | **EXISTING** | `LambdaAlignTortureTest.java#multiRoundInsertionKeepsEveryOldSlot`<br>`LambdaAlignTortureTest.java#deletedSlotLeavesGhostInsteadOfBeingReused` | 多轮插入 + 删除后槽位不复用（留 ghost）都有断言 | JBR |
+| LA-X09 | 宿主方法重命名 | **PARTIAL** | `LambdaAlignTortureTest.java#deserializeLambdaImplNamesFollowRenames`<br>`RemovedMemberReadersTest.java#overriddenMethodRemovalFallsBackToSuperclass` | `$deserializeLambda$` implName 跟随重命名有断言；宿主方法整体改名后匿名类 group 迁移无终局用例 | JBR |
+| LA-X10 | 不同 ClassLoader 同名匿名类 | **PARTIAL** | `EphemeralLoaderArbitrationTest.java#predictionCopyMustNotShadowTheLiveClass`<br>`AlignmentMetaEquivalenceTest.java#loaderIsolatesMetadata` | 预测副本不得遮蔽、元数据按 loader 隔离有断言；两家 loader 各自热更同一宿主名下的匿名类并行推进无用例 | JBR |
+| TX-X01 | Stage A 成功 + Stage B 失败：整批回滚 | **EXISTING** | `DynamicTwoPhaseRedefineTest.java#addedInitializedFieldRunsStageAThenPatchThenStageC`<br>`BytecodeGateTransactionTest.java#rejectedClassTransactionIsNotCommittedWhileItsSiblingCommits` | Stage A→patch→C 的正常序列与“被拒类不进提交”都有断言 | JBR |
+| TX-X02 | Stage B 完成 10% 后失败：已写字段不得留下半完成 | **MISSING** | — | 无“部分字段已写再失败”的夹具。最小夹具：两字段 host，让第二个字段写入抛错，断言第一个字段要么回滚要么被 ledger 记为未补且报告一致 | JBR |
+| TX-X03 | Stage C 失败：整批不得提交 | **PARTIAL** | `BytecodeGateTransactionTest.java#emptyTwoPhaseRoundRollsBackInsteadOfCommitting`<br>`VcsCommitGateTest.java#refusesRolledBackBatch` | “空轮/回滚不提交”在驱动层有断言；Stage C 自身的失败路径（redefine 抛错）无端到端用例，见 TX-CRIT | JBR |
+| TX-X04 | Stage C 进行中新请求到达：不得交错提交 | **MISSING** | — | 无并发提交夹具。最小夹具：Stage C 阻塞在 redefine 前，另一线程提交新 Changeset，断言第二轮串行等待或显式拒绝，绝不交错 | JBR |
+| TX-X05 | 同批 A 类成功、B 类失败 | **EXISTING** | `BytecodeGateTransactionTest.java#rejectedClassTransactionIsNotCommittedWhileItsSiblingCommits`<br>`InitFixBatchLoopTest.java#batchFailureIsolatesBadInstancesRespectsBudgetAndPropagatesFatalLinkageError` | 同批部分成功/部分被拒的提交边界有断言 | JBR |
+| TX-X06 | A 依赖 B 且 B 失败：A 必须一起回滚 | **PARTIAL** | `StageAConsistencyTest.java#injectedHostStillChecksLoadedAnon`<br>`StageAConsistencyTest.java#loadedHostMissingFromOkRollsBack` | 宿主/匿名成组回滚有断言（loadedHostMissingFromOkRollsBack）；跨类依赖（A 依赖 B 的初始化）失败后的回滚链无夹具 | JBR |
+| TX-X07 | 回滚过程中再异常：不得吞掉原始错误 | **MISSING** | — | 无“回滚路径二次异常”的夹具。最小夹具：注入 rollback 期间的 RuntimeException，断言原始失败原因仍出现在报告里且批未提交 | JBR |
+| TX-X08 | VM 级不可恢复错误（InternalError/段错误）后的状态 | **NEEDS_REAL_JBR** | `BytecodeGateTransactionTest.java#emptyRoundRollsBackInsteadOfCommitting` | 纯 JVM 造不出“redefine 走到 VM 崩”的现场：需要 JBR + AllowEnhancedClassRedefinition，且必须子进程隔离观察退出码/hs_err | JBR |
+| TX-X09 | 重复提交同一 Changeset（幂等） | **PARTIAL** | `VcsCommitGateTest.java#commitsOnlyWhenTheWholeBatchApplied`<br>`CellPropertyLifecycleTest.java#concurrentStatsAndClearsDoNotThrow` | 提交门判据有断言；同一 Changeset 重复提交的幂等/去重无端到端用例（VCS 层有探针，见 PH-X10） | JBR |
+| TX-X10 | 回滚后再提交同一新版本 | **MISSING** | — | 无“回滚→再提交同一版本”的序列夹具。最小夹具：失败一轮后重提同字节，断言链前进恰一代、无重复 seq | JBR |
+| TX-CRIT | 核心判据：Stage C 失败后能否区分「旧版本仍可用」与「JVM 已不可信」 | **MISSING** | — | 这正是缺口：仓库没有任何断言把“Stage C 失败后的类可用性”与“VM 可信度”分开。见本文件 §4 的真机验证方案（子进程 + 旧版本调用 + 后续合法热更） | JBR |
+| MX-X01 | @Inject 方法增删 | **PARTIAL** | `MixinMemberAlignTest.java#methodOrderMatchesBaselineAndNewMembersGoLast`<br>`MixinMemberAlignTest.java#generatedNamesAreMappedBackAndCallSitesRewrite` | 成员顺序与生成名映射有断言；@Inject 增删后的注入点集合正确性依赖端到端探针（mixinProbe），单测层未断言注入点 | JBR |
+| MX-X02 | @At 注入点变更 | **MISSING** | — | 无“@At 目标变更”的夹具。最小夹具：v1 注入 RETURN、v2 注入 HEAD，断言旧调用点行为按新注入点生效且不重复注入 | JBR |
+| MX-X03 | @Unique 成员增删 | **PARTIAL** | `MixinMemberAlignTest.java#modifiedBodyIsKeptNotReverted`<br>`MixinMemberAlignTest.java#reorderedInputWithoutRenameStillGetsOrdered` | @Unique 与目标类缓存字段同址的风险由布局门兜底；@Unique 自身增删无专门用例 | JBR |
+| MX-X04 | Mixin 类删除 | **PARTIAL** | `MixinConfigDiffTest.java#incompleteArrayIsRejectedInsteadOfTreatedAsEmpty`<br>`MixinClassInfoSyncTest.java#degradesToAnEmptyTokenWhenTheTransformerHasNoProcessor` | 配置差分的“不完整当空”有断言；Mixin 类被删除后目标类是否被回退/保留旧体无终局用例 | JBR |
+| MX-X05 | mixins.json 变更 | **EXISTING** | `MixinConfigDiffTest.java#parsesCommonMixinsArray`<br>`MixinConfigDiffTest.java#missingKeyMeansEmptyArray` | 配置解析与缺键语义有断言 | stock |
+| MX-X06 | Mixin 内部类新增 | **EXISTING** | `MixinInnerClassHotSwapTest.java#collectsOnlyTheMixinsOwnInnerClasses`<br>`MixinInnerClassHotSwapTest.java#unknownSyntheticClassIsNeverShortCircuited` | 只收集自己的内部类、未知合成类不短路，均有断言 | JBR |
+| MX-X07 | 匿名类捕获变量变更（Mixin 生成的匿名类） | **PARTIAL** | `LambdaBridgeAlignTest.java#droppingACaptureBuildsABridgeOntoTheNewBody`<br>`MixinSyntheticGateTest.java#rejectsCandidateThatDropsAnAlreadyLoadedConstructor` | 捕获减少的桥接与“丢捕获即拒绝”两侧各有断言；Mixin 生成匿名类的捕获变更端到端无用例；红图谱 m11 另证 AnonHostResolver.groupHost 的 adopt 分支无测试 | JBR |
+| MX-X08 | 目标类与 Mixin 同批热更 | **EXISTING** | `MixinHotSwapWiringTest.java#aRejectedSyntheticClassAlsoStopsTheHostTargetRedefine`<br>`MixinHotSwapWiringTest.java#theInnerClassPhaseCountsExecutedThroughTheSameExit` | 合成类被拒时宿主目标一起停，同一出口计数，均有断言 | JBR |
+| MX-X09 | 两个 Mixin 同改一个目标类 | **PARTIAL** | `MixinSyntheticGateTest.java#rejectsEveryCandidateOnceTheHostBatchIsBlocked` | 宿主批次被阻塞时全部候选都拒有断言；两个 Mixin 的成员合并顺序与冲突无专门用例 | JBR |
+| MX-X10 | Mixin 与 ClassInfo/模板三者一致性（端到端） | **PARTIAL** | `ClassInfoMemberSyncTest.java#newFieldIsAddedToTheStaleClassInfo`<br>`ForgeClassInfoSyncTest.java#syncRunsBeforeReloadSoNewMembersAreVisibleToTheConformCheck` | 模板→ClassInfo 同步有断言；ClassInfo→最终字节码这一段只靠 mixinProbe 端到端，单测层无 | JBR |
+| MX-INV-1 | 不变量：注入模板 = ClassInfo = 最终字节码 | **PARTIAL** | `ClassInfoMemberSyncTest.java#addedMembersAreRolledBackWhenReloadIsRejected`<br>`MixinMemberAlignTest.java#methodOrderMatchesBaselineAndNewMembersGoLast` | 两两一致有断言，三者同轮全等的断言缺失（需端到端字节码比对） | JBR |
+| MX-INV-2 | 不变量：合成匿名类不安全时宿主不得单独提交 | **EXISTING** | `MixinHotSwapWiringTest.java#aRejectedSyntheticClassAlsoStopsTheHostTargetRedefine`<br>`BytecodeGateTransactionTest.java#rejectedAnonymousClassKeepsItsWholeGroupOutOfTheCommit` | 两条独立用例各断言一次（合成类被拒→宿主不提交；匿名类被拒→整族不提交） | JBR |
+| MX-INV-3 | 不变量：拒绝后同会话可正确恢复捕获列表 | **MISSING** | — | 无“拒绝→同会话再热更→捕获列表正确”的序列夹具。最小夹具：一次被拒的捕获变更后，重新提交正确版本，断言旧槽位仍绑旧体、新槽位绑新体 | JBR |
+| PH-X01 | 父类加字段 + 子类旧 VarHandle | **PARTIAL** | `SuperclassDriftGateTest.java#testDeepInheritanceDrift`<br>`01-offset-and-reflection-cache.md` | 深继承漂移的持有者判据有断言；子类持有的旧 VarHandle 在父类加字段后是否失效，无运行期终局 | JBR |
+| PH-X02 | 父类删字段、子类仍读 | **EXISTING** | `RemovedMemberReadersTest.java#readerThroughSubclassOwnerIsFound`<br>`RemovedMemberReadersTest.java#crossBranchInheritanceStillReachesTheDeletedImplementation` | 批次外读者按 owner 向上分派查找，父类删字段的读者能被找到并拒绝 | stock |
+| PH-X03 | 父子同名字段（遮蔽） | **PARTIAL** | `RemovedMemberReadersTest.java#hidingSubclassFieldIsNotAReader`<br>`RemovedMemberReadersTest.java#staticFieldAbsorbedBySuperclassIsABenignFallback` | 遮蔽不算读者、静态字段被父类接住属良性回退，有断言；热更后写遮蔽字段的槽位归属无运行期终局（docs/runtime/05） | JBR |
+| PH-X04 | 多层继承同时加字段 | **PARTIAL** | `SuperclassDriftGateTest.java#testBaseSelfFieldsNotMistaken`<br>`SuperclassDriftGateTest.java#testExactHolderRejected` | 持有者判据覆盖多层；同轮多类各加字段的布局重排无端到端终局 | JBR |
+| PH-X05 | 第三方反射缓存提前初始化 | **PARTIAL** | `InventedSlotScopeTest.java#productionWriteAndReceiptKeepEachLoadersInventedNames`<br>`01-offset-and-reflection-cache.md` | invented slot 作用域有断言；第三方框架（如 Gson/ASM）在热更前缓存 Field 的情形无夹具 | JBR |
+| PH-X06 | 热更后复用旧 Field 对象 | **PARTIAL** | `InventedSlotScopeTest.java#receiptWithoutPendingDoesNotWipeAnotherLoadersNames` | 旧名字不被错误清除有断言；旧 Field 对象读新布局的终局无用例 | JBR |
+| PH-X07 | 多 ClassLoader 同名父类 | **PARTIAL** | `EphemeralLoaderArbitrationTest.java#genuineChildLoaderStillWins`<br>`AlignmentMetaEquivalenceTest.java#loaderIsolatesMetadata` | loader 仲裁与元数据隔离有断言；同名父类在两 loader 下同时热更的布局漂移无用例 | JBR |
+| PH-X08 | 结构变化后序列化往返 | **MISSING** | — | 全仓 `ObjectOutputStream` 命中为 0（docs/adversarial/02-gap-backlog.md #4 已登记）。最小夹具：V1 序列化→redefine 加字段→反序列化，断言新字段终值三选一写死 | JBR |
+| PH-X09 | 删除成员但批次外常量池读者 | **EXISTING** | `RemovedMemberReadersTest.java#compileTimeConstantsLeaveNoFieldrefInReaders`<br>`RemovedMemberReadersTest.java#interfaceFieldHijackIsIncompatibleAccess` | 编译期常量不留 fieldref、接口字段劫持判为 ICCE，均有断言 | stock |
+| PH-X10 | LayoutPredictor 与真机交叉比对 | **PARTIAL** | `README.md`<br>`DerivedDataEquivalenceTest.java#cacheOnOffProduceIdenticalBytesAndResults` | 缓存开关等价性有断言；预测布局与真机偏移的交叉比对只在 runtimecache 探针（手动跑），门禁内无 | JBR |
+| EN-X01 | Enum 顺序变更必须拒绝 | **PARTIAL** | `EnumAlignmentGateWiringTest.java#reorderedEnumConstantsSurviveMixinMemberAlignment`<br>`04-enum-constant-append-infeasibility.md` | 对齐层不许把重排洗白有断言；`docs/runtime/04` 已定性“追加常量不可行”，但“顺序变更整类拒绝”的端到端（含旧 ordinal 读）无夹具 | JBR |
+| EN-X02 | 常量集合变更必须拒绝 | **PARTIAL** | `EnumAlignmentGateWiringTest.java#prependedEnumConstantSurvivesMixinMemberAlignment`<br>`04-enum-constant-append-infeasibility.md` | 前插常量不被洗白有断言；集合增删后旧 ordinal 调用方行为无终局断言 | JBR |
+| EN-X03 | Mixin 对齐不得绕过 Enum 安全门 | **EXISTING** | `EnumAlignmentGateWiringTest.java#bodyOnlyEnumChangeIsNotDisturbedByAlignment`<br>`EnumAlignmentGateWiringTest.java#plainEnumIsNotTreatedAsMixinTarget` | body-only 枚举不被当作 Mixin 目标、普通枚举不受对齐影响，均有断言 | stock |
+| EN-X04 | 静态初值变更不得误报重置 | **PARTIAL** | `InitializerDriftTest.java#staticFieldIsNotCovered`<br>`InitializerDriftTest.java#unchangedEmitsNoWarn` | 静态字段不进漂移告警、不变不告警有断言；静态初值真的变了之后的语义（重放 vs 保留）无端到端 | JBR |
+| EN-X05 | @RemoldReinit 覆盖范围（含 static） | **EXISTING** | `TwoPhaseGuardTest.java#staticReinitOfExistingFieldRequiresTwoPhase`<br>`ScopeReinitTest.java#annotationScopeElementDefaultsToIncludeSubclasses` | 静态重初始化必须两阶段、作用域默认含子类，均有断言 | JBR |
+| EN-X06 | C1·C2 折叠静态常量读者：Stock HotSpot 与 Enhanced JBR 分别验证 | **NEEDS_REAL_JBR** | `03-jbr-dcevm-jit-drain-tail-latency.md` | 编译器折叠是 VM 行为：标准 HotSpot 与 JBR 在“已折叠读者是否看到新值”上结论不同，纯 JVM 单测无法覆盖；需要两套运行时各跑一次 static-rewrite 探针 | stock+JBR |
+| EN-X07 | Lambda 重映射后旧调用路径不得错绑 | **EXISTING** | `LambdaAlignTortureTest.java#oldCallsitesKeepTheirOwnBodyAcrossEdits`<br>`LambdaAlignTortureTest.java#checkerDetectsSwappedBodies` | 旧 callsite 绑旧体 + 反向检查器能发现错绑，均有断言 | JBR |
+| RE-X01 | Fabric/Quilt 加载器下热更 | **PARTIAL** | `ForgePluginTest.java#testModLauncherMixinBridgePassThrough`<br>`status.md` | 插件层有单测；真实 Fabric/Quilt 服务端跑热更无自动化载体（只有手动 E2E 记录） | real |
+| RE-X02 | Forge/NeoForge 加载器下热更 | **PARTIAL** | `ForgePluginTest.java#testPluginNamesAndServiceLoader`<br>`ForgeClassInfoSyncTest.java#syncRunsBeforeReloadSoNewMembersAreVisibleToTheConformCheck` | ServiceLoader 接线与 ClassInfo 同步有断言；真实 Forge/NeoForge 端到端无自动化 | real |
+| RE-X03 | Mindustry/Arc 引擎下热更 | **MISSING** | — | 无自动化载体（`.sources/mindustry` 只在调研期使用）。最小可行：Arc 插件 + 一个 Mod 的 headless 启动脚本，断言一次热更后实体行为变化 | real |
+| RE-X04 | 无头服务端长期：100 实体持续更新 | **MISSING** | — | 无该形态夹具；最接近的是 soak 探针（纯 JVM 合成负载），不是实体循环 | real |
+| RE-X05 | 监听器注册/注销后热更 | **MISSING** | — | 无夹具；需要引擎事件总线语义，纯 JVM 造不出 | real |
+| RE-X06 | GUI 打开时改 UI 类 | **MISSING** | — | 无夹具；需要真实客户端渲染线程（无头服务端不覆盖） | real |
+| RE-X07 | 进出世界（维度/存档切换）时热更 | **MISSING** | — | 无夹具；需要世界生命周期事件 | real |
+| RE-X08 | 保存世界时热更 | **MISSING** | — | 无夹具；需要存档序列化与热更并发 | real |
+| RE-X09 | 多模组同改一个类 | **MISSING** | — | 无夹具；需要两个模组的 Mixin 争用同一目标（与 MX-X09 的单测边界不同） | real |
+| RE-X10 | 1000 轮连续热更 | **PARTIAL** | `README.md`<br>`CellPropertyLifecycleTest.java#pruneDropsDeadElementOrCallbackEntries` | soak 探针提供多轮读数（手动），但没有 1000 轮的门禁内断言；docs/adversarial/02-gap-backlog.md #10 已登记 30→300 轮缺口 | JBR |
+| RE-X11 | 资源加载失败（模型/纹理缺失）时热更 | **MISSING** | — | 无夹具；需要引擎资源管理器 | real |
+
+## 3. 优先级路线图
+
+只列**有缺口且值得先做**的项；已 `EXISTING` 的不再排。
+
+### P0（用户点名五项）
+
+| 方向 | 先做的项 | 为什么先做（1 行） | 验收口径（1 行） | 环境 |
+|:--|:--|:--|:--|:--|
+| 两阶段事务 | `TX-CRIT` + `TX-X02` | 唯一"Stage C 失败后旧版本还能不能用"的判据目前零断言，而它直接决定用户该不该重启 | 子进程内制造 Stage C 失败，断言"旧版本可调用 + 后续合法热更成功"或"进程已死"，二者必须显式二选一 | JBR |
+| InitFix 并发 | `IF-X06`、`IF-X10` | 扫描期并发建实例与同字段 CAS 竞争是静默写错值的两条入口，现有用例全是单线程 | N 线程边热更边 new/读，断言无半初始化值；两线程同字段 CAS 只有一个成功 | JBR |
+| 拓扑 | `LA-X02`、`LA-X03`、`LA-X10` | 百级重排/同形歧义/双 loader 是"错对齐"最容易发生且最难复现的三格 | 百级规模重排后每个旧槽位仍绑旧体；歧义时整族拒绝而非伪造双射 | JBR |
+| Mixin | `MX-X02`、`MX-INV-1`、`MX-INV-3` | `@At` 变更与三者一致性是 Mixin 特有的静默错注入来源 | 改注入点后旧调用点按新注入点生效一次；模板=ClassInfo=字节码同轮全等；拒绝后同会话可恢复 | JBR |
+| 物理布局 | `PH-X08`、`PH-X01`、`PH-X05` | 序列化往返与旧 VarHandle/反射缓存是"结构变了但读者还拿旧句柄"的典型 | 序列化→加字段→反序列化的新字段终值三选一写死；旧句柄在父类加字段后要么失效要么读到新槽位 | JBR |
+
+### P1（JIT/Enum 与真实环境）
+
+| 方向 | 先做的项 | 为什么先做（1 行） | 验收口径（1 行） | 环境 |
+|:--|:--|:--|:--|:--|
+| Enum/静态/JIT | `EN-X06`、`EN-X01` | 折叠读者在 stock 与 JBR 上结论不同，任何单运行时结论都会误导发布判断 | 两套运行时各跑一次 static-rewrite：stock 断言拒绝、JBR 断言读者看到新值 | stock + JBR |
+| 真实环境 | `RE-X04`、`RE-X01`、`RE-X02` | 实体循环与加载器差异是"探针绿、真机坏"的主要成分 | headless 服务端起 100 实体持续更新并热更，断言行为变化且无异常退出 | real |
+
+## 4. 三条最危险问题的真机验证方案
+
+1. **Stage C 失败后的真实状态（`TX-CRIT`）**
+   子进程形态：`-javaagent` + 两阶段驱动，在 Stage C 前注入一次必然失败的 redefine（例如把方法体替换为抛 `LinkageError` 的字节）。
+   观测三件事并在同一次运行内二选一写死：① 旧版本方法调用是否仍返回旧值；② 后续一次合法热更是否成功；③ 进程是否存活（`hs_err` 有则判"VM 不可信"）。
+   **不可用日志代替**：判据是"调用结果 + 进程状态"，不是 `PatchReport` 文本。
+2. **匿名类错误对齐（`LA-X02`/`LA-X03`）**
+   夹具：同一宿主方法内 100 个结构相同的匿名类，V2 在中间插入一个，再用 `-Dremold...debug` 打开槽位读数。
+   判据落在**行为**：每个旧实例的 `run()` 返回其 V1 生成序号（每个匿名类体里塞一个常量），错对齐必然出现序号串号。
+   百级重排 + 同形歧义各跑一次，歧义组必须整族拒绝而不是"猜一个"。
+3. **JBR 槽位污染（`PH-X03`/`PH-X01`）**
+   夹具：父类 V1 无字段 → V2 加 `long`，子类与父类有同名字段；热更后分别读子类实例的父/子字段。
+   判据：读到的是**父类新槽位**且子类字段未被覆盖；配合 `docs/runtime/05` 记录的 JBR 行为做正交对照（Plain JBR 消融一次，证明差异来自 enhanced 路径）。
+
+## 5. 明确不做
+
+| 项 | 理由 |
+|:--|:--|
+| Enum 常量追加的热更支持（`EN-X01`/`EN-X02` 的"实现"） | 已定性不可行（[`docs/runtime/04`](../runtime/04-enum-constant-append-infeasibility.md)）；本计划只要求"拒绝 + 旧 ordinal 行为可解释"，不要求支持 |
+| `ConstantCallSite.setTarget` 的"修复" | JVMS 契约本身禁止，不是缺陷（[`01-oracle-contract.md`](../adversarial/01-oracle-contract.md) §10） |
+| Android ART / `$extras` 扩展槽 | 独立子项目（Engine II），不在本计划范围 |
+| 已 JIT 折叠的 `static final` 读者在非 enhanced 运行时"看到新值" | fail-closed 边界，见 `docs/status.md` 风险 34；`EN-X06` 只做读数对照，不做"修复" |
+| 以"删掉不覆盖的测试"提升通过率 | 上一轮红图谱已给出 survived 清单，正确的动作是**补**用例，不是删 |
+
+## 6. 与上一轮红图谱的衔接
+
+[`01-mutation-red-map.md`](01-mutation-red-map.md) 的 5 条 survived 已逐条落到本表对应行：`PENDING` 弱键 → `IF-X10`；
+`isolatableLinkFailure` 窄判定 → `IF-X07`；`afterRedefineFailed` → `IF-X09`/`TX-X07` 的缺口说明；
+`AnonHostResolver.groupHost` adopt 分支 → `MX-X07`；`METHOD_HASH_CACHE` 弱键 → `PH-X06` 的同族缺口。

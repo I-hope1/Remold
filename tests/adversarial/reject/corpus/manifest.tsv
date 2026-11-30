@@ -10,7 +10,7 @@ A08-attribute-length-overflow	A-structure	reject	gate	unparseable class file	vic
 A09-attributes-count-huge	A-structure	reject	gate	unparseable class file	victim	payloads/A09-attributes-count-huge.class	observed	-	-1	class attributes_count set to 0xFFFF: the attribute table cannot fit
 B01-illegal-opcode	B-bytecode	reject	gate	reserved opcode 0xcb	victim	payloads/B01-illegal-opcode.class	observed	-	-1	value() byte 0 replaced with opcode 0xCB (outside the JVMS instruction set)
 B02-jump-out-of-range	B-bytecode	reject	gate	branch target	victim	payloads/B02-jump-out-of-range.class	observed	-	-1	add(II)I starts with goto +32767, a branch target far outside the method body
-B03-stackmap-inconsistent	B-bytecode	reject	jvm	VerifyError	victim	payloads/B03-stackmap-inconsistent.class	observed	-	-1	label(I) StackMapTable frames rewritten to full_frame where the reader expects same_frame
+B03-stackmap-inconsistent	B-bytecode	reject	gate	StackMapTable declares	victim	payloads/B03-stackmap-inconsistent.class	observed	-	-1	label(I) StackMapTable frames rewritten to full_frame where the reader expects same_frame
 B04-max-stack-underflow	B-bytecode	reject	jvm	VerifyError	victim	payloads/B04-max-stack-underflow.class	observed	-	-1	value()I declares max_stack=0 but pushes and returns an int
 B05-local-index-out-of-range	B-bytecode	reject	gate	max_locals	victim	payloads/B05-local-index-out-of-range.class	observed	-	-1	add(II)I loads local 240 while max_locals is 3
 B06-exception-handler-out-of-range	B-bytecode	reject	gate	exception table range	victim	payloads/B06-exception-handler-out-of-range.class	observed	-	-1	label(I) exception_table[0].handler_pc set to 0x7FFF, past code_length

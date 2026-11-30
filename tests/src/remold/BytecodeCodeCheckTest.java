@@ -76,6 +76,92 @@ public class BytecodeCodeCheckTest {
 			"a one-byte payload cannot decode; the instruction gate must stay fail-closed");
 	}
 
+	// ---------------------------------------------------------------- StackMapTable
+
+	/** A well-formed table (two same_frame entries on instruction boundaries) must pass. */
+	@Test
+	void wellFormedStackMapTableIsAccepted() {
+		byte[] code = {0x2A, (byte) 0xB7, 0x00, 0x01, (byte) 0xB1}; // aload_0, invokespecial, return
+		byte[] attribute = {0x00, 0x02, 0x00, 0x02};                // 2 entries: offsets 0 and 3
+		boolean[] starts = {true, false, false, true, false};
+
+		assertNull(BytecodeCodeCheck.checkStackMapTable(attribute, 0, attribute.length, 0, code.length, starts,
+		 new int[]{0, 1, 1}), "a structurally valid StackMapTable must pass");
+	}
+
+	/** Entry count that cannot be honest is rejected (the JBR-side "parses fine" shape). */
+	@Test
+	void stackMapEntryCountBeyondCodeLengthIsRejected() {
+		byte[] attribute = {(byte) 0xFF, (byte) 0xFF, 0x07};         // 65535 entries for a 5-byte method
+		String problem = BytecodeCodeCheck.checkStackMapTable(attribute, 0, attribute.length, 0, 5,
+		 new boolean[]{true, false, false, true, false}, new int[]{0, 1, 1});
+
+		assertNotNull(problem, "an implausible entry count must be refused");
+		assertTrue(problem.contains("declares 65535 entries"), "the refusal must name the count: " + problem);
+	}
+
+	/** A frame that lands outside the method or mid-instruction is rejected. */
+	@Test
+	void stackMapFrameOffsetsMustBeInstructionBoundaries() {
+		byte[] outside = {0x00, 0x01, 0x3F};                        // one same_frame at offset 63 in a 5-byte method
+		assertNotNull(BytecodeCodeCheck.checkStackMapTable(outside, 0, outside.length, 0, 5,
+		 new boolean[]{true, false, false, true, false}, new int[]{0, 1, 1}),
+		 "a frame beyond code_length must be refused");
+
+		byte[] midInstruction = {0x00, 0x01, 0x01};                 // same_frame at offset 1 = operand byte
+		String problem = BytecodeCodeCheck.checkStackMapTable(midInstruction, 0, midInstruction.length, 0, 5,
+		 new boolean[]{true, false, false, true, false}, new int[]{0, 1, 1});
+		assertNotNull(problem, "a frame inside an instruction must be refused");
+		assertTrue(problem.contains("not an instruction boundary"), "the refusal must name the reason: " + problem);
+	}
+
+	/** Reserved frame types and malformed verification types are rejected. */
+	@Test
+	void reservedFrameTypesAndVerificationTypesAreRejected() {
+		byte[] reservedFrame = {0x00, 0x01, (byte) 0xF6};           // frame_type 246 is reserved
+		assertNotNull(BytecodeCodeCheck.checkStackMapTable(reservedFrame, 0, reservedFrame.length, 0, 5,
+		 new boolean[]{true, false, false, true, false}, new int[]{0, 1, 1}),
+		 "a reserved frame type must be refused");
+
+		// full_frame with one stack item whose tag is 9 (reserved)
+		byte[] reservedTag = {0x00, 0x01, (byte) 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x09};
+		String problem = BytecodeCodeCheck.checkStackMapTable(reservedTag, 0, reservedTag.length, 0, 5,
+		 new boolean[]{true, false, false, true, false}, new int[]{0, 1, 1});
+		assertNotNull(problem, "a reserved verification type tag must be refused");
+		assertTrue(problem.contains("reserved verification type tag"), "the refusal must name the reason: " + problem);
+	}
+
+	/** Object_variable_info must point at a Class entry; uninitialized_info at a {@code new} instruction. */
+	@Test
+	void verificationTypeOperandsAreValidated() {
+		// full_frame: 0 locals, 1 stack item, tag 7 pointing at constant-pool entry 1 which is a Utf8 (tag 1)
+		byte[] badPoolIndex = {0x00, 0x01, (byte) 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x07, 0x00, 0x01};
+		String problem = BytecodeCodeCheck.checkStackMapTable(badPoolIndex, 0, badPoolIndex.length, 0, 5,
+		 new boolean[]{true, false, false, true, false}, new int[]{0, 1, 7});
+		assertNotNull(problem, "an Object_variable_info that is not a Class entry must be refused");
+		assertTrue(problem.contains("not a Class entry"), "the refusal must name the reason: " + problem);
+
+		// full_frame: 1 stack item, tag 8 (uninitialized) pointing at offset 3, which is a return (0xB1) not a new
+		byte[] badUninitialized = {0x00, 0x01, (byte) 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x03};
+		String uninit = BytecodeCodeCheck.checkStackMapTable(badUninitialized, 0, badUninitialized.length, 0, 5,
+		 new boolean[]{true, false, false, true, false}, new int[]{0, 1, 1});
+		assertNotNull(uninit, "an uninitialized_info pointing at a non-new instruction must be refused");
+		assertTrue(uninit.contains("not a 'new' instruction"), "the refusal must name the reason: " + uninit);
+	}
+
+	/** Real-world control: a shipped agent class (lambda + branches, real frames) must still pass. */
+	@Test
+	void realShippedClassStillPassesTheInstructionAndStackMapGate() throws IOException {
+		byte[] bytes;
+		try (java.io.InputStream in = RemoldAgent.class.getResourceAsStream("RemoldAgent.class")) {
+			assertNotNull(in, "precondition: the shipped class must be on the test classpath");
+			bytes = in.readAllBytes();
+		}
+
+		assertNull(BytecodeCodeCheck.problem(bytes),
+			"the gate must not reject real shipped bytecode (no false positives on frames/branches)");
+	}
+
 	// ---------------------------------------------------------------- fixtures
 
 	/** {@code probe/CodeTarget} with a plain arithmetic body and a branch — no exotic encodings. */

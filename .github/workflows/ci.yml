@@ -420,8 +420,19 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: adversarial-logs
+          # Every probe keeps its evidence somewhere different: most write `build/logs`, the concurrency probe
+          # writes `b/logs` + `b/runs`, and the newer ones (txcrit, initfix-heap, mutation-redmap) write
+          # `results/`. Uploading only the first shape is how a red gc-storm run ended up with no logs at all -
+          # an uploaded artifact that silently contains nothing is worse than no artifact, because it looks like
+          # evidence. Keep this list in sync with `tests/adversarial/*/README.md` when a probe adds a directory.
           path: |
             tests/adversarial/*/build/logs
+            tests/adversarial/*/b/logs
+            tests/adversarial/*/b/runs
+            tests/adversarial/*/results/logs
+            tests/adversarial/*/results/criteria
+            tests/adversarial/*/results/*.tsv
+            tests/adversarial/*/results/*.log
           if-no-files-found: ignore
 
   core-pr-adversarial-gate:

@@ -293,7 +293,7 @@ scenario() {
   if [ "$expected" = "hazard" ]; then
     case "$rc" in
       0) VERDICT="PASS"; DETAIL="exit 0 (no stale-descriptor corruption on this run)";;
-      5) VERDICT="HAZARD"; DETAIL="exit 5 (stale ObjectInputStream -> non-deterministic added field)";;
+      5) VERDICT="HAZARD"; DETAIL="exit 5 (stream-level stale class descriptor -> non-deterministic added field)";;
       1) VERDICT="FAIL"; DETAIL="assertion failed (exit 1)";;
       124) VERDICT="CRASH"; DETAIL="$CUR_TIMEOUT_NOTE";;
       126|127) VERDICT="CRASH"; DETAIL="harness error (exit $rc)";;

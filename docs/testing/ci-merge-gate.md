@@ -135,22 +135,35 @@ python3 .github/workflows/verify-ci-gate.py
 | 常规 job 去掉"标签名为空"判定 | 结构断言红：打标签会重跑五腿矩阵 |
 | `adversarial.if` 改回只认 `github.event.label.name` | 结构断言红：标签只在 `labeled` 事件存在，之后的推送不会再跑 + 真值表红："标签在 + synchronize"期望为真 |
 
-## 7. 分支保护：需要人工开启（本仓库设置，不在 workflow 文件里）
+## 7. 分支保护：已生效（ruleset `Protect Main`），且**只**设一条必需检查
 
-workflow 只负责"跑起来并给出退出码"；"这个 job 不绿就不许合并"是**仓库分支保护设置**，任何 workflow 文件都改不了它。请仓库管理员在 GitHub 上对默认分支（或 `feat/*` 的合流目标）执行：
+workflow 只负责"跑起来并给出退出码"；"这个 job 不绿就不许合并"是**仓库规则集（ruleset）**的事，任何 workflow 文件都改不了它。
+
+**当前生效状态**（维护者报告，2026-12 已开启）：默认分支 `main` 上启用 ruleset `Protect Main`，
+`required_status_checks` 只有一条 `Core PR Adversarial Gate (core/** needs a real probe run)`，
+`bypass_actors` 为空、`current_user_can_bypass = never`、`strict = false`。
+
+自查命令（不改任何设置，只读）：
 
 ```bash
-# 1) 先确认这个检查名在最近一次 PR run 里出现过（名字必须逐字一致，含括号）
-gh api repos/:owner/:repo/commits/<PR head sha>/check-runs \
-  --jq '.check_runs[].name' | grep 'Core PR Adversarial Gate'
-
-# 2) 把它加进必需检查（保留已有的 required checks，不要覆盖）
-gh api -X PATCH repos/:owner/:repo/branches/main/protection/required_status_checks \
-  -f strict=true \
-  -F 'contexts[]=Core PR Adversarial Gate (core/** needs a real probe run)'
+# 1) 列出 main 上生效的 ruleset 名称与是否强制
+gh api repos/:owner/:repo/rulesets --jq '.[] | select(.target=="branch") | {id,name,target}'
+# 2) 读该 ruleset 的必需检查与绕过设置（<id> 取上一步的 id）
+gh api repos/:owner/:repo/rulesets/<id> \
+  --jq '{enforcement, required: [.rules[] | select(.type=="required_status_checks") | .parameters.required_status_checks[].context], bypass: .bypass_actors, strict: (.rules[] | select(.type=="required_status_checks") | .parameters.strict_required_status_checks_policy)}'
+# 3) 确认检查名逐字一致（含括号），在最近一次 PR run 里真的出现过
+gh api repos/:owner/:repo/commits/<PR head sha>/check-runs --jq '.check_runs[].name' | grep -F 'Core PR Adversarial Gate'
 ```
 
-人工步骤的判据：设置完成后，一个故意改 `core/**` 且不带标签的 PR 必须显示红色且"Merge"按钮不可点。**本文件不声称该设置已经生效**——它取决于仓库管理员的操作，与 workflow 内容无关。
+**为什么只设这一条**：`adversarial` job 在普通 PR（opened/synchronize/reopened）上按设计是 **skipped**，
+把 `Adversarial Probes` 设成必需检查会让它在那些 run 上顶成 `skipped` ≠ success，从而**永久卡住**每一个没带
+`ci:adversarial` 标签的 PR。Test Matrix 腿也不是候选：`labeled` 事件上常规 job 会主动跳过自己（见 §4.1），
+同样存在把必需检查顶成非 success 的通道。门禁 job 的设计正是为此：它对 `adversarial` 的 `needs` 结果做
+`always()` 判定，未改 `core/**` 时直接 pass、改了 `core/**` 而探针 skipped 时 fail，所以它自己**永远不会 skip**
+（结构断言见 §6）。
+
+人工判据（仍然成立）：一个故意改 `core/**` 且不带标签的 PR 必须显示红色且"Merge"按钮不可点。**本文件不声称
+该判据已被自动化验证**——它取决于仓库设置与 GitHub 行为，`verify-ci-gate.py` 只校验 workflow 侧（§6）。
 
 ## 8. 边界
 

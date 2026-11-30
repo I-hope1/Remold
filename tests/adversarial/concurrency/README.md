@@ -98,7 +98,7 @@ REBUILD=1 bash run.sh           # 强制重建引擎+夹具+探针
 | `gc-storm` | 4 线程 `System.gc()` 风暴 + 结构热更；先用**纯 `redefineClasses`**（不经 Remold）在**墙钟预算 60s** 内做同条件对照 | 终局要么完全未生效（v1）要么完全生效（v2+补丁），**绝不半完成**；Remold 失败但纯重定义同样失败时归因上游；预算内 0 轮 = 无对照 = `FAIL` | PASS / UPSTREAM / FAIL（0 轮或无对照失败） |
 | `concurrent-trigger` | 8 线程同时走真实入口 `handleFileChange`+`triggerHotswap`（同一份变更） | 只真跑一轮（`@OnReload` 计数 == 1）、字段只补一次、`peakConcurrentHotswaps == 1`、重复请求幂等 | PASS |
 | `serialization` | v1 实例序列化 → 热更到 v2（新增字段）→ 旧字节反序列化；另含 `readObject` 夹具 | 旧字段完好；普通夹具新字段是类型默认 **0**（构造器初值 7 不执行）；`readObject` 夹具新字段是 **42** | PASS |
-| `serialization-old-ois` | 热更**前**创建并已读过对象的 `ObjectInputStream`，热更后继续读下一对象 | 旧字段完好；新字段若是 0/7 之外的**不确定值**则记 HAZARD（JDK 层静默损坏） | HAZARD |
+| `serialization-old-ois` | 热更**前**创建并已读过对象的 `ObjectInputStream`，热更后继续读下一对象 | 旧字段完好；新字段若是 0/7 之外的**不确定值**则记 HAZARD | HAZARD（成因与归因见 [`docs/serialization/01-ph-x08-phase0-triage.md`](../../../docs/serialization/01-ph-x08-phase0-triage.md)：**流级**陈旧描述符 + 槽位搬移，裸 `redefineClasses` 路同样复现，不是 Remold） |
 | `pause-protocol` | 2 万级活实例 + 进度线程测停顿；先用"注入 300ms 停顿"校准检测器 | 业务线程在整轮与阶段 A 窗口内都在推进、无 >2s 停顿、全部实例都被补丁 | PASS |
 
 每个场景另跑两条负对照，全部通过才计入判定：`no-trigger`（去掉重定义/去排变更，终局断言必须变红）、

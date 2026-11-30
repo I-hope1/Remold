@@ -33,12 +33,12 @@
 
 **证据校验机制**：`plan.tsv` 每行的 `evidence` 列是 `PATH#Symbol`（`;` 分隔）。`check.sh` 逐行验证
 ① 状态∈五枚举；② 每个 PATH 在仓库内真实存在；③ `EXISTING` 行至少一个 Symbol，且该 Symbol 以
-`方法名(` 或整词形式出现在该载体里（防止截断名/凭空名蒙混）；④ 数据行数 = 表头 `# COUNT 73`。
+`方法名(` 或整词形式出现在该载体里（防止截断名/凭空名蒙混）；④ 数据行数 = 表头 `# COUNT 74`。
 **本表通过**：`PLAN AUDIT OK`，`rows=73`。
 
 ## 2. 七方向大表（73 行）
 
-计数：`EXISTING=18`、`PARTIAL=36`、`MISSING=17`、`NEEDS_REAL_JBR=2`、`UNVERIFIED=0`（合计 73 行，与 `plan.tsv` 的 `# COUNT 73` 同口径）。
+计数：`EXISTING=21`、`PARTIAL=35`、`MISSING=16`、`NEEDS_REAL_JBR=2`、`UNVERIFIED=0`（合计 74 行，与 `plan.tsv` 的 `# COUNT 74` 同口径；数字取自 `check.sh` 的实测输出，不手算）。
 
 > `env` 列：`stock`＝标准 HotSpot 即可；`JBR`＝需要增强重定义运行时；`real`＝需要真实游戏/服务端。
 > 一行同时有 stock 与 JBR 证据时以缺口所需环境为准。
@@ -98,7 +98,8 @@
 | PH-X05 | 第三方反射缓存提前初始化 | **PARTIAL** | `InventedSlotScopeTest.java#productionWriteAndReceiptKeepEachLoadersInventedNames`<br>`01-offset-and-reflection-cache.md` | invented slot 作用域有断言；第三方框架（如 Gson/ASM）在热更前缓存 Field 的情形无夹具 | JBR |
 | PH-X06 | 热更后复用旧 Field 对象 | **PARTIAL** | `InventedSlotScopeTest.java#receiptWithoutPendingDoesNotWipeAnotherLoadersNames` | 旧名字不被错误清除有断言；旧 Field 对象读新布局的终局无用例 | JBR |
 | PH-X07 | 多 ClassLoader 同名父类 | **PARTIAL** | `EphemeralLoaderArbitrationTest.java#genuineChildLoaderStillWins`<br>`AlignmentMetaEquivalenceTest.java#loaderIsolatesMetadata` | loader 仲裁与元数据隔离有断言；同名父类在两 loader 下同时热更的布局漂移无用例 | JBR |
-| PH-X08 | 结构变化后序列化往返 | **MISSING** | — | 全仓 `ObjectOutputStream` 命中为 0（docs/adversarial/02-gap-backlog.md #4 已登记）。最小夹具：V1 序列化→redefine 加字段→反序列化，断言新字段终值三选一写死 | JBR |
+| PH-X08 | 结构变化后序列化往返（Phase 0 归因） | **EXISTING** | `serialization-triage/run.sh#x03-same-ois`<br>`docs/serialization/01-ph-x08-phase0-triage.md` | raw（裸 `redefineClasses`）与 remold 两路逐条同判：热更前已解析类描述符的流读出 `tag=null` + 新字段为压缩引用垃圾值，同 JVM 新建流干净、描述符未解析的流正常 ⇒ 归因 JDK 流级描述符而非 Remold；`--strict` 把边界钉成声明值 | JBR |
+| PH-X08b | 结构变化后序列化往返（Phase 1~4：缓解与支持范围） | **MISSING** | — | Phase 0 只做归因与边界钉住，缓解侧仍是空白（本阶段禁止 ObjectStreamClass 缓存清理、禁止扩大支持范围）；下一步需先定义“陈旧流不得复用”的可检测条件，再谈告警/拒绝 | JBR |
 | PH-X09 | 删除成员但批次外常量池读者 | **EXISTING** | `RemovedMemberReadersTest.java#compileTimeConstantsLeaveNoFieldrefInReaders`<br>`RemovedMemberReadersTest.java#interfaceFieldHijackIsIncompatibleAccess` | 编译期常量不留 fieldref、接口字段劫持判为 ICCE，均有断言 | stock |
 | PH-X10 | LayoutPredictor 与真机交叉比对 | **PARTIAL** | `README.md`<br>`DerivedDataEquivalenceTest.java#cacheOnOffProduceIdenticalBytesAndResults` | 缓存开关等价性有断言；预测布局与真机偏移的交叉比对只在 runtimecache 探针（手动跑），门禁内无 | JBR |
 | EN-X01 | Enum 顺序变更必须拒绝 | **PARTIAL** | `EnumAlignmentGateWiringTest.java#reorderedEnumConstantsSurviveMixinMemberAlignment`<br>`04-enum-constant-append-infeasibility.md` | 对齐层不许把重排洗白有断言；`docs/runtime/04` 已定性“追加常量不可行”，但“顺序变更整类拒绝”的端到端（含旧 ordinal 读）无夹具 | JBR |

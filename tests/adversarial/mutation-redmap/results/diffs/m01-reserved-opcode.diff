@@ -1,0 +1,2 @@
+-			return "reserved opcode 0x" + Integer.toHexString(opcode) + " at offset " + pc;
++			return null;

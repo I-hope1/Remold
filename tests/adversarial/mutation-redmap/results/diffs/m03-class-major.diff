@@ -1,0 +1,2 @@
+-		if (payloadMajor < MIN_SAFE_CLASS_MAJOR) {
++		if (payloadMajor < 0) {

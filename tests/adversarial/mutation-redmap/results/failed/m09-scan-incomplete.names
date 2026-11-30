@@ -1,0 +1,3 @@
+LayoutGateWiringTest#unscannedStaticFieldRemovalIsRejected()
+LayoutGateWiringTest#unscannedRemovalFallsBackToLiveness()
+remold.BatchHotpathOptimizationTest#layoutDecisionEngineEvaluatesLivenessLazily()

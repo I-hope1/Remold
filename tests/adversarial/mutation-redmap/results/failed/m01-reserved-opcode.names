@@ -1,0 +1,3 @@
+remold.BytecodeCodeCheckTest#reservedOpcodeInjectedIntoValidClassIsRejected()
+remold.BytecodeCodeCheckTest#illegalOpcodePayloadIsRejected()
+remold.adversarial.RejectCorpusManifestTest#gateVerdictsMatchTheDeclaredExpectations()

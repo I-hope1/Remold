@@ -1,0 +1,2 @@
+-		PendingPatch dropped = PENDING.remove(clazz);
++		PendingPatch dropped = null;

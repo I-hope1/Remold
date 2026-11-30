@@ -1983,7 +1983,7 @@ tasks.register("rejectCorpusJvm", Exec) {
 			reason = "non-Linux host: the corpus runner needs bash + coreutils; nightly/label channel covers it"
 		} else if (!new File("tests/adversarial/reject/run.sh").isFile()) {
 			reason = "tests/adversarial/reject/run.sh is missing"
-		} else if (rejectCorpusJdk21.get() == null) {
+		} else if (rejectCorpusJdk21.getOrNull() == null) {
 			reason = "no JDK 21 toolchain (the committed corpus is a byte-for-byte function of the javac version)"
 		} else {
 			// The agent path is a flatMap of :core:shadowJar's archive file, so it is only queryable once that
@@ -2011,7 +2011,7 @@ tasks.register("rejectCorpusJvm", Exec) {
 		}
 		commandLine(["bash", "tests/adversarial/reject/run.sh"] + corpusArgs)
 		workingDir rootProject.projectDir
-		environment "REJECT_JDK", rejectCorpusJdk21.get()
+		environment "REJECT_JDK", rejectCorpusJdk21.getOrNull()
 		environment "REJECT_AGENT_JAR", coreAgentJarPath.get()
 		environment "GRADLE_USER_HOME", gradle.gradleUserHomeDir.absolutePath
 	}

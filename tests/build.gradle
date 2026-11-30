@@ -1022,6 +1022,13 @@ def dcevmProbe = { String taskName, String mainClassName, String desc ->
 
 			jvmArgs "-Dp05.logdir=${p05Dir.absolutePath}",
 			        "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8"
+
+			// 反空转对照用：-Pp05.jvmArgs="-XX:TieredStopAtLevel=1" 把额外参数原样透传给探针 JVM。
+			// 例如故意让 tier-4 不可达，验证探针走的是"显式 FAIL + 说明"而不是卡死或假绿。
+			def extraProbeArgs = (project.findProperty("p05.jvmArgs") as String)
+			if (extraProbeArgs != null && !extraProbeArgs.trim().isEmpty()) {
+				jvmArgs(extraProbeArgs.trim().split("\\s+").findAll { !it.isEmpty() })
+			}
 			if (nativeLibPath != null) {
 				jvmArgs "-Dremold.path.libtool=${nativeLibPath}"
 			}

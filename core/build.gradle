@@ -6,6 +6,20 @@ plugins {
 
 sourceSets.main.java.srcDirs = ["src"]
 
+// Test-only seam sources. Deliberately a SEPARATE source set: nothing here is compiled into the shipped
+// agent jar, so a deployment cannot be armed into skipping Instrumentation.redefineClasses.
+sourceSets {
+	testseam {
+		java.srcDirs = ["testseam"]
+		compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+		runtimeClasspath += sourceSets.main.output
+	}
+}
+
+dependencies {
+	testseamImplementation sourceSets.main.output
+}
+
 publishing {
 	publications {
 		maven(MavenPublication) {
@@ -153,3 +167,77 @@ tasks.register('compileNativeArm64') {
 		logger.lifecycle("[Remold] Android arm64 native library compilation completed: ${outLib.absolutePath}")
 	}
 }
+
+// ---------------------------------------------------------------------------------------------
+// Test seam artifact + release-JAR acceptance
+// ---------------------------------------------------------------------------------------------
+
+/** Shared release-JAR checks; one definition, two callers (the build task and the negative control test). */
+def releaseJarForbiddenEntry = 'remold/StageCSeam'
+def releaseJarForbiddenStrings = ['remold.test.stageCInjectedFailure',
+                                  'remold.test.stageCInjectionArmFile',
+                                  'remold.test.stageCInjectedCalls',
+                                  'remold.test.stageCInjectedSinglePhase']
+
+tasks.register('testSeamJar', Jar) {
+	group = 'build'
+	description = 'Agent jar WITH the test-only Stage C seam (txcrit probe only; never publish this)'
+	dependsOn shadowJar, testseamClasses
+	archiveFileName.set('remold-agent-testseam.jar')
+	duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+	from({ zipTree(shadowJar.archiveFile.get().asFile) })
+	from sourceSets.testseam.output
+	manifest.from(shadowJar.manifest)
+}
+
+tasks.register('verifyReleaseAgentHasNoTestSeam') {
+	group = 'verification'
+	description = 'Fails if the shipped agent jar contains any part of the Stage C test seam'
+	dependsOn shadowJar, testSeamJar
+	doLast {
+		def release = shadowJar.archiveFile.get().asFile
+		def seam = tasks.named('testSeamJar').get().archiveFile.get().asFile
+		if (!release.exists()) throw new GradleException("[seam-check] release jar missing: ${release}")
+		if (!seam.exists()) throw new GradleException("[seam-check] testseam jar missing: ${seam}")
+		boolean seamInRelease = false
+		boolean seamInTestseamJar = false
+		List<String> leakedStrings = []
+		boolean getPropertyInCoordinator = false
+		def zip = new java.util.zip.ZipFile(release)
+		try {
+			zip.entries().each { entry ->
+				if (entry.directory) return
+				if (entry.name.startsWith(releaseJarForbiddenEntry)) seamInRelease = true
+				byte[] bytes = zip.getInputStream(entry).bytes
+				String text = new String(bytes, 'ISO-8859-1')
+				releaseJarForbiddenStrings.each { needle ->
+					if (text.contains(needle)) leakedStrings << "${entry.name} contains ${needle}"
+				}
+				if (entry.name == 'remold/TwoPhaseCoordinator.class' && text.contains('getProperty')) {
+					getPropertyInCoordinator = true
+				}
+			}
+		} finally {
+			zip.close()
+		}
+		def seamZip = new java.util.zip.ZipFile(seam)
+		try {
+			seamInTestseamJar = seamZip.entries().any { it.name == 'remold/StageCSeam.class' }
+		} finally {
+			seamZip.close()
+		}
+		List<String> failures = []
+		if (seamInRelease) failures << "release jar contains ${releaseJarForbiddenEntry}*.class"
+		leakedStrings.each { failures << "release jar leaks arming string: ${it}" }
+		if (getPropertyInCoordinator) failures << 'release TwoPhaseCoordinator.class still reads system properties'
+		// Negative control: the same check must SEE the seam where it is allowed to live, otherwise this
+		// verification could pass by pointing at the wrong file.
+		if (!seamInTestseamJar) failures << 'testseam jar is missing remold/StageCSeam.class (check is vacuous)'
+		if (!failures.isEmpty()) {
+			throw new GradleException("[seam-check] FAILED:\n  - " + failures.join('\n  - '))
+		}
+		logger.lifecycle("[seam-check] OK: release jar has no Stage C seam; testseam jar has it")
+	}
+}
+
+tasks.named('check') { dependsOn 'verifyReleaseAgentHasNoTestSeam' }

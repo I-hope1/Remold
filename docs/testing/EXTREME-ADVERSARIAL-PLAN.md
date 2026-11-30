@@ -8,7 +8,8 @@
 ## 1. 审计方法
 
 **输入**：用户给出的七方向攻击清单（IF/LA 各 10 条、两阶段事务 10 条 + 1 条核心判据、Mixin 10 条 + 3 条不变量、
-物理布局/缓存 10 条、Enum/静态/JIT 7 条、真实环境 11 条，合计 **72 行**）。
+物理布局/缓存 10 条、Enum/静态/JIT 7 条、真实环境 11 条，合计 **72 行**；
+另加 1 行由本仓自查补登的缺口（`IF-X11`：`PENDING` 弱键生命周期），故数据表为 **73 行**）。
 
 **读了什么**（只读取证，未改任何被测代码）：
 
@@ -32,12 +33,12 @@
 
 **证据校验机制**：`plan.tsv` 每行的 `evidence` 列是 `PATH#Symbol`（`;` 分隔）。`check.sh` 逐行验证
 ① 状态∈五枚举；② 每个 PATH 在仓库内真实存在；③ `EXISTING` 行至少一个 Symbol，且该 Symbol 以
-`方法名(` 或整词形式出现在该载体里（防止截断名/凭空名蒙混）；④ 数据行数 = 表头 `# COUNT 72`。
-**本表通过**：`PLAN AUDIT OK`，`rows=72`。
+`方法名(` 或整词形式出现在该载体里（防止截断名/凭空名蒙混）；④ 数据行数 = 表头 `# COUNT 73`。
+**本表通过**：`PLAN AUDIT OK`，`rows=73`。
 
-## 2. 七方向大表（72 行）
+## 2. 七方向大表（73 行）
 
-计数：`EXISTING=17`、`PARTIAL=36`、`MISSING=17`、`NEEDS_REAL_JBR=2`、`UNVERIFIED=0`。
+计数：`EXISTING=18`、`PARTIAL=36`、`MISSING=17`、`NEEDS_REAL_JBR=2`、`UNVERIFIED=0`（合计 73 行，与 `plan.tsv` 的 `# COUNT 73` 同口径）。
 
 > `env` 列：`stock`＝标准 HotSpot 即可；`JBR`＝需要增强重定义运行时；`real`＝需要真实游戏/服务端。
 > 一行同时有 stock 与 JBR 证据时以缺口所需环境为准。
@@ -49,11 +50,13 @@
 | IF-X03 | 多层继承 + 同名字段遮蔽：补到声明层而不是子类槽位 | **PARTIAL** | `InitializerDriftTest.java#inheritedFieldWithParentReinitGetsDedicatedWarning`<br>`RemovedMemberReadersTest.java#hidingSubclassFieldIsNotAReader` | 遮蔽只在“读者扫描/漂移告警”层被断言；热更后“父类字段被写、子类同名字段不被写”的实例终局无用例（另见 docs/runtime/05 的 JBR 槽位污染边界） | JBR |
 | IF-X04 | 子类具名类 + 匿名类混合实例：两类实例都要补到 | **EXISTING** | `InitFixBatchLoopTest.java#fusedBatchGroupUpdatesMultiFieldHostWithExactStatsAndActiveMask`<br>`StageASkeletonTest.java#liveConstructorVariantInitialisesInstancesCreatedInTheWindow` | 批次驱动同时覆盖具名宿主与 fused 组；断言落在实例字段终值 + 统计口径 | stock |
 | IF-X05 | 扫描前后创建的实例：扫描后新建的实例也要拿到补丁 | **EXISTING** | `InitFixSnapshotTimingTest.java#instanceCreatedAfterSnapshotIsStillPatched`<br>`StageASkeletonTest.java#newInstancesStayAtDefaultUntilInjectionRuns` | 快照后建实例仍被补；Stage A 窗口内新实例的默认值语义也有断言 | stock |
-| IF-X06 | 扫描期并发创建实例（读写竞争） | **MISSING** | — | 无并发夹具：现有用例都是单线程建实例。最小夹具：N 线程在 redefine 期间持续 new + 读字段，断言不出现半初始化值或至少 fail-closed 跳过 | stock |
+| IF-X06 | 扫描期并发创建实例（读写竞争） | **EXISTING** | `tests/adversarial/initfix-heap/run.sh`（8 / 32 线程两个档；四个创建阶段 `PRE_A` / `A_BEFORE_SHAPE` / `A_AFTER_SHAPE` / `POST_C` 分别读终局；负对照 `heap-no-trigger`（去触发）与 `heap-bystander`（换无关输入）） | 判定只读对象本身（新增字段值、构造期 `payload`/`id`、Stage C 后新方法体返回值），硬判据为「已发布且已承诺迁移的实例一个都不许漏」；契约按 `StageASkeletonTest#liveConstructorVariantInitialisesInstancesCreatedInTheWindow` 与 `docs/status.md` 风险 6 如实记录（窗口内新实例由新构造器初始化、旧方法体在 Stage C 前读不到新字段），**不**要求"窗口内看不到默认值"。实测 8 线程 9934 条 / 32 线程 43256 条窗口内实例全部迁移；变异（阶段 A 换回惰性骨架）由 `window-noLateInstanceAtDefault` 击杀。边界：单宿主走逐类枚举，批级 `getInstancesBatch` 未被覆盖 | JBR |
+
 | IF-X07 | 中途 LinkageError 的熔断范围（只停当前类 vs 整个批次） | **PARTIAL** | `InitFixBatchLoopTest.java#fusedBatchDriverIsolatesMidLoopFailuresRespectsBudgetAndPropagatesFatalLinkageError` | 批次级熔断有断言；但“LinkageError 熔断后同批其余类是否继续”只到探针方法级，缺少“熔断类后续轮次不再被记账”的终局；另见红图谱 m06：isolatableLinkFailure 的窄判定无测试（docs/testing/01-mutation-red-map.md） | stock |
 | IF-X08 | 依赖链中间失败隔离：中间节点失败不得污染上下游 | **PARTIAL** | `InitFixBatchLoopTest.java#batchFailureIsolatesBadInstancesRespectsBudgetAndPropagatesFatalLinkageError` | 隔离在“同批逐实例”层有断言；跨类依赖链（A→B→C 中间失败）无夹具 | stock |
 | IF-X09 | 连续多轮初值修改与 FieldLedger 代际 | **EXISTING** | `RemovedFieldDebtTest.java#deletingTheFieldReleasesOnlyItsOwnDebt`<br>`LedgerResetAndBootstrapSlotTest.java#resetClearsForgottenCounters` | 代际台账的“删除即释放本字段债务”与“重置清计数”都有断言；连续多轮由 VCS 探针补充（见 PH-X10） | stock |
-| IF-X10 | 同字段多线程竞争 CAS（条件写不得覆盖新值） | **PARTIAL** | `UpdateRefConcurrencyTest.java#testCompositeActionConcurrency`<br>`InitFixBatchLoopTest.java#batchConditionalExpectedWritesAndRecordsReplayStats` | 有并发容器与条件写计数断言；缺少“两个线程同时按旧初值 CAS 打同一字段，只有一个成功、另一个跳过”的终局；红图谱 m05 显示 PENDING 弱键本身无测试（docs/testing/01-mutation-red-map.md） | JBR |
+| IF-X10 | 同字段多线程竞争 CAS（条件写不得覆盖新值） | **PARTIAL** | `UpdateRefConcurrencyTest.java#testCompositeActionConcurrency`<br>`InitFixBatchLoopTest.java#batchConditionalExpectedWritesAndRecordsReplayStats` | 有并发容器与条件写计数断言；缺少“两个线程同时按旧初值 CAS 打同一字段，只有一个成功、另一个跳过”的终局；红图谱 m05 显示 PENDING 弱键本身无测试（docs/testing/01-mutation-red-map.md）。**该终局的最小夹具载体由 ICAS 批次并行建立**（`tests/adversarial/initfix-cas/`），合流后改判并回填路径 | JBR |
+| IF-X11 | `PENDING` 弱键的生命周期（不变量 2：`synchronizedMap(WeakHashMap<Class<?>, PendingPatch>)`，值不得持 `Class<?>` 强引用，5 分钟 TTL 清扫） | **MISSING** | `docs/testing/01-mutation-red-map.md#m05` | 红图谱 m05 把 `PENDING` 的 `WeakHashMap` 改成 `IdentityHashMap` 后 **survived**：全仓没有任何 JUnit 断言检查"弱键契约"（没有弱引用/GC 断言，`BatchHotpathOptimizationTest` 只断言"没有 pending 时不探测"），`PendingPatch` 是否反向持 `Class<?>` 也没有字节码/字段层面的断言。本行**只登记缺口，不代表已消除**：本轮不新增载体、不改 `core/`；最小的可验证形态是"登记一条 pending → 丢掉所有强引用 → 显式 full GC → 弱表条目消失"，外加"`PendingPatch` 的字段表里不出现 `java.lang.Class` 类型"。载体建立后改判并回填路径 | stock |
 | LA-X01 | 100 个相似 Lambda 中间插入一个：旧 callsite 不得错绑 | **EXISTING** | `LambdaAlignTortureTest.java#appendingLambdaShiftsEveryOldSlot`<br>`LambdaAlignTortureTest.java#multiRoundInsertionKeepsEveryOldSlot` | 插入位移 + 多轮插入后每个旧槽位仍绑旧体的断言；规模为夹具生成而非字面 100 | stock |
 | LA-X02 | 100 个相似匿名类重排 | **PARTIAL** | `AnonClassReproJUnitTest.java#s02_swapPositions`<br>`AnonClassAmbiguityTest.java#renumberingDoesNotChangeContentHash` | 有 2 元重排与内容哈希稳定性；百级规模与“重排后宿主 group 仍完整”无断言 | JBR |
 | LA-X03 | 同形 N 对 N 歧义（多个结构相同候选） | **PARTIAL** | `AnonLayoutGateAmbiguityTest.java#layoutGateMustNotTurnTwoToOneAmbiguityIntoAFakeBiUniquePair`<br>`LambdaAlignTortureTest.java#consumerDistinguishesSameShapeLambdasInOneMethod` | 歧义必须放行而不是伪造双射这条有断言；但 N>2 的同形歧义与“歧义时整族拒绝”的终局缺失 | JBR |
@@ -183,3 +186,9 @@
 [`01-mutation-red-map.md`](01-mutation-red-map.md) 的 5 条 survived 已逐条落到本表对应行：`PENDING` 弱键 → `IF-X10`；
 `isolatableLinkFailure` 窄判定 → `IF-X07`；`afterRedefineFailed` → `IF-X09`/`TX-X07` 的缺口说明；
 `AnonHostResolver.groupHost` adopt 分支 → `MX-X07`；`METHOD_HASH_CACHE` 弱键 → `PH-X06` 的同族缺口。
+
+## 7. 载体索引
+
+- IF-X10（同字段条件 CAS 竞争）：载体 [`tests/adversarial/initfix-cas/`](../../tests/adversarial/initfix-cas/)，
+  入口 `bash tests/adversarial/initfix-cas/run.sh --strict`。它只回答"条件写与业务写在同一字段上竞争时的终局"，
+  判据落在已发布实例的字段值；PENDING 弱键生命周期缺口仍归本表 `IF-X10` 备注里那条独立缺口，不由该载体覆盖。

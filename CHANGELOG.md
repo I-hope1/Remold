@@ -9,12 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **改 `core/**` 的 PR 现在会被门禁挡住，直到对抗探针真的跑过**：新增 job `core-pr-adversarial-gate`——PR 改到
+  `core/**`（含 `core/testseam/**`）而对抗探针结果为 skipped / cancelled / failure / 未知，一律判失败；未改 core 直接放行。
+  顺带修掉一个死通道：`pull_request.types` 缺 `labeled`，导致「打 `ci:adversarial` 触发对抗探针」从未生效；已补上，并把
+  副作用收窄为「labeled 事件只多跑 build-native + adversarial」，不会重跑五腿矩阵、也不会取消正在跑的 run。
+- **InitFix 并发写入的两条终局补上了**：新增 `tests/adversarial/initfix-heap`（8/32 线程在 Stage A → 堆扫描 → Stage B →
+  Stage C 窗口持续建实例，按四阶段归属校验，已承诺实例零漏修）与 `tests/adversarial/initfix-cas`（走真实条件写路径，
+  两竞争者同旧值只允许一个成功、失败者不得覆盖、业务先写不被补丁覆盖）。
 - **Stage C 故障注入曾是生产可达的（PR #103 审查阻断项）**：`TwoPhaseCoordinator` 会在默认关闭的缝上再读
   `-Dremold.test.stageCInjectedFailure`，用 TCCL/系统加载器 `Class.forName` 任意类并反射调
   `redefine(ClassDefinition[])`，返回 `true` 即视为"已处理"——于是真实 `Instrumentation.redefineClasses`
   被**跳过**，而 Remold 继续推进缓存与 changeset 台账。任何插件一次 `System.setProperty(...)` 就能武装它；
   `STAGE_C_OPERATION == null` 只证明默认关闭，不证明生产无法启用。现在生产类只剩一个**包可见、默认 `null`、
-  无人赋值**的槽（`if (op == null || !op.redefine(defs)) inst.redefineClasses(defs)`），武装/属性解析/
+  发行物内没有任何赋值入口**的槽（`if (op == null || !op.redefine(defs)) inst.redefineClasses(defs)`），武装/属性解析/
   反射加载/轮次计数整体移到 test-only 源码集 `core/testseam/remold/StageCSeam.java`，只进
   `remold-agent-testseam.jar`（`:core:testSeamJar`）；`:core:verifyReleaseAgentHasNoTestSeam`（挂 `check`）
   解开两个 jar 断言发行包无 `remold/StageCSeam*`、无武装字符串、`TwoPhaseCoordinator.class` 无 `getProperty`，
@@ -35,6 +42,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   （内部异常缓冲区 `ClassFormatError: Absent Code attribute ...`，上层抛 `java.lang.InternalError`），夹具据此
   重建；该拒绝触发会话级熔断，恢复证明因此落在另一个类上。
 
+- **Stage C 注入槽位的威胁模型写清了（措辞纠偏，不是行为变更）**：上一条曾把现状说成"生产类只剩一个无人赋值的槽"，
+  这句话只在"发行物内没有赋值入口"的意义上成立——槽位本身仍留在生产类里，测试端（`core/testseam` + `tests/src`）
+  正是利用同包同加载器给它赋值，任何与 Remold 共享定义类加载器、且能进入 `remold` 运行时包的代码**同样可以**给
+  它赋值并跳过真实 `redefineClasses`。准确口径分三层：① 默认 `null`、无属性读取、无 `Class.forName`、无反射加载、
+  武装类只进 `remold-agent-testseam.jar`；② `STAGE_C_OPERATION` 包可见但**可被同运行时包代码写入**，发行 jar 里
+  没有武装实现只降低"无意启用"的概率，不构成对同加载器代码的防护；③ 威胁模型判定与消解路径（生产构建里把
+  Stage C 调用点换成无条件调用、只在测试构建里放槽位）见 `docs/testing/02-stage-c-seam-threat-model.md`。
+  禁止把它写成"发行 JAR 完全不存在注入槽位"。
 ### Known issues
 
 - **Stage C 失败后打的 "RESTART is required" 在本轮已恢复的情况下仍然出现（日志误导，未修）**

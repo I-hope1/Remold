@@ -7,14 +7,17 @@
 
 ## 1. 触发矩阵
 
-`adversarial` job 定义在 `.github/workflows/ci.yml`，job 级 `if` 只放行三条通道：
+`adversarial` job 定义在 `.github/workflows/ci.yml`，job 级 `if` 只放行三条通道。标签通道读的是 **PR 的标签数组**
+而不是事件里的 `github.event.label.name`（后者只在 `labeled` 事件存在）：标签一旦打上就是**持久要求**，该 PR
+后续每次推送都会跑对抗探针。真值表与复盘见
+[`docs/testing/ci-merge-gate.md` §4.1](../testing/ci-merge-gate.md#41-第二个洞只认-eventlabelname-等于标签被一次事件消耗掉)。
 
 | 通道 | 触发条件 | 跑什么 |
 |:--|:--|:--|
 | `:tests:check`（每次 PR） | Test Matrix 腿的 `./gradlew fullCheck` | 跑纯 JVM 组 **A–F + CTRL**（`rejectCorpusJvm`：默认四条代表形态含 0xCB / major<50 / StackMapTable + 负向对照，`-PrejectCorpusFull=true` 跑 45 条） |
 | nightly | `schedule: cron '0 18 * * *'` | 全套 + soak **1000 轮**档 |
 | 手动 | `workflow_dispatch`（输入 `full_soak: true` 打开 1000 轮档，默认 false） | 全套（soak 默认 100 轮） |
-| PR 保险 | `pull_request` 事件且 `github.event.label.name == 'ci:adversarial'` | 全套（soak 默认 100 轮） |
+| PR 保险 | `pull_request` 事件且该 PR **带着** `ci:adversarial` 标签（`contains(github.event.pull_request.labels.*.name, 'ci:adversarial')`） | 全套（soak 默认 100 轮） |
 
 `rejectCorpusJvm` 的门控条件（写在 `tests/build.gradle`）：仅 Linux、需要 JDK 21 toolchain（语料字节是
 javac 版本的函数）与已构建的 agent JAR（`dependsOn :core:shadowJar`）；任一不满足时任务打印
@@ -26,13 +29,19 @@ javac 版本的函数）与已构建的 agent JAR（`dependsOn :core:shadowJar`�
 
 ## 2. 日常 PR 不受影响的机制
 
-两条独立约束，缺一不可：
+三条独立约束，缺一不可：
 
-1. `pull_request.types` 显式只列 `opened / synchronize / reopened`（与 GitHub 默认一致）。`labeled`
-   不在其中，所以**给 PR 贴 label 不会重跑常规矩阵**；只有 `adversarial` job 的 `if` 认这个 label。
+1. `pull_request.types` 显式列 `opened / synchronize / reopened / labeled`：`labeled` 必须列出，否则"贴标签"
+   这件事本身不派发 workflow。副作用靠**守卫**收窄而不是靠"不派发"：常规 job 的 `if` 带
+   `github.event.label.name == ''`，判的是"这一次是不是纯标签事件"——标签事件只多跑 `build-native` +
+   `adversarial`；`synchronize`（含已经带标签的 PR 的推送）上该字段为空，常规矩阵照常跑
+   （所以守卫**不能**改成标签数组判定，否则每次推送都会被误判成标签事件而 skip 矩阵）。
+   `concurrency` 也把标签 run 单独分组、且不 `cancel-in-progress`，避免"打个标签"取消在跑的常规 run。
 2. `test` / `test-dcevm` / `build-jars` / `verify-macos` / `verify-windows` 全部带
    `if: github.event_name != 'schedule'`；`build-native` 不设门（adversarial 要它的 artifact）。
    于是 nightly 只产生 `build-native` + `adversarial` 两个 job，常规 CI 的耗时不变。
+3. 带标签的 PR **每次推送**都会重跑 `build-native` + `adversarial`（标签是持久要求，不是一次性解锁券）；
+   常规矩阵不受影响，`core/**` 未改的门禁仍按判定表放行。
 
 ## 3. 环境契约
 

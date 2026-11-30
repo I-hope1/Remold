@@ -1957,6 +1957,67 @@ check.dependsOn verifyDocStatusMarkers
 check.dependsOn verifyStatusSingleSource
 check.dependsOn verifyLogLanguage
 
+// T10 拒绝语料的纯 JVM 组（A-F + CTRL）常驻 PR 门：0xCB 非法操作码、class-file major < 50、
+// StackMapTable 不一致三类回归每次都拦。G 组（增强 JBR 崩机回归，需要 JBR + 会主动触发 JVM 崩溃）与
+// soak / concurrency / runtime-matrix 留在 nightly 与 `ci:adversarial` label 通道（docs/adversarial/03-ci-wiring.md）。
+// 判定仍由 tests/adversarial/reject/run.sh 自己给出：本任务只负责选组（--skip-jbr）与退出码透传，
+// 不复制第二份判定表。`-PrejectCorpusFull=true` 跑全部 A-F + CTRL 条目。
+def rejectCorpusJdk21 = providers.provider {
+	try {
+		javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(21) }
+			.get().metadata.installationPath.asFile.absolutePath
+	} catch (Exception ignored) {
+		null
+	}
+}
+
+def rejectCorpusFastEntries = "B01-illegal-opcode,B03-stackmap-inconsistent,B08-legacy-class-major,CTRL-valid-v2"
+
+tasks.register("rejectCorpusJvm", Exec) {
+	group = "verification"
+	description = "T10 reject corpus, pure-JVM groups A-F + CTRL: malformed-input gate for the default check"
+	dependsOn project(":core").tasks.named("shadowJar")
+	onlyIf {
+		def reason = null
+		if (!org.gradle.internal.os.OperatingSystem.current().isLinux()) {
+			reason = "non-Linux host: the corpus runner needs bash + coreutils; nightly/label channel covers it"
+		} else if (!new File("tests/adversarial/reject/run.sh").isFile()) {
+			reason = "tests/adversarial/reject/run.sh is missing"
+		} else if (rejectCorpusJdk21.get() == null) {
+			reason = "no JDK 21 toolchain (the committed corpus is a byte-for-byte function of the javac version)"
+		} else {
+			// The agent path is a flatMap of :core:shadowJar's archive file, so it is only queryable once that
+			// task ran; treat "cannot resolve" the same as "not built" instead of failing the predicate.
+			def agentPath = null
+			try {
+				agentPath = coreAgentJarPath.get()
+			} catch (Exception ignored) {
+				agentPath = null
+			}
+			if (agentPath == null || !new File(agentPath).isFile()) {
+				reason = "agent jar not built: " + (agentPath ?: coreAgentJarPath.toString())
+			}
+		}
+		if (reason != null) {
+			logger.lifecycle("rejectCorpusJvm SKIPPED: " + reason)
+			return false
+		}
+		return true
+	}
+	doFirst {
+		def corpusArgs = ["--skip-jbr", "--once"]
+		if (!project.hasProperty("rejectCorpusFull")) {
+			corpusArgs += ["--entries", rejectCorpusFastEntries]
+		}
+		commandLine(["bash", "tests/adversarial/reject/run.sh"] + corpusArgs)
+		workingDir rootProject.projectDir
+		environment "REJECT_JDK", rejectCorpusJdk21.get()
+		environment "REJECT_AGENT_JAR", coreAgentJarPath.get()
+		environment "GRADLE_USER_HOME", gradle.gradleUserHomeDir.absolutePath
+	}
+}
+check.dependsOn "rejectCorpusJvm"
+
 // 第 2 档：需要独立 JVM / -javaagent / Kotlin 夹具编译的断言。./gradlew e2eProbe
 tasks.register("e2eProbe") {
 	group = "verification"

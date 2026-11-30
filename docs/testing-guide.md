@@ -13,6 +13,7 @@
 | `./gradlew :tests:verifyDocStatusMarkers` | 是 | 检查 `docs/{initfix,topology,offset,ecosystem}` 与各模块 `*/src` 无违规状态标记 |
 | `./gradlew :tests:verifyStatusSingleSource` | 是 | 检查 `docs/**` 文档类型横幅与单一真相源边界（主源码不得出现交付状态散文） |
 | `./gradlew :tests:verifyLogLanguage` | 是 | 检查主源码字符串字面量无 CJK/全角标点 |
+| `./gradlew :tests:rejectCorpusJvm` | 是 | T10 拒绝语料的**纯 JVM 组**（A–F + CTRL，不依赖增强 VM）常驻 PR 门：默认只跑四条代表形态 `B01-illegal-opcode`（0xCB 非法操作码）、`B03-stackmap-inconsistent`、`B08-legacy-class-major`（major < 50）与负向对照 `CTRL-valid-v2`，`-PrejectCorpusFull=true` 跑全部 45 条。判定仍由 `tests/adversarial/reject/run.sh` 给出（`--skip-jbr --once`），G 组与 soak/concurrency/matrix 不在本门 |
 | `.github/workflows/ci.yml` | CI | `setup-java` 8/11/17/21 + runner 25（`hstest.requireJdks=true`）+ `test-dcevm`（JBR 21 跑 `liveDcevmTest`）+ `p05-probe`（JBR 17/21）+ `build-native`（`scripts/build-native.sh all-parallel`：6 个目标并行，zig 工具链与编译缓存分别缓存） |
 
 ## 2. 按改动域触发的专项探针与变异检查
@@ -64,11 +65,19 @@
 本地等价复现（runner 外，用全局 Gradle 默认配置）：
 
 ```bash
+# PR 常驻门（纯 JVM 组，同 :tests:check 里那条）：默认四条代表形态，-PrejectCorpusFull=true 跑全 45 条
+./gradlew :tests:rejectCorpusJvm
+# nightly / label 通道：完整语料（含需要增强 JBR 的 G 组）+ soak / concurrency / runtime-matrix
 JBR_HOME=/opt/idea/jbr bash tests/adversarial/reject/run.sh --strict
 JBR_HOME=/opt/idea/jbr bash tests/adversarial/soak/run.sh --strict      # FULL=1 开 1000 轮档
 JBR_HOME=/opt/idea/jbr bash tests/adversarial/concurrency/run.sh
 JBR_HOME=/opt/idea/jbr JBR25_HOME=<jbr25> bash tests/adversarial/runtime-matrix/run.sh
 ```
 
-探针一律按退出码与企业终局判红（C1：拒绝必须可报告），CI 不 grep 日志当判据；失败现场由
+探针一律按退出码与业务终局判红（C1：拒绝必须可报告），CI 不 grep 日志当判据；失败现场由
 `adversarial-logs` artifact 保留。
+
+**常驻与 nightly 的分工**：`rejectCorpusJvm`（A–F + CTRL，纯 JVM）进 `:tests:check`，每次 PR 都在
+Test Matrix 腿上跑，直接拦 0xCB / major<50 / StackMapTable 三类回归；G 组（增强 JBR 崩机回归）、
+完整语料 `--strict`、soak / concurrency / runtime-matrix 仍只在 nightly 与 `ci:adversarial` label 通道跑
+（见 [`docs/adversarial/03-ci-wiring.md`](adversarial/03-ci-wiring.md)）。

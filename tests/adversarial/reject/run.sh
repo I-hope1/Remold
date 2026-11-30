@@ -8,6 +8,8 @@
 #   bash tests/adversarial/reject/run.sh --repeat 1    # faster iteration
 #   bash tests/adversarial/reject/run.sh --strict      # a known defect counts as FAIL (use after a fix)
 #   bash tests/adversarial/reject/run.sh --skip-jbr    # corpus only (no JBR runtime present)
+#   bash tests/adversarial/reject/run.sh --skip-jbr --once --entries B01-illegal-opcode,B03-stackmap-inconsistent
+#                                                      # exact id list, used by the :tests:check gate
 #   bash tests/adversarial/reject/run.sh --update-corpus  # accept fixture drift (review the diff!)
 #
 # Termination: 0 when every entry reached its declared verdict (PASS/REJECT), non-zero on any
@@ -17,7 +19,29 @@ set -uo pipefail
 cd "$(dirname "$0")"
 
 ROOT="$(cd ../../.. && pwd)"
-JDK="${REJECT_JDK:-${JDK21_HOME:-/home/ubuntu/.jdks/temurin-21.0.13}}"
+# JDK resolution (portable): REJECT_JDK, then JDK21_HOME / JDK25_HOME / JAVA_HOME, then javac on PATH.
+# The committed corpus is a byte-for-byte function of the fixture .class files, so the check gate must use
+# a JDK 21+ javac; when none is available the caller (Gradle task rejectCorpusJvm) skips with a reason.
+resolve_jdk21() {
+  local candidate version
+  for candidate in "${REJECT_JDK:-}" "${JDK21_HOME:-}" "${JDK25_HOME:-}" "${JAVA_HOME:-}"; do
+    [ -n "$candidate" ] || continue
+    [ -x "$candidate/bin/javac" ] || continue
+    version=$("$candidate/bin/javac" -version 2>&1 | sed -n 's/^javac \([0-9][0-9]*\).*/\1/p')
+    [ -n "$version" ] && [ "$version" -ge 21 ] && { echo "$candidate"; return 0; }
+  done
+  candidate=$(command -v javac 2>/dev/null || true)
+  if [ -n "$candidate" ]; then
+    version=$("$candidate" -version 2>&1 | sed -n 's/^javac \([0-9][0-9]*\).*/\1/p')
+    if [ -n "$version" ] && [ "$version" -ge 21 ]; then dirname "$(dirname "$candidate")"; return 0; fi
+  fi
+  return 1
+}
+
+JDK="$(resolve_jdk21)" || {
+  echo "no JDK 21+ javac found (set REJECT_JDK; the corpus bytes are tied to the javac version)" >&2
+  exit 1
+}
 JBR21="${JBR_HOME:-/opt/idea/jbr}"
 JBR25="${JBR25_HOME:-/home/ubuntu/deopt-study/jbr/ext25}"
 AGENT="${REJECT_AGENT_JAR:-$ROOT/core/build/libs/remold-agent.jar}"
@@ -29,6 +53,7 @@ STRICT=0
 SKIP_JBR=0
 UPDATE_CORPUS=0
 ONLY=""
+ENTRIES=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --repeat) REPEAT="${2:?--repeat needs a number}"; shift 2;;
@@ -37,6 +62,7 @@ while [ $# -gt 0 ]; do
     --skip-jbr) SKIP_JBR=1; shift;;
     --update-corpus) UPDATE_CORPUS=1; shift;;
     --only) ONLY="${2:?--only needs a pattern}"; shift 2;;
+    --entries) ENTRIES="${2:?--entries needs a comma separated id list}"; shift 2;;
     *) echo "unknown argument: $1" >&2; exit 2;;
   esac
 done
@@ -133,6 +159,7 @@ run_corpus() {
     expect=$(awk -F'\t' -v id="$id" '$1==id {print $3}' "$CORPUS/manifest.tsv")
     [ "$category" = "G-jbr-crash" ] && continue
     if [ -n "$ONLY" ] && [[ "$id" != *"$ONLY"* ]]; then continue; fi
+    if [ -n "$ENTRIES" ] && [[ ",$ENTRIES," != *",$id,"* ]]; then continue; fi
     local first=""
     local repeat_ok=1
     for r in $(seq 1 "$REPEAT"); do
@@ -267,7 +294,7 @@ if [ "$SKIP_JBR" -eq 0 ]; then
   run_group_g jbr21 "$JBR21"
   run_group_g jbr25 "$JBR25"
 else
-  echo "== group G skipped (--skip-jbr) =="
+  echo "== group G skipped: needs an enhanced JBR runtime (--skip-jbr); A-F + CTRL decide the exit code =="
 fi
 
 # ---------------------------------------------------------------- summary

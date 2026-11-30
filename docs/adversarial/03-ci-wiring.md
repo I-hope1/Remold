@@ -11,9 +11,14 @@
 
 | 通道 | 触发条件 | 跑什么 |
 |:--|:--|:--|
+| `:tests:check`（每次 PR） | Test Matrix 腿的 `./gradlew fullCheck` | 跑纯 JVM 组 **A–F + CTRL**（`rejectCorpusJvm`：默认四条代表形态含 0xCB / major<50 / StackMapTable + 负向对照，`-PrejectCorpusFull=true` 跑 45 条） |
 | nightly | `schedule: cron '0 18 * * *'` | 全套 + soak **1000 轮**档 |
 | 手动 | `workflow_dispatch`（输入 `full_soak: true` 打开 1000 轮档，默认 false） | 全套（soak 默认 100 轮） |
 | PR 保险 | `pull_request` 事件且 `github.event.label.name == 'ci:adversarial'` | 全套（soak 默认 100 轮） |
+
+`rejectCorpusJvm` 的门控条件（写在 `tests/build.gradle`）：仅 Linux、需要 JDK 21 toolchain（语料字节是
+javac 版本的函数）与已构建的 agent JAR（`dependsOn :core:shadowJar`）；任一不满足时任务打印
+`rejectCorpusJvm SKIPPED: <原因>` 并跳过，而不是假绿——完整语料与 G 组仍在 nightly 与 label 通道覆盖。
 
 三条通道各跑一次 `needs: build-native`：对抗探针会 `:core:shadowJar`，原生库必须来自**同一次运行**的
 `native-libraries` artifact（`actions/download-artifact@v7` → `core/libs`）。跨 workflow 文件无法表达

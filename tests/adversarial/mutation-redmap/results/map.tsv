@@ -4,7 +4,7 @@ m02-stackmap-entries	killed	2	1527	EXECUTED	1	157
 m03-class-major	killed	2	1527	EXECUTED	1	155
 m04-is-initialized	killed	2	1527	EXECUTED	1	151
 m05-pending-weakkey	survived	0	1527	EXECUTED	0	151
-m06-linkage-isolatable	survived	0	1527	EXECUTED	0	151
+m06-linkage-isolatable	survived	0	1527	EXECUTED	0	150
 m07-afterredefine-drop	survived	0	1527	EXECUTED	0	151
 m08-waive-no-readers	killed	5	1527	EXECUTED	1	152
 m09-scan-incomplete	killed	3	1527	EXECUTED	1	149

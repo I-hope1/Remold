@@ -70,6 +70,10 @@ m13  -  Collections.synchronizedMap(new WeakHashMap<>());        // METHOD_HASH_
      +  Collections.synchronizedMap(new java.util.IdentityHashMap<>());
 ```
 
+**确定性与重跑**：`m06-linkage-isolatable` 单独重跑一次（`--only`，150 s，1527 用例）仍是 `survived`、零变红
+——survived 不是单次抖动。`run.sh --summary` 与 `audit.py`（逐行核对日志/失败清单/执行状态）都从落盘数据复算，
+不依赖本次会话的内存状态。
+
 ## 3. 清单 (a)：共红簇（同一用例在 ≥2 个变异下一起红）
 
 本轮只有一个跨变异共红簇：

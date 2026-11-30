@@ -50,6 +50,120 @@ import static remold.RemoldAgent.warn;
 final class TwoPhaseCoordinator {
 	private TwoPhaseCoordinator() {}
 
+	/**
+	 * Test-only seam on the stage C redefine <b>call boundary</b>.
+	 *
+	 * <p><b>Why it exists</b>: to observe what Remold does after {@code redefineClasses} itself returns a
+	 * failure - stage A already applied the new shape and stage B already patched live instances, so the state
+	 * to reason about is "stage-A-consistent", not "rolled back to V1". Installing a method body that throws
+	 * later is <i>not</i> a redefine failure: the JVM accepts it and the failure happens on the next call.</p>
+	 *
+	 * <p><b>Default</b>: disabled. {@link #STAGE_C_OPERATION} stays {@code null} and the stage C calls go to
+	 * {@code Instrumentation.redefineClasses} exactly as before; no public API is added. A test child JVM arms
+	 * it with {@code -Dremold.test.stageCInjectedFailure=<fqcn>} (that class only needs a public no-arg
+	 * constructor and a {@code redefine(ClassDefinition[])} method - duck-typed on purpose, because the agent
+	 * and the probe may sit in different loaders) plus {@code -Dremold.test.stageCInjectedRounds=N}.</p>
+	 *
+	 * <p><b>Why N rounds</b>: {@code applyRedefinitions} falls back to per-class calls after a bulk failure, so
+	 * a one-shot throw would be swallowed by the retry loop and the classes would end up on the new bodies
+	 * anyway. The armed seam therefore fails <b>every</b> stage C call of round 1 (bulk + each per-class retry),
+	 * and round 2 sees a healthy VM again.</p>
+	 *
+	 * <p>An injected failure proves <b>transaction-state handling only</b>; it is never evidence about how JBR
+	 * behaves when it really refuses a redefinition.</p>
+	 */
+	interface RedefineOperation {
+		/**
+		 * @return {@code true} when the seam handled the call (a throw is then the injected failure),
+		 *         {@code false} when the caller must perform the real redefine.
+		 */
+		boolean redefine(ClassDefinition[] definitions) throws Exception;
+	}
+
+	/** Armed test seam for the stage C redefine call; {@code null} = use the real JVM API. */
+	static volatile RedefineOperation STAGE_C_OPERATION;
+
+	/** Two-phase rounds still to be failed by the armed seam; guarded by {@link #STAGE_C_OP_ROUND}. */
+	private static int stageCInjectedRoundsLeft;
+	private static final Object STAGE_C_OP_ROUND = new Object();
+	private static boolean stageCSeamResolved;
+
+	/** Resolves the seam once from system properties; a no-op unless the test child armed it. */
+	static void resolveStageCSeam() {
+		if (stageCSeamResolved) return;
+		synchronized (STAGE_C_OP_ROUND) {
+			if (stageCSeamResolved) return;
+			stageCSeamResolved = true;
+			String cls = System.getProperty("remold.test.stageCInjectedFailure");
+			if (cls == null || cls.isBlank()) {
+				warn("[HOTSWAP-TEST] stage C redefine seam is NOT armed (remold.test.stageCInjectedFailure unset)"
+				     + "; stage C uses the real JVM redefine and its failures are genuine.");
+				return;
+			}
+			try {
+				// The armed class lives on the APPLICATION class path, which the agent's own loader does not
+				// necessarily see; walk TCCL -> system loader -> this class's loader and take the first hit.
+				Class<?> armed = null;
+				Throwable last = null;
+				for (ClassLoader cl : new ClassLoader[]{Thread.currentThread().getContextClassLoader(),
+				                                        ClassLoader.getSystemClassLoader(),
+				                                        TwoPhaseCoordinator.class.getClassLoader()}) {
+					if (cl == null) continue;
+					try {
+						armed = Class.forName(cls, true, cl);
+						break;
+					} catch (Throwable t) {
+						last = t;
+					}
+				}
+				if (armed == null) throw last == null ? new ClassNotFoundException(cls) : last;
+				Object op = armed.getDeclaredConstructor().newInstance();
+				// Duck-typed on purpose: the armed class lives on the application class path while the agent may
+				// sit in another loader, so `instanceof` would silently disarm a perfectly good seam.
+				java.lang.reflect.Method m;
+				try {
+					m = op.getClass().getMethod("redefine", ClassDefinition[].class);
+				} catch (NoSuchMethodException miss) {
+					error("[HOTSWAP-TEST] " + cls + " has no redefine(ClassDefinition[]) method; staying disarmed.");
+					return;
+				}
+				Object target = op;
+				STAGE_C_OPERATION = defs -> {
+					try {
+						Object handled = m.invoke(target, (Object) defs);
+						return Boolean.TRUE.equals(handled);
+					} catch (java.lang.reflect.InvocationTargetException ite) {
+						Throwable cause = ite.getCause();
+						if (cause instanceof Exception) throw (Exception) cause;
+						if (cause instanceof Error) throw (Error) cause;
+						throw ite;
+					}
+				};
+				String rounds = System.getProperty("remold.test.stageCInjectedRounds", "1");
+				int n = Math.max(1, Integer.parseInt(rounds.trim()));
+				stageCInjectedRoundsLeft = n;
+				warn("[HOTSWAP-TEST] stage C redefine failure INJECTED via " + cls + " (round 1 of " + n
+				     + "): the failure below is injected, not produced by the JVM.");
+			} catch (Throwable t) {
+				error("[HOTSWAP-TEST] cannot arm the stage C redefine seam with " + cls + "; staying disarmed.", t);
+			}
+		}
+	}
+
+	/** Consumes one round of armed seam failures; returns the operation to use for this round (or null). */
+	private static RedefineOperation stageCOperationForThisRound() {
+		resolveStageCSeam();
+		if (STAGE_C_OPERATION == null) return null;
+		synchronized (STAGE_C_OP_ROUND) {
+			if (stageCInjectedRoundsLeft <= 0) return null;
+			stageCInjectedRoundsLeft--;
+			warn("[HOTSWAP-TEST] stage C redefine failure INJECTED this round ("
+			     + (stageCInjectedRoundsLeft + 1) + " left before this one); "
+			     + stageCInjectedRoundsLeft + " injected round(s) remain.");
+			return STAGE_C_OPERATION;
+		}
+	}
+
 	static RedefineOutcome applyTwoPhase(List<ClassDefinition> definitions,
 	                                             Map<String, byte[]> oldEffectiveBytes,
 	                                             Collection<AlignmentTransaction> transactions,
@@ -256,7 +370,12 @@ final class TwoPhaseCoordinator {
 			if (stageAOk.contains(tx.hostName)) activeTransactions.add(tx);
 		}
 		long redefBeforeC = PERF_LOG ? BATCH_REDEFINE_MILLIS.get() : 0L;
-		RedefineOutcome stageCOutcome = applyRedefinitions(stageCDefinitions, changedNames, activeTransactions, skips);
+		// Test seam (default null): when armed, every stage C redefine call of this round fails on purpose.
+		// Only a round that really has classes to re-baseline counts as an injected round: an empty stage C
+		// (nothing changed) must not burn the armed failure, otherwise the test would inject into a no-op.
+		RedefineOperation stageCOp = stageCDefinitions.isEmpty() ? null : stageCOperationForThisRound();
+		RedefineOutcome stageCOutcome = applyRedefinitions(stageCDefinitions, changedNames, activeTransactions, skips,
+		                                                   stageCOp);
 		if (PERF_LOG) {
 			BATCH_STAGE_C_MILLIS.addAndGet(BATCH_REDEFINE_MILLIS.get() - redefBeforeC);
 		}
@@ -519,6 +638,29 @@ final class TwoPhaseCoordinator {
 	                                                  Collection<String> changedNames,
 	                                                  Collection<AlignmentTransaction> transactions,
 	                                                  RoundSkips skips) {
+		// The single-phase path is untouched by default. A test child may extend the armed seam to it with
+		// -Dremold.test.stageCInjectedSinglePhase=true, which is the only way to observe a class whose requeued
+		// (single-phase) retry ALSO keeps failing - a transient failure is retried and converges within the same
+		// shake window, so it never shows the settled state.
+		RedefineOperation op = stageCSeamAppliesToSinglePhase() ? stageCOperationForThisRound() : null;
+		return applyRedefinitions(definitions, changedNames, transactions, skips, op);
+	}
+
+	/** True only when a test child explicitly extended the armed seam to the single-phase path. */
+	private static boolean stageCSeamAppliesToSinglePhase() {
+		return "true".equalsIgnoreCase(System.getProperty("remold.test.stageCInjectedSinglePhase", "false"));
+	}
+
+	/**
+	 * @param stageCOp test-only seam for the redefine <b>call</b>; {@code null} = call {@code Instrumentation}
+	 *                 directly, which is the only production path. Non-null only in a test child JVM that armed
+	 *                 {@code -Dremold.test.stageCInjectedFailure} (see {@link RedefineOperation}).
+	 */
+	static RedefineOutcome applyRedefinitions(List<ClassDefinition> definitions,
+	                                                  Collection<String> changedNames,
+	                                                  Collection<AlignmentTransaction> transactions,
+	                                                  RoundSkips skips,
+	                                                  RedefineOperation stageCOp) {
 		Set<String> successfulClasses = new HashSet<>();
 		Set<String> rolledBackClasses = new HashSet<>();
 		LAST_REDEFINE_VM_LEVEL_FAILURE = false;
@@ -580,7 +722,9 @@ final class TwoPhaseCoordinator {
 		try {
 			long redefineStartNanos = System.nanoTime();
 			try {
-				inst.redefineClasses(definitions.toArray(new ClassDefinition[0]));
+				if (stageCOp == null || !stageCOp.redefine(definitions.toArray(new ClassDefinition[0]))) {
+					inst.redefineClasses(definitions.toArray(new ClassDefinition[0]));
+				}
 			} finally {
 				BATCH_REDEFINE_MILLIS.addAndGet(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - redefineStartNanos));
 			}
@@ -617,7 +761,9 @@ final class TwoPhaseCoordinator {
 				try {
 					long redefineStartNanos = System.nanoTime();
 					try {
-						inst.redefineClasses(def);
+						if (stageCOp == null || !stageCOp.redefine(new ClassDefinition[]{def})) {
+							inst.redefineClasses(def);
+						}
 					} finally {
 						BATCH_REDEFINE_MILLIS.addAndGet(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - redefineStartNanos));
 					}

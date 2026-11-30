@@ -75,11 +75,18 @@ PR 的推送）上该字段为空，矩阵照常跑。标签语义与真值表�
 JBR_HOME=/opt/idea/jbr bash tests/adversarial/reject/run.sh --strict
 JBR_HOME=/opt/idea/jbr bash tests/adversarial/soak/run.sh --strict      # FULL=1 开 1000 轮档
 JBR_HOME=/opt/idea/jbr bash tests/adversarial/concurrency/run.sh
+JBR_HOME=/opt/idea/jbr bash tests/adversarial/serialization-triage/run.sh --strict  # 序列化 HAZARD 的三方归因
 JBR_HOME=/opt/idea/jbr JBR25_HOME=<jbr25> bash tests/adversarial/runtime-matrix/run.sh
 ```
 
 探针一律按退出码与业务终局判红（C1：拒绝必须可报告），CI 不 grep 日志当判据；失败现场由
 `adversarial-logs` artifact 保留。
+
+**序列化归因探针**：`tests/adversarial/serialization-triage` 用 raw-JBR（裸 `redefineClasses`）与 Remold
+两路跑同一份夹具，把 `serialization-old-ois` 的 HAZARD 归因到 JDK 序列化层 / JBR / Remold 三者之一；
+成因与八问读数见 [`docs/serialization/01-ph-x08-phase0-triage.md`](serialization/01-ph-x08-phase0-triage.md)，
+探针自身的场景与判据见 `tests/adversarial/serialization-triage/README.md`。`--strict` 下 `HAZARD` 行是
+`MATCHED` 而不是"绿"，汇总行单独打印 `hazards=N`——不要把它读成通过。
 
 **常驻与 nightly 的分工**：`rejectCorpusJvm`（A–F + CTRL，纯 JVM）进 `:tests:check`，每次 PR 都在
 Test Matrix 腿上跑，直接拦 0xCB / major<50 / StackMapTable 三类回归；G 组（增强 JBR 崩机回归）、

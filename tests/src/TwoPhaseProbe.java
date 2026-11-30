@@ -147,8 +147,10 @@ public class TwoPhaseProbe {
 		long calls = 0L;
 		int batches = 0;
 		while (true) {
-			for (int i = 0; i < batchCalls; i++) loop.invoke(2);
-			calls += batchCalls;
+			for (int i = 0; i < batchCalls; i++) {
+				loop.invoke(2);
+				calls++;   // counted per invocation, so the FAIL message never claims calls that did not happen
+			}
 			batches++;
 			long cid = level4CidIn(cursor.appended(), level4, logStart);
 			if (cid > 0L) {

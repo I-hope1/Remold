@@ -13,7 +13,34 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 ROOT="$(cd ../../.. && pwd)"
-JDK="${REJECT_JDK:-${JDK21_HOME:-/home/ubuntu/.jdks/temurin-21.0.13}}"
+# JDK resolution (portable): REJECT_JDK, then JDK21_HOME / JAVA_HOME_21_X64 (setup-java convention),
+# then JDK25_HOME / JAVA_HOME, then javac on PATH. The committed corpus is a byte-for-byte function of the
+# fixture .class files, so the check gate must use a JDK 21+ javac; when none is available the caller
+# (Gradle task rejectCorpusJvm) skips with a reason.
+#
+# The same JDK also runs the corpus children. Pinning matters: three entries (B04 max_stack, C04 bad bootstrap
+# index, E01 wrong return type) behave differently on a JDK 25 child (measured on a GitHub runner), so the corpus
+# is calibrated and must be judged on JDK 21; other runtimes are recorded as findings, never as verdicts.
+resolve_jdk21() {
+  local candidate version
+  for candidate in "${REJECT_JDK:-}" "${JDK21_HOME:-}" "${JAVA_HOME_21_X64:-}" "${JDK25_HOME:-}" "${JAVA_HOME:-}"; do
+    [ -n "$candidate" ] || continue
+    [ -x "$candidate/bin/javac" ] || continue
+    version=$("$candidate/bin/javac" -version 2>&1 | sed -n 's/^javac \([0-9][0-9]*\).*/\1/p')
+    [ -n "$version" ] && [ "$version" -ge 21 ] && { echo "$candidate"; return 0; }
+  done
+  candidate=$(command -v javac 2>/dev/null || true)
+  if [ -n "$candidate" ]; then
+    version=$("$candidate" -version 2>&1 | sed -n 's/^javac \([0-9][0-9]*\).*/\1/p')
+    if [ -n "$version" ] && [ "$version" -ge 21 ]; then dirname "$(dirname "$candidate")"; return 0; fi
+  fi
+  return 1
+}
+
+JDK="$(resolve_jdk21)" || {
+  echo "no JDK 21+ javac found (set REJECT_JDK; the corpus bytes are tied to the javac version)" >&2
+  exit 1
+}
 AGENT="${REJECT_AGENT_JAR:-$ROOT/core/build/libs/remold-agent.jar}"
 B=build
 

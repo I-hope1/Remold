@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **门禁检查现在常驻每次 PR**：T10 拒绝语料的纯 JVM 组（0xCB 非法操作码 / StackMapTable 结构 / major<50 +
+  负向对照）已挂进 `:tests:check`（`rejectCorpusJvm`，默认 4 条代表形态≈9s，`-PrejectCorpusFull=true` 跑全部
+  45 条≈33s）；增强 JBR 崩机回归组（G）与长稳压测仍在 nightly / `ci:adversarial` label。缺 JDK 21 toolchain、
+  非 Linux 或 agent jar 未建时打印 `SKIPPED: <原因>` 并继续，不静默变绿。顺带修掉 reject 载体的写死路径
+  （`/home/ubuntu/.jdks/temurin-21.0.13`），这正是手动触发 nightly 时 GitHub runner 上失败的原因。
+- **`twoPhaseProbe` 的 tier-4 前置抖动（CI 唯一噪声源）**：不再"睡等固定时长 + 超时后 WARN 继续"，改为有界
+  就绪探测——每批短调用后读 `-Xlog:jit+compilation` 增量，确认 `jit.C::loop` 出现 level-4 行且时间戳落在本
+  样本启动之后才 `redefineClasses`；未就绪则重建样本重试一次，仍不就绪显式 FAIL 并打印缺口。修掉三个真实
+  根因：超时降级成警告、轮询读整份日志把自身编译顶上去把被测方法饿死、日志纳秒与 `System.nanoTime()` 时钟域
+  混用。读数：正常档 72/72、5 连跑稳定；`-XX:TieredStopAtLevel=1` 档三条前置各走满重试后显式 FAIL。
 - **老于 Java 6 的 class file 能穿过入口门禁，在 JBR 25 增强重定义里直接崩进程**：门禁的 major 判据只看
   区间 `45 <= major <= MAX`，只回答"JVM 能不能解析"，不回答"增强重定义能不能安全排序"。实测把一份合法类的
   `major` 改写成 `45`（Java 1.1，无 `StackMapTable`）后送进 `redefineClasses`：JBR 25.0.4.1 在

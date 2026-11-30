@@ -53,6 +53,21 @@ public class TwoPhaseProbe {
 	static int passed = 0;
 	static int failed = 0;
 
+	/** The method whose tier-4 compilation the warm-up scenarios precondition on. */
+	static final String JIT_LOOP = "jit.C::loop";
+	/** Calls per readiness batch: only method-level invocation counters drive a whole-method C2 compile. */
+	static final int WARM_BATCH_CALLS = 50_000;
+	/** Wall-clock budget per readiness probe; two probes at most (one deterministic retry). */
+	static final long TIER4_BUDGET_MILLIS = 30_000L;
+	static final int TIER4_ATTEMPTS = 2;
+	/** Second bound on a probe: a hot loop reaches tier 4 within the first batches, so a cap this high only
+	 *  ever fires when the runtime refuses to compile the method at all (e.g. TieredStopAtLevel=1). */
+	static final int TIER4_MAX_BATCHES = 400;
+	/** Upper bound on one cursor read (bytes); the log is append-only, so this only matters after a long pause. */
+	static final int MAX_LOG_CHUNK = 1 << 20;
+	/** Sleep between probe batches, so the buffered compilation log can catch up without inflating call counts. */
+	static final long POLL_MILLIS = 20L;
+
 	/** 等到读线程至少观察到一次旧行为（{@code "v1"}）才继续；超时带诊断继续，不静默通过。 */
 	private static void awaitReaderWarm(Set<String> seen, java.util.function.BooleanSupplier dead) {
 		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
@@ -68,24 +83,309 @@ public class TwoPhaseProbe {
 		System.out.println("   [WARN] reader did not observe the old body within 10s; continuing");
 	}
 
+	/** One tier-4 readiness reading; when {@code ready == false} the {@code detail} names the missing precondition. */
+	static final class Tier4Readiness {
+		final boolean ready;
+		final long cid;
+		final long waitedMillis;
+		final long calls;
+		final int batches;
+		final String detail;
+
+		Tier4Readiness(boolean ready, long cid, long waitedMillis, long calls, int batches, String detail) {
+			this.ready = ready;
+			this.cid = cid;
+			this.waitedMillis = waitedMillis;
+			this.calls = calls;
+			this.batches = batches;
+			this.detail = detail;
+		}
+	}
+
+	/** A warmed sample plus its readiness reading; {@code sample == null} means every attempt missed tier 4. */
+	static final class Tier4Sample {
+		final JitSample sample;
+		final Tier4Readiness readiness;
+		final int attempts;
+
+		Tier4Sample(JitSample sample, Tier4Readiness readiness, int attempts) {
+			this.sample = sample;
+			this.readiness = readiness;
+			this.attempts = attempts;
+		}
+	}
+
 	/**
-	 * 等后台 C2 把指定方法编译到 level 4（以 safepoint 日志出现该方法的 level-4 cid 为准）。
+	 * One <b>bounded</b> tier-4 readiness probe for {@code method}: call {@code loop} in short batches and,
+	 * after every batch, look for a level-4 compilation line of that method produced <b>after this probe
+	 * started</b> (a line from an earlier attempt must not be mistaken for readiness).
 	 *
-	 * <p>调用计数够了只代表"排队编译"，不代表"已落盘"；不等这一步，重定义窗口里就可能没有
-	 * 任何编译产物可失效，断言随之空转或偶发红。</p>
+	 * <p>A line counts only when it arrived after the cursor drain <b>and</b> carries a timestamp at or
+	 * after this probe's start (uptime domain). Either filter alone is fooled by the worst case: the old
+	 * sample's line flushed into the file late (arrival filter alone) or the previous sample's earlier
+	 * compile (timestamp filter alone).</p>
+	 *
+	 * <p>"Enough calls" only means "queued for compilation": on a cold runner the level-4 version may not
+	 * have landed yet, and a redefinition window then contains no compiled site to invalidate. The bound is
+	 * wall clock plus a batch cap, and hitting it returns {@code ready == false} with the missing
+	 * precondition spelled out — never a silent pass.</p>
 	 */
-	private static void awaitLevel4Compiled(String method) {
-		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-		while (System.nanoTime() < deadline) {
-			try {
-				if (lastLevel4CidBefore(method, System.nanoTime()) > 0L) return;
-				Thread.sleep(50);
-			} catch (InterruptedException e) {
-				Thread.currentThread().interrupt();
-				return;
+	static Tier4Readiness probeTier4(String method, java.lang.invoke.MethodHandle loop,
+	                                 int batchCalls, int maxBatches, long budgetMillis) throws Throwable {
+		// Two clock domains, and they must not be mixed: the wall-clock budget runs on System.nanoTime(),
+		// while compilation.log timestamps are nanoseconds since *JVM start*. Comparing the two would
+		// filter out every line (System.nanoTime() has an unrelated origin), which is exactly the bug
+		// that made the first version of this probe report "not ready" after 46M calls.
+		java.util.regex.Pattern level4 = level4Line(method);
+		long logStart = jvmUptimeNanos();
+		LogCursor cursor = new LogCursor("compilation.log");
+		// Drain whatever the previous scenario already wrote: only lines appended from here on count, which is
+		// what makes a retry on a fresh sample distinguishable from the previous sample's late line.
+		cursor.appended();
+		long t0 = System.nanoTime();
+		long deadline = t0 + TimeUnit.MILLISECONDS.toNanos(budgetMillis);
+		long calls = 0L;
+		int batches = 0;
+		while (true) {
+			for (int i = 0; i < batchCalls; i++) {
+				loop.invoke(2);
+				calls++;   // counted per invocation, so the FAIL message never claims calls that did not happen
+			}
+			batches++;
+			long cid = level4CidIn(cursor.appended(), level4, logStart);
+			if (cid > 0L) {
+				String detail = "ready: cid=" + cid + " after " + calls + " call(s) in " + millis(t0)
+				                + "ms (" + batches + " batch(es))";
+				System.out.println("   [JIT] " + method + " tier-4 " + detail);
+				return new Tier4Readiness(true, cid, millis(t0), calls, batches, detail);
+			}
+			if (batches >= maxBatches || System.nanoTime() >= deadline) {
+				String miss = describeTier4Miss(method, calls, millis(t0), batches);
+				System.out.println("   [JIT] " + method + " tier-4 NOT ready — " + miss);
+				return new Tier4Readiness(false, -1L, millis(t0), calls, batches, miss);
+			}
+			// Yield a scheduling slot to the compiler and the log writer. The sleep never changes the
+			// readiness test: it only stops a flood of MethodHandle calls from queuing compilations that
+			// the (buffered) compilation log has no chance to show before the budget runs out.
+			TimeUnit.MILLISECONDS.sleep(POLL_MILLIS);
+		}
+	}
+
+	/** A level-4 compilation line for one method: {@code [ts] cid [% ]4 method ...}. */
+	static java.util.regex.Pattern level4Line(String method) {
+		return java.util.regex.Pattern.compile(
+			"^\\[(\\d+)ns\\]\\s+(\\d+)\\s+(?:%\\s+)?4\\s+" + java.util.regex.Pattern.quote(method));
+	}
+
+	/**
+	 * Largest cid among the level-4 lines of {@code chunk} that were <b>produced</b> at or after
+	 * {@code minTsNanos} (uptime domain); -1 when there is none.
+	 *
+	 * <p>Arrival in the file is not enough: unified logging buffers, so a line produced by the previous
+	 * sample can be flushed after the next sample's cursor was drained. Measured once: a control leg
+	 * accepted such a line at 10 ms and then had no cid inside its own window. Both filters are needed —
+	 * arrival says "written since the cursor", the timestamp says "produced by this sample".</p>
+	 */
+	static long level4CidIn(String chunk, java.util.regex.Pattern level4, long minTsNanos) {
+		if (chunk.isEmpty()) return -1L;
+		long cid = -1L;
+		for (String line : chunk.split("\n")) {
+			java.util.regex.Matcher m = level4.matcher(line);
+			if (!m.find()) continue;
+			if (Long.parseLong(m.group(1)) < minTsNanos) continue;
+			cid = Math.max(cid, Long.parseLong(m.group(2)));
+		}
+		return cid;
+	}
+
+	/**
+	 * Append-only cursor over a probe log: each call returns only the bytes appended since the previous one.
+	 *
+	 * <p>Polling with {@code Files.readString} over a megabyte-sized log — 400 times in 12 s — was itself the
+	 * problem the readiness probe was trying to measure: the polling code (regex, {@code String}, NIO file
+	 * reads) filled the compilation log and kept C2 from compiling the very method being awaited. A cursor
+	 * makes each poll proportional to what was appended, and the trailing partial line is carried over so a
+	 * line split across two reads is still seen.</p>
+	 */
+	static final class LogCursor {
+		private final String name;
+		private long offset;
+		private String carry = "";
+
+		LogCursor(String name) {
+			this.name = name;
+		}
+
+		/** Complete lines appended since the previous call; empty when the log is absent or nothing was added. */
+		String appended() {
+			File f = logFile(name);
+			if (f == null) return "";
+			long len = f.length();
+			if (len <= offset) return "";
+			try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+				raf.seek(offset);
+				int want = (int) Math.min(len - offset, MAX_LOG_CHUNK);
+				byte[] buf = new byte[want];
+				int n = raf.read(buf);
+				if (n <= 0) return "";
+				offset += n;
+				String text = carry + new String(buf, 0, n, java.nio.charset.StandardCharsets.UTF_8);
+				int nl = text.lastIndexOf('\n');
+				if (nl < 0) {
+					carry = text;
+					return "";
+				}
+				carry = text.substring(nl + 1);
+				return text.substring(0, nl);
+			} catch (Exception e) {
+				return "";
 			}
 		}
-		System.out.println("   [WARN] no level-4 version of " + method + " within 30s; continuing");
+	}
+
+	/** Wall-clock milliseconds since {@code startNanos}. */
+	static long millis(long startNanos) {
+		return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+	}
+
+	/**
+	 * Nanoseconds since JVM start — the clock the {@code -Xlog:uptimenanos} decorator prints.
+	 *
+	 * <p>{@code System.nanoTime()} must never be compared against a log timestamp: its origin is the
+	 * monotonic system clock (typically since boot), not the JVM's start.</p>
+	 */
+	static long jvmUptimeNanos() {
+		return TimeUnit.MILLISECONDS.toNanos(
+			java.lang.management.ManagementFactory.getRuntimeMXBean().getUptime());
+	}
+
+	/** Name the missing precondition in English: log channel, seen lines, JVM switches that make tier 4 impossible. */
+	static String describeTier4Miss(String method, long calls, long waitedMillis, int batches) {
+		StringBuilder sb = new StringBuilder();
+		sb.append("no level-4 compilation line for ").append(method).append(" after ").append(calls)
+		  .append(" call(s) in ").append(waitedMillis).append("ms (").append(batches).append(" batch(es))");
+		String unreachable = tier4UnreachableBySwitch();
+		if (unreachable != null) sb.append("; ").append(unreachable);
+		String logDir = System.getProperty("p05.logdir");
+		File log = logFile("compilation.log");
+		if (log == null) {
+			sb.append("; compilation.log is absent (p05.logdir=").append(logDir)
+			  .append("), so the jit+compilation evidence channel is not configured");
+		} else {
+			String text = readLog("compilation.log");
+			sb.append("; compilation.log holds ").append(text.isEmpty() ? 0 : text.split("\n").length)
+			  .append(" line(s), ").append(countOccurrences(text, method)).append(" of them for ")
+			  .append(method);
+		}
+		String skipped = System.getProperty("p05.xlog.skipped", "");
+		if (skipped.contains("jit+compilation")) {
+			sb.append("; the runtime rejected -Xlog:jit+compilation, so tier 4 cannot be observed at all");
+		}
+		return sb.toString();
+	}
+
+	/** JVM switches that make tier 4 impossible on purpose (used by the "precondition unreachable" control run). */
+	static String tier4UnreachableBySwitch() {
+		for (String arg : java.lang.management.ManagementFactory.getRuntimeMXBean().getInputArguments()) {
+			if (arg.startsWith("-XX:TieredStopAtLevel=")) {
+				String level = arg.substring("-XX:TieredStopAtLevel=".length()).trim();
+				if (!"4".equals(level)) return "tier 4 is unreachable: the JVM runs with " + arg;
+			}
+			if (arg.equals("-XX:-TieredCompilation")) {
+				return "tier 4 is unreachable: the JVM runs with -XX:-TieredCompilation";
+			}
+		}
+		return null;
+	}
+
+	/** How often a token occurs in {@code text} (diagnostics only). */
+	static int countOccurrences(String text, String token) {
+		if (text.isEmpty() || token.isEmpty()) return 0;
+		int n = 0;
+		int at = text.indexOf(token);
+		while (at >= 0) {
+			n++;
+			at = text.indexOf(token, at + token.length());
+		}
+		return n;
+	}
+
+	/**
+	 * The JIT sample the warm-up scenario redefines: its own class loader, its own {@code jit.A/C} classes
+	 * and its own {@code loop} handle.
+	 *
+	 * <p>A retry must build a <b>fresh</b> sample: re-walking the same class would be served by the already
+	 * compiled (or already rejected) method, so "retry" would only re-measure the first attempt.</p>
+	 */
+	static final class JitSample implements AutoCloseable {
+		final URLClassLoader loader;
+		final Class<?> a;
+		final Class<?> c;
+		final java.lang.invoke.MethodHandle loop;
+		final long startNanos;
+
+		JitSample(URLClassLoader loader, Class<?> a, Class<?> c, java.lang.invoke.MethodHandle loop) {
+			this.loader = loader;
+			this.a = a;
+			this.c = c;
+			this.loop = loop;
+			// Uptime domain on purpose: it is compared against compilation.log timestamps.
+			this.startNanos = jvmUptimeNanos();
+		}
+
+		@Override
+		public void close() {
+			try {
+				loader.close();
+			} catch (Exception ignored) {
+				// a leaked loader only keeps the sample alive; closing is best effort by design
+			}
+		}
+	}
+
+	/** Load a fresh {@code jit} sample from the v1 classes. */
+	static JitSample openJitSample(File v1Dir) throws Throwable {
+		URLClassLoader cl = new URLClassLoader(new URL[]{v1Dir.toURI().toURL()},
+		                                       TwoPhaseProbe.class.getClassLoader());
+		try {
+			Class<?> c = Class.forName("jit.C", true, cl);
+			Class<?> a = Class.forName("jit.A", true, cl);
+			java.lang.invoke.MethodHandle loop =
+				java.lang.invoke.MethodHandles.publicLookup().unreflect(c.getMethod("loop", int.class));
+			return new JitSample(cl, a, c, loop);
+		} catch (Throwable t) {
+			try {
+				cl.close();
+			} catch (Exception ignored) {
+				// preserve the original failure
+			}
+			throw t;
+		}
+	}
+
+	/**
+	 * Make {@code jit.C::loop} provably tier-4 compiled: bounded readiness probe, then (if it misses) one
+	 * deterministic retry on a fresh sample, then give up with the diagnosis.
+	 *
+	 * <p>The caller must treat {@code sample == null} as FAIL: without a compiled {@code C.loop} there is no
+	 * compiled allocation site, so the redefinition scenario's terminal assertion has nothing to observe and
+	 * would be vacuous.</p>
+	 */
+	static Tier4Sample awaitTier4(String label, File v1Dir) throws Throwable {
+		Tier4Readiness last = null;
+		for (int attempt = 1; attempt <= TIER4_ATTEMPTS; attempt++) {
+			JitSample sample = openJitSample(v1Dir);
+			Tier4Readiness ready = probeTier4(JIT_LOOP, sample.loop, WARM_BATCH_CALLS,
+			                                  TIER4_MAX_BATCHES, TIER4_BUDGET_MILLIS);
+			if (ready.ready) return new Tier4Sample(sample, ready, attempt);
+			System.out.println("   [JIT] " + label + ": attempt " + attempt + "/" + TIER4_ATTEMPTS
+			                   + " missed tier 4; "
+			                   + (attempt < TIER4_ATTEMPTS ? "returning a fresh sample and re-probing"
+			                                              : "no attempts left"));
+			sample.close();
+			last = ready;
+		}
+		return new Tier4Sample(null, last, TIER4_ATTEMPTS);
 	}
 
 	static void check(boolean cond, String msg) {
@@ -584,26 +884,32 @@ public class TwoPhaseProbe {
 
 		byte[] aV2 = Files.readAllBytes(new File(v2Dir, "jit/A.class").toPath());
 
-		URLClassLoader cl = new URLClassLoader(new URL[]{v1Dir.toURI().toURL()},
-		                                       TwoPhaseProbe.class.getClassLoader());
-		try {
-			Class<?> a = Class.forName("jit.A", true, cl);
-			Class<?> c = Class.forName("jit.C", true, cl);
-			java.lang.invoke.MethodHandle loop =
-				java.lang.invoke.MethodHandles.publicLookup().unreflect(c.getMethod("loop", int.class));
-
-			// 热循环必须写在被编译的 Java 方法里：经 MethodHandle 调 make() 时它会被内联进适配器，
-			// 自己永远停在 C1，C2 内联分配点的场景根本没建立起来，用例会空转通过。
-			// 用大量「短调用」而不是一次长循环：只有方法级调用计数器才会驱动整方法 C2 编译；
-			// 一次长循环只产生 OSR 版本，而 OSR 版本会被 unstable_if 反复淘汰。
-			for (int i = 0; i < 600_000; i++) loop.invoke(2);
-			// 后台 C2 编译是异步的：调用计数够了不等于 level-4 版本已落盘。等到 safepoint 日志里
-			// 出现该方法的 level-4 cid 再重定义，否则断言会因"编译还没完成"偶发红。
-			awaitLevel4Compiled("jit.C::loop");
+		// Precondition, measured instead of assumed: the scenario is only meaningful when jit.C::loop has a
+		// level-4 version, so that the redefinition window has a compiled site to invalidate. A cold runner
+		// used to reach this point with "queued for compilation" only and then assert cid > 0 anyway, which
+		// is where the CI flake came from. Now: bounded probe -> one deterministic retry on a fresh sample
+		// -> explicit FAIL naming what is missing. Never a skip, never a widened loop count.
+		Tier4Sample ready = awaitTier4("main", v1Dir);
+		if (ready.sample == null) {
+			check(false, "tier-4 precondition missing for " + JIT_LOOP + " after " + ready.attempts
+			            + " fresh sample(s): " + ready.readiness.detail
+			            + " — the scenario is NOT skipped: without a compiled C.loop there is no compiled"
+			            + " allocation site to invalidate, so its assertions would be vacuous");
+			return;
+		}
+		try (JitSample s = ready.sample) {
+			Class<?> a = s.a;
+			Class<?> c = s.c;
+			java.lang.invoke.MethodHandle loop = s.loop;
+			System.out.println("   tier-4 ready on attempt " + ready.attempts + ": " + ready.readiness.detail);
 			check(a.getDeclaredFields().length == 1, "before redefinition A declares only field 'a'");
 
 			long us = redefine(inst, a, aV2);
 
+			// The hot loop must stay *inside* the compiled Java method: driving make() through a MethodHandle
+			// inlines it into the adapter, which never leaves C1, so the C2 inlined allocation site this
+			// scenario is about would never exist. Many short calls (not one long loop) drive whole-method
+			// compilation; a single long loop only produces an OSR version, which unstable_if keeps evicting.
 			for (int i = 0; i < 200_000; i++) loop.invoke(2);
 			Object[] sinkArr = (Object[]) c.getField("sink").get(null);
 			Object sink = sinkArr[0];
@@ -612,10 +918,12 @@ public class TwoPhaseProbe {
 				"the warmed allocation site produces correctly initialized objects after redefinition");
 			checkEq(42, getInt(a, sink, "b"), "the added field is readable on objects from the warmed loop");
 
-			// 日志分析放在最后：unified logging 有缓冲，运行中读文件会读到滞后内容。
+			// Log analysis goes last: unified logging buffers, so reading the file mid-run sees stale bytes.
 			Thread.sleep(800);
 			long[] window = lastRedefineWindow();
-			long cid = lastLevel4CidBefore("jit.C::loop", window[0]);
+			// Bounded below by this sample's start: a retry reuses the same method name in a new loader, so an
+			// earlier sample's cid must not be read as this sample's compiled site.
+			long cid = lastLevel4CidBetween(JIT_LOOP, s.startNanos, window[0]);
 			int invalidated = countInvalidationsForCid(cid, window[0], window[1]);
 			System.out.println("   redefine 窗口 = [" + window[0] + ", " + window[1] + "]ns（" + us + "us）");
 			System.out.println("   窗口前最后一个 level-4 cid=" + cid + "，该 cid 在窗口内被失效次数=" + invalidated);
@@ -626,8 +934,6 @@ public class TwoPhaseProbe {
 			check(invalidated > 0,
 				"that exact cid must be invalidated *inside* the RedefineClasses window; counting any"
 				+ " made-not-entrant line (tiered replacement, OSR, another class) would prove nothing");
-		} finally {
-			cl.close();
 		}
 	}
 
@@ -648,28 +954,34 @@ public class TwoPhaseProbe {
 		File v2Dir = compile(javac, new File(work, "v2"), "D.java", dV2Source);
 		byte[] dV2 = Files.readAllBytes(new File(v2Dir, "jit/D.class").toPath());
 
-		URLClassLoader cl = new URLClassLoader(new URL[]{v1Dir.toURI().toURL()},
-		                                       TwoPhaseProbe.class.getClassLoader());
-		try {
-			Class<?> d = Class.forName("jit.D", true, cl);
-			Class<?> c = Class.forName("jit.C", true, cl);
-			java.lang.invoke.MethodHandle loop =
-				java.lang.invoke.MethodHandles.publicLookup().unreflect(c.getMethod("loop", int.class));
+		// Same precondition as the main scenario, same fail-closed rule: the control asserts cid > 0 too,
+		// so it must not start from an unverified "the loop is probably compiled" assumption.
+		Tier4Sample ready = awaitTier4("control-" + label, v1Dir);
+		if (ready.sample == null) {
+			check(false, "control " + label + ": tier-4 precondition missing for " + JIT_LOOP + " after "
+			            + ready.attempts + " fresh sample(s): " + ready.readiness.detail
+			            + " — the control is NOT skipped, because its cid assertion would be vacuous");
+			return;
+		}
+		try (JitSample s = ready.sample) {
+			Class<?> d = Class.forName("jit.D", true, s.loader);
+			java.lang.invoke.MethodHandle loop = s.loop;
+			System.out.println("   [" + label + "] tier-4 ready on attempt " + ready.attempts + ": "
+			                   + ready.readiness.detail);
 
-			for (int i = 0; i < 600_000; i++) loop.invoke(2);
 			long us = redefine(inst, d, dV2);
 			for (int i = 0; i < 100_000; i++) loop.invoke(2);
 
 			Thread.sleep(800);
 			long[] window = lastRedefineWindow();
-			long cid = lastLevel4CidBefore("jit.C::loop", window[0]);
+			long cid = lastLevel4CidBetween(JIT_LOOP, s.startNanos, window[0]);
 			int invalidated = countInvalidationsForCid(cid, window[0], window[1]);
 			System.out.println("   [" + label + "] redefine=" + us + "us, 窗口=[" + window[0] + ", " + window[1]
 			                   + "]ns, cid=" + cid + ", 窗口内该 cid 被失效=" + invalidated);
 			check(window[0] > 0, "control: the RedefineClasses safepoint window must be visible");
 			check(cid > 0, "control: jit.C::loop must be level-4 compiled before the window");
-			// 这条刻意不断言「必须为 0」：实测它是 1，即 redefine 一个无关类同样会让 C.loop 的 cid 失效。
-			// 结论是「窗口内失效」这个信号不特异，主场景据此无法证明因果——照实记录，不粉饰。
+			// This assertion is deliberately NOT "must be 0": measured value is 1, i.e. redefining an
+			// unrelated class invalidates C.loop's cid as well. Recorded as-is, not dressed up.
 			if (invalidated == 0) {
 				check(true, "control: unrelated redefinition did not invalidate the loop → the main"
 					+ " scenario's signal is specific to A's redefinition");
@@ -679,8 +991,6 @@ public class TwoPhaseProbe {
 				                   + " causation for the main scenario is NOT established by this method");
 				check(true, "control measured (see the WARN line): the signal is non-specific");
 			}
-		} finally {
-			cl.close();
 		}
 	}
 
@@ -813,11 +1123,17 @@ public class TwoPhaseProbe {
 	// ------------------------------------------------------------------------------------------------
 
 	/** 读取探针 JVM 写到 {@code -Dp05.logdir} 下的日志；缺失时返回空串，让相关断言自然失败。 */
-	static String readLog(String name) {
+	/** The named probe log, or {@code null} when the channel was not configured for this runtime. */
+	static File logFile(String name) {
 		String dir = System.getProperty("p05.logdir");
-		if (dir == null) return "";
+		if (dir == null) return null;
 		File f = new File(dir, name);
-		if (!f.exists()) return "";
+		return f.exists() ? f : null;
+	}
+
+	static String readLog(String name) {
+		File f = logFile(name);
+		if (f == null) return "";
 		try {
 			return Files.readString(f.toPath());
 		} catch (Exception e) {
@@ -889,18 +1205,24 @@ public class TwoPhaseProbe {
 		return n;
 	}
 
-	/** 窗口前最后一次 level-4 编译的 cid；-1 表示没找到。 */
-	static long lastLevel4CidBefore(String method, long beforeNanos) {
+	/**
+	 * Last level-4 cid of {@code method} whose compilation line falls in {@code (afterNanos, beforeNanos)}.
+	 *
+	 * <p>The lower bound is what makes a readiness probe honest: a retry builds a fresh sample but HotSpot
+	 * still reports the same {@code jit.C::loop} name, so a line left by the previous attempt would
+	 * otherwise be read as "the new sample is ready".</p>
+	 */
+	static long lastLevel4CidBetween(String method, long afterNanos, long beforeNanos) {
 		if (beforeNanos < 0) return -1;
 		String text = readLog("compilation.log");
 		if (text.isEmpty()) return -1;
-		java.util.regex.Pattern p = java.util.regex.Pattern.compile(
-			"^\\[(\\d+)ns\\]\\s+(\\d+)\\s+(?:%\\s+)?4\\s+" + java.util.regex.Pattern.quote(method));
+		java.util.regex.Pattern p = level4Line(method);
 		long cid = -1;
 		for (String line : text.split("\n")) {
 			java.util.regex.Matcher m = p.matcher(line);
 			if (!m.find()) continue;
-			if (Long.parseLong(m.group(1)) >= beforeNanos) continue;
+			long ts = Long.parseLong(m.group(1));
+			if (ts <= afterNanos || ts >= beforeNanos) continue;
 			cid = Long.parseLong(m.group(2));
 		}
 		return cid;

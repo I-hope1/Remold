@@ -49,6 +49,8 @@ java -Xbootclasspath/a:build/classes -javaagent:core/build/libs/remold-agent.jar
 # 全量（A–F + CTRL + G 组，默认每个条目跑 2 次做确定性对照）
 bash tests/adversarial/reject/run.sh
 
+# 只看指定 id（PR 门用的形态；逗号分隔）
+bash tests/adversarial/reject/run.sh --skip-jbr --once --entries B01-illegal-opcode,B03-stackmap-inconsistent
 # 快速迭代 / 只看某一类 / 无 JBR 的机器
 bash tests/adversarial/reject/run.sh --once --only A0
 bash tests/adversarial/reject/run.sh --skip-jbr
@@ -67,6 +69,20 @@ agent JAR 缺失时 `run.sh` 会用 `GRADLE_USER_HOME=<repo>/.gradle-user` 自�
 退出码：0 = 所有条目到达声明判定（已知缺陷以 `KNOWN-DEFECT` 单独报出）；1 = 存在 FAIL / CRASH / 非确定性
 （或 `--strict` 下的已知缺陷）。每个场景的 stdout 在 `build/runs/<runtime>.<id>.<mode>.log`，崩溃现场
 `build/logs/hs_<runtime>_<id>_<mode>.log`。
+
+## 3.1 谁在什么时候跑它
+
+| 通道 | 跑什么 | 命令 |
+|:--|:--|:--|
+| `:tests:check`（每次 PR） | **纯 JVM 组**，默认只跑四条代表性形态：`B01-illegal-opcode`（0xCB 非法操作码）、`B03-stackmap-inconsistent`、`B08-legacy-class-major`（major < 50）与负向对照 `CTRL-valid-v2` | `./gradlew :tests:rejectCorpusJvm`（等价 `bash run.sh --skip-jbr --once --entries …`） |
+| `:tests:check`（可选全量） | 全部 45 条 A–F + CTRL | `./gradlew :tests:rejectCorpusJvm -PrejectCorpusFull=true` |
+| nightly / `ci:adversarial` label | 完整语料 `--strict` + G 组（增强 JBR 崩机回归）+ soak / concurrency / runtime-matrix | `JBR_HOME=… bash run.sh --strict` |
+
+`rejectCorpusJvm` 只负责选组与退出码透传，判定仍在本脚本内（不复制第二份判定表）；G 组因为需要增强
+JBR 且会主动触发 JVM 崩溃，不进 PR 门。Gradle 任务的跳过条件（非 Linux / 缺 JDK 21 toolchain /
+agent JAR 未构建）会打印 `rejectCorpusJvm SKIPPED: <原因>`，不静默变绿。
+javac 解析顺序：`REJECT_JDK` → `JDK21_HOME` → `JDK25_HOME` → `JAVA_HOME` → `PATH` 上的 `javac`
+（语料字节是 javac 版本的函数，因此要求 JDK 21+；找不到时脚本直接以非零退出）。
 
 ## 4. corpus 设计（六类 + 两个对照组）
 

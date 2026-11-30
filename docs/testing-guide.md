@@ -58,10 +58,13 @@
 |:--|:--|:--|
 | nightly | `schedule: '0 18 * * *'` | 1000 轮 |
 | 手动 | `workflow_dispatch`（输入 `full_soak`） | 默认 100 轮，`full_soak=true` 时 1000 轮 |
-| PR 保险 | PR 加 label `ci:adversarial` | 默认 100 轮 |
+| PR 保险 | PR **带着** `ci:adversarial` 标签（读 PR 标签数组；标签是持久要求，后续每次推送都跑） | 默认 100 轮 |
 
-日常 PR 不受影响靠两条约束：`pull_request.types` 不含 `labeled`；常规 job 带
-`if: github.event_name != 'schedule'`（`build-native` 例外，nightly 供 `adversarial` 取 artifact）。
+日常 PR 不受影响靠守卫而非"不派发"：`pull_request.types` 含 `labeled`（否则贴标签不派发 workflow），
+但常规 job 带 `if: github.event.label.name == ''`，只有**纯标签事件**才跳过矩阵；`synchronize`（包括已带标签
+PR 的推送）上该字段为空，矩阵照常跑。标签语义与真值表见
+[`docs/testing/ci-merge-gate.md`](ci-merge-gate.md) §4.1，接线细节见
+[`docs/adversarial/03-ci-wiring.md`](adversarial/03-ci-wiring.md) §1–§2。
 
 本地等价复现（runner 外，用全局 Gradle 默认配置）：
 

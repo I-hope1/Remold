@@ -44,3 +44,31 @@
 - 耗时类探针固定报 **min / median / max** 三数；结论须同时对 min 与 median 成立（否则标「口径敏感」），不得事后挑统计量。
 - 探针日志默认输出到 `build/p05/`（带 `-Xlog:safepoint` `uptimenanos`、`-Xlog:gc*`、`-Xlog:jit+compilation=debug`）：引用 safepoint 时间戳时基准取**窗口开始**（`时间戳 − Total`）；unified logging 有缓冲，分析须在进程结束后进行。
 - `float`/`double` 条件 CAS 修改后必须在真实 JDK 8 上补充验证（`initFixOracle` 运行在 JDK 25，区分不出 `compareAndSetInt/Long` raw-bits 与错误探针的差异）。
+
+## 4. 对抗探针的 CI 通道（nightly / 手动 / PR label）
+
+对抗探针（`reject --strict` / `soak --strict` / `concurrency` / `runtime-matrix`）**不挂在日常 PR 门禁**：
+它们昂贵且需要 JBR。它们由 `.github/workflows/ci.yml` 的 `adversarial` job 承载，job 级 `if` 只放行
+三条通道，接线契约（环境变量、门控、artifact、边界）见
+[`docs/adversarial/03-ci-wiring.md`](adversarial/03-ci-wiring.md)。
+
+| 通道 | 触发 | soak 档 |
+|:--|:--|:--|
+| nightly | `schedule: '0 18 * * *'` | 1000 轮 |
+| 手动 | `workflow_dispatch`（输入 `full_soak`） | 默认 100 轮，`full_soak=true` 时 1000 轮 |
+| PR 保险 | PR 加 label `ci:adversarial` | 默认 100 轮 |
+
+日常 PR 不受影响靠两条约束：`pull_request.types` 不含 `labeled`；常规 job 带
+`if: github.event_name != 'schedule'`（`build-native` 例外，nightly 供 `adversarial` 取 artifact）。
+
+本地等价复现（runner 外，用全局 Gradle 默认配置）：
+
+```bash
+JBR_HOME=/opt/idea/jbr bash tests/adversarial/reject/run.sh --strict
+JBR_HOME=/opt/idea/jbr bash tests/adversarial/soak/run.sh --strict      # FULL=1 开 1000 轮档
+JBR_HOME=/opt/idea/jbr bash tests/adversarial/concurrency/run.sh
+JBR_HOME=/opt/idea/jbr JBR25_HOME=<jbr25> bash tests/adversarial/runtime-matrix/run.sh
+```
+
+探针一律按退出码与企业终局判红（C1：拒绝必须可报告），CI 不 grep 日志当判据；失败现场由
+`adversarial-logs` artifact 保留。

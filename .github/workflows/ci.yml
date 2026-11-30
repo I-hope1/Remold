@@ -311,7 +311,8 @@ jobs:
     if: >-
       github.event_name == 'schedule'
       || github.event_name == 'workflow_dispatch'
-      || (github.event_name == 'pull_request' && github.event.label.name == 'ci:adversarial')
+      || (github.event_name == 'pull_request'
+          && contains(github.event.pull_request.labels.*.name, 'ci:adversarial'))
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:

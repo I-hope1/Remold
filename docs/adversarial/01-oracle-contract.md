@@ -234,3 +234,22 @@ R 只判"没有更下游可观测面"的那一档（如台账状态、Class 身�
 - 无绑定方法引用的跨代身份（信息论边界，风险 31）。
 - 已 JIT 折叠的 `static final` 读者在非 enhanced 运行时看到新值（fail-closed，风险 34）。
 - `ConstantCallSite` 的 `setTarget`（JVMS 契约本身不允许，不能当缺陷）。
+
+## 11. 语料/运行时校准契约（T10 拒绝语料）
+
+对抗语料不是"随机器而变"的数据：**字节由 javac 决定，结论由判定运行时主号决定**。这条契约现在被记录成
+可执行守卫，而不是留在散文里。
+
+- **记录位置**：`tests/adversarial/reject/corpus/calibration.json`（与 payload 一起提交，`--verify` 不生成它，
+  只读）。字段：`javacVersion` / `javacMajor` / `runtimeVersion` / `runtimeMajor`。
+- **守卫语义**：`run.sh` 在编译夹具之前比较"当前 javac 主号 + 判定运行时主号"与记录值，
+  **任一主号不符即失败**，消息点名两侧版本并指明两条出路（重新校准 / `--allow-runtime-drift`）；
+  `build.sh` 在生成语料时以同一规则拒绝。
+- **逃离阀**：`--allow-runtime-drift` 允许继续，但汇总行必须打出
+  `calibration: DRIFT ACCEPTED ...`，把这次运行标记为**测量**而非对已提交基线的判定。
+- **同主号不同构建**（21.0.13 vs 21.0.13.1）不算漂移：只打 `note:` 行，字节一致性仍由语料摘要检查决定。
+- **重新校准是故意动作**：`--update-corpus` 重新生成 → 人工 review `corpus/` diff → 更新
+  `calibration.json` → 与 payload 同一提交。
+- **为什么只有四条进 PR 门**：分类表的其余 41 条是同一批检查点的数据扩充（runner + 数据表），不是新的失败
+  原因。PR 门保留"每条一类独立失败原因"的最小集：指令流 0xCB、StackMapTable 结构、class major < 50，
+  外加一条必须照常生效的负向对照。全量走 nightly / label 通道，两者共用同一份判定表。

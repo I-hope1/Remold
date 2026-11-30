@@ -60,10 +60,14 @@ bash tests/adversarial/reject/run.sh --strict
 
 # 夹具有意升级：重新生成 corpus 并**人工 review diff**
 bash tests/adversarial/reject/run.sh --update-corpus
+
+# 用别的运行时主号判同一份已提交字节（显式逃离阀，见 §3.2；汇总行会打漂移标记）
+REJECT_RUNTIME_JDK=/path/to/jdk25 bash tests/adversarial/reject/run.sh --skip-jbr --allow-runtime-drift
 ```
 
-环境变量：`REJECT_JDK`（默认 `/home/ubuntu/.jdks/temurin-21.0.13`，需带 `javac`）、`JBR_HOME`（默认
-`/opt/idea/jbr`）、`JBR25_HOME`（默认 `/home/ubuntu/deopt-study/jbr/ext25`）、`REJECT_AGENT_JAR`。
+环境变量：`REJECT_JDK`（默认 `/home/ubuntu/.jdks/temurin-21.0.13`，需带 `javac`；同时是默认的**判定运行时**）、
+`REJECT_RUNTIME_JDK`（只换判定运行时、不换 javac，语料字节不变）、`JBR_HOME`（默认 `/opt/idea/jbr`）、
+`JBR25_HOME`（默认 `/home/ubuntu/deopt-study/jbr/ext25`）、`REJECT_AGENT_JAR`。
 agent JAR 缺失时 `run.sh` 会用 `GRADLE_USER_HOME=<repo>/.gradle-user` 自动 `:core:shadowJar`。
 
 退出码：0 = 所有条目到达声明判定（已知缺陷以 `KNOWN-DEFECT` 单独报出）；1 = 存在 FAIL / CRASH / 非确定性
@@ -74,8 +78,8 @@ agent JAR 缺失时 `run.sh` 会用 `GRADLE_USER_HOME=<repo>/.gradle-user` 自�
 
 | 通道 | 跑什么 | 命令 |
 |:--|:--|:--|
-| `:tests:check`（每次 PR） | **纯 JVM 组**，默认只跑四条代表性形态：`B01-illegal-opcode`（0xCB 非法操作码）、`B03-stackmap-inconsistent`、`B08-legacy-class-major`（major < 50）与负向对照 `CTRL-valid-v2` | `./gradlew :tests:rejectCorpusJvm`（等价 `bash run.sh --skip-jbr --once --entries …`） |
-| `:tests:check`（可选全量） | 全部 45 条 A–F + CTRL | `./gradlew :tests:rejectCorpusJvm -PrejectCorpusFull=true` |
+| `:tests:check`（每次 PR） | **纯 JVM 组**的四条代表形态，**每条对应一类独立失败原因**：`B01-illegal-opcode`（指令流里的 0xCB 非法操作码 → `BytecodeCodeCheck.decodeOne`）、`B03-stackmap-inconsistent`（StackMapTable 结构 → `BytecodeCodeCheck.checkStackMapTable`）、`B08-legacy-class-major`（class major < 50 → `RemoldAgent.majorSafetyProblem`），加负向对照 `CTRL-valid-v2`（必须照常生效） | `./gradlew :tests:rejectCorpusJvm`（等价 `bash run.sh --skip-jbr --once --entries …`，本机约 9 s） |
+| `:tests:check`（可选全量） | 全部 45 条 A–F + CTRL（约 33 s，语料阶段） | `./gradlew :tests:rejectCorpusJvm -PrejectCorpusFull=true` |
 | nightly / `ci:adversarial` label | 完整语料 `--strict` + G 组（增强 JBR 崩机回归）+ soak / concurrency / runtime-matrix | `JBR_HOME=… bash run.sh --strict` |
 
 `rejectCorpusJvm` 只负责选组与退出码透传，判定仍在本脚本内（不复制第二份判定表）；G 组因为需要增强
@@ -83,6 +87,32 @@ JBR 且会主动触发 JVM 崩溃，不进 PR 门。Gradle 任务的跳过条件
 agent JAR 未构建）会打印 `rejectCorpusJvm SKIPPED: <原因>`，不静默变绿。
 javac 解析顺序：`REJECT_JDK` → `JDK21_HOME` → `JDK25_HOME` → `JAVA_HOME` → `PATH` 上的 `javac`
 （语料字节是 javac 版本的函数，因此要求 JDK 21+；找不到时脚本直接以非零退出）。
+
+## 3.2 校准基线（语料绑定 javac、判定绑定运行时主号）
+
+两份事实写在 `corpus/calibration.json` 里，而不是留在散文里：
+
+| 事实 | 为什么 | 字段 |
+|:--|:--|:--|
+| 语料字节是 **javac 版本**的函数 | 同一份夹具换 javac 编译，常量池顺序 / StackMapTable 形状会变 → `--verify` 的摘要对不上 | `javacVersion` / `javacMajor` |
+| 期望判定是 **运行时主号**的函数 | 实测 `B04 max_stack`、`C04 bootstrap index`、`E01 wrong return type` 在另一个主号上行为不同 → 同一份字节会给出不同结论 | `runtimeVersion` / `runtimeMajor` |
+
+- **主号不符 → 立即失败**（在编译夹具之前），消息形如
+  `corpus calibration drift: calibrated javac 21 / runtime major 21, got 25 / 25 — re-calibrate deliberately (see README §3.2) or pass --allow-runtime-drift`；
+  `build.sh` 生成语料时同样拒绝（除非带 `--allow-runtime-drift`）。
+- **`--allow-runtime-drift`** 是显式逃离阀：放行，但 `run.sh` 的汇总行会打
+  `calibration: DRIFT ACCEPTED (--allow-runtime-drift) — this run is a measurement, not a verdict against the committed baseline`，
+  既不会被当成干净结果，也不会被静默忽略。
+- **同主号、不同构建**（例如 21.0.13 vs 21.0.13.1）不算漂移：只打一行 `note:` 说明版本，随后仍由语料摘要
+  检查（`--verify`）决定这批字节是否还一致。
+- 重新校准是**故意动作**：换 javac 后 `--update-corpus` 重新生成 → review `corpus/` 的 diff → 更新
+  `calibration.json` → 一起提交。汇总行每次都打印 `calibration: javac <ver> (major N) / runtime <ver> (major N)` 与已提交基线。
+
+**四条代表形态与三类独立失败原因**（`check` 默认档）：每个 payload 与原始夹具只差 **1 个字节**（实测
+`cmp -l`：B01 偏移 1314、B03 偏移 1580、B08 偏移 8），分别落在方法体指令流、StackMapTable、class 文件头，
+命中的是三个不同的检查点（见 §3.1 表格）。因此改坏其中一个检查，只会让对应的那一条变红——这才满足
+"一个测试对应一个独立失败原因"的分层要求；全量 45 条属于 runner + 数据表的覆盖，走 nightly / label /
+`-PrejectCorpusFull`。
 
 ## 4. corpus 设计（六类 + 两个对照组）
 

@@ -1133,8 +1133,16 @@ public final class ConcurrencyProbe {
             return;
         }
         out("verdict", "HAZARD");
-        out("attribution", "a stale ObjectStreamClass (created before the round) leaves the added field at a"
-            + " non-deterministic value - a JDK-level silent corruption that old streams cannot avoid");
+        // Measured, not assumed: see docs/serialization/01-ph-x08-phase0-triage.md. The old text blamed a
+        // JVM-wide stale ObjectStreamClass cache, which is wrong (after the round ObjectStreamClass.lookup
+        // reports the new field list and a brand new stream over the same bytes is clean).
+        out("attribution", "stream-level stale class descriptor: this ObjectInputStream resolved the class"
+            + " descriptor before the round, and adding a field moved the instance layout, so the stream keeps"
+            + " writing by its own old offsets - the added field then reads whatever bytes sit in its slot"
+            + " (a compressed reference, hence the run-to-run garbage). A bare redefineClasses road reproduces"
+            + " this without Remold, so this is the JDK serialization layer, not Remold; the layout/offset"
+            + " readings and the eight answered questions are in"
+            + " docs/serialization/01-ph-x08-phase0-triage.md");
         out("checks", checks);
         System.exit(5);
     }

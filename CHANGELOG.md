@@ -9,7 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **改 `core/**` 的 PR 现在会被门禁挡住，直到对抗探针真的跑过**：新增 job `core-pr-adversarial-gate`——PR 改到
+- **`serialization-old-ois` 的 exit 5 归因是错的（缺陷现场与根因）**：concurrency 探针此前把 HAZARD 写成
+  "a stale ObjectStreamClass … JDK-level silent corruption"，读起来像 Remold 侧或 JVM 级描述符缓存的问题，且从未与
+  不经 Remold 的路径对比过。Phase 0 用 raw（裸 `Instrumentation.redefineClasses`）与 remold（真实两阶段）两路跑同一
+  夹具逐条对照：两路**逐字同判**（旧字段 `tag` 读成 `null`、新增 `int` 读到 4 字节压缩引用垃圾值；无 `serialVersionUID`
+  时旧流连 UID 校验都跳过），而同 JVM 内新建的流读同一份字节完全干净、热更后 `ObjectStreamClass.lookup` 也已报新字段表。
+  真正机制是**流级**描述符 + **槽位搬移**：新增字段落进旧 `tag` 的槽位（偏移 16）并把 `tag` 推到 20，而流仍按自己那份
+  已解析描述符的旧偏移写字段。因此归因改为 JDK 序列化层（Remold 无法阻止），探针的 `attribution` 文案与 `HAZARD` 的
+  DETAIL 措辞已同步更正（判定值 `HAZARD` 与 `exit 5` 未改）。读数见
+  [`docs/serialization/01-ph-x08-phase0-triage.md`](docs/serialization/01-ph-x08-phase0-triage.md)，残余风险登记为
+  [`docs/status.md`](docs/status.md) 风险 36。
+：新增 job `core-pr-adversarial-gate`——PR 改到
   `core/**`（含 `core/testseam/**`）而对抗探针结果为 skipped / cancelled / failure / 未知，一律判失败；未改 core 直接放行。
   顺带修掉一个死通道：`pull_request.types` 缺 `labeled`，导致「打 `ci:adversarial` 触发对抗探针」从未生效；已补上，并把
   副作用收窄为「labeled 事件只多跑 build-native + adversarial」，不会重跑五腿矩阵、也不会取消正在跑的 run。

@@ -76,6 +76,7 @@ JBR_HOME=/opt/idea/jbr bash tests/adversarial/reject/run.sh --strict
 JBR_HOME=/opt/idea/jbr bash tests/adversarial/soak/run.sh --strict      # FULL=1 开 1000 轮档
 JBR_HOME=/opt/idea/jbr bash tests/adversarial/concurrency/run.sh
 JBR_HOME=/opt/idea/jbr bash tests/adversarial/serialization-triage/run.sh --strict  # 序列化 HAZARD 的三方归因
+SERIAL_TRIAGE_REPEAT=2 JBR_HOME=/opt/idea/jbr bash tests/adversarial/serialization-triage/run.sh --strict  # 复现稳定性（同场景两跑，判定须一致）
 JBR_HOME=/opt/idea/jbr JBR25_HOME=<jbr25> bash tests/adversarial/runtime-matrix/run.sh
 ```
 

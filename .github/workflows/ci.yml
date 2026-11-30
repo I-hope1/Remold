@@ -392,6 +392,7 @@ jobs:
           JBR17_HOME: ${{ steps.jbr17.outputs.path }}
           JDK17_HOME: ${{ env.JAVA_HOME_17_X64 }}
           JDK11_HOME: ${{ env.JAVA_HOME_11_X64 }}
+          MATRIX_JDK: ${{ env.JAVA_HOME_17_X64 }}
         run: bash tests/adversarial/runtime-matrix/run.sh
 
       - name: Upload probe logs

@@ -88,7 +88,7 @@ HotSwap / InitFix 核心开发规范。所有规则与不变量在本文件定�
 - 新增或放宽安全门必须有负向阻断断言；修缺陷必须有先红后绿回归断言；新增/放宽安全门例外或关键修复必须做**变异检查**（故意改坏实现确认对应断言变红再恢复）。
 - 新增测试注释/断言建议用英文；涉中文输出任务须带 UTF-8 JVM 参数；改 `float`/`double` CAS 后须在真实 JDK 8 补测（`initFixOracle` 跑在 JDK 25，区分不出两种实现）。
 - 专项探针命令（L1 / A / P0.5 / Forge·NeoForge E2E / PR1~PR4 / TwoPhase 等）与变异清单详表见 [**`docs/testing-guide.md`**](docs/testing-guide.md)。
-- **受限 HOME / 沙箱构建**：`gradlew` 启动时探测 `$HOME` 的真实可写性；不可写时自动把 `GRADLE_USER_HOME` 落到仓库内 `.gradle-user/`（已 gitignore），避免 wrapper 在 `~/.gradle/wrapper/dists/*.zip.lck` 上拿到 `Permission denied` 而无法启动（DSH 等 agent 沙箱的典型现象）。显式 export 的 `GRADLE_USER_HOME` 优先。
+- **受限 HOME / 沙箱构建**：`gradlew` **不会**自动改 `GRADLE_USER_HOME`；`$HOME` 不可写的沙箱里请显式 `export GRADLE_USER_HOME=$PWD/.gradle-user`（已 gitignore），否则 wrapper 会在 `~/.gradle/wrapper/dists/*.zip.lck` 上拿到 `Permission denied` 而无法启动（DSH 等 agent 沙箱的典型现象）。
 
 ## 7. 按需文档
 

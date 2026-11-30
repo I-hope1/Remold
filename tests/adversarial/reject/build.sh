@@ -12,6 +12,14 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+ALLOW_RUNTIME_DRIFT=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --allow-runtime-drift) ALLOW_RUNTIME_DRIFT=1; shift;;
+    *) echo "unknown argument: $1" >&2; exit 2;;
+  esac
+done
+
 ROOT="$(cd ../../.. && pwd)"
 # JDK resolution (portable): REJECT_JDK, then JDK21_HOME / JAVA_HOME_21_X64 (setup-java convention),
 # then JDK25_HOME / JAVA_HOME, then javac on PATH. The committed corpus is a byte-for-byte function of the
@@ -43,6 +51,7 @@ JDK="$(resolve_jdk21)" || {
 }
 AGENT="${REJECT_AGENT_JAR:-$ROOT/core/build/libs/remold-agent.jar}"
 B=build
+CORPUS=corpus
 
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) EXE=".exe"; SEP=";";;
@@ -53,6 +62,28 @@ esac
   echo "missing $JDK/bin/javac$EXE (set REJECT_JDK to a JDK 21+ with javac)" >&2
   exit 1
 }
+
+# The payload bytes are a function of the javac that compiles fixtures/, so generating them with another
+# javac major silently re-baselines the whole corpus. Refuse unless the caller says so explicitly; the
+# record itself lives in corpus/calibration.json and is read, never written, here.
+CALIBRATION="$CORPUS/calibration.json"
+cal_number() { sed -n 's/.*"'"$1"'": *\([0-9][0-9]*\).*/\1/p' "$CALIBRATION" 2>/dev/null | head -1; }
+[ -f "$CALIBRATION" ] || {
+  echo "missing $CALIBRATION: the corpus calibration record is committed next to the payloads (see README §3.2)" >&2
+  exit 1
+}
+CAL_JAVAC_MAJOR="$(cal_number javacMajor)"
+[ -n "$CAL_JAVAC_MAJOR" ] || { echo "malformed $CALIBRATION: javacMajor is required" >&2; exit 1; }
+JAVAC_MAJOR="$( "$JDK/bin/javac$EXE" -version 2>&1 | sed -n 's/^javac \([0-9][0-9]*\).*/\1/p' )"
+if [ "$JAVAC_MAJOR" != "$CAL_JAVAC_MAJOR" ]; then
+  if [ "$ALLOW_RUNTIME_DRIFT" -eq 1 ]; then
+    echo "WARNING: generating the corpus with javac major $JAVAC_MAJOR while the calibration record says $CAL_JAVAC_MAJOR (--allow-runtime-drift); review the corpus diff and update $CALIBRATION deliberately" >&2
+  else
+    echo "refusing to generate the corpus: calibrated javac $CAL_JAVAC_MAJOR, got javac major $JAVAC_MAJOR — the payload bytes are a function of the javac version; re-calibrate deliberately (see README §3.2) or pass --allow-runtime-drift" >&2
+    exit 1
+  fi
+fi
+
 [ -f "$AGENT" ] || {
   echo "missing agent JAR $AGENT (run: ./gradlew :core:shadowJar, or let run.sh build it)" >&2
   exit 1

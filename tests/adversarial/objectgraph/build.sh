@@ -34,11 +34,9 @@ if [ -n "${ASM_JARS:-}" ]; then
 else
   # The Gradle cache may live in this checkout (restricted HOME fallback) or in the main checkout
   # when this tree is a linked worktree; both are searched before giving up.
-  COMMON="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
-  MAIN="${COMMON%/.git}"
-  for dir in "$ROOT/_libs" "$HOME/.gradle/caches/modules-2/files-2.1/org.ow2.asm" \
-             "$ROOT/.gradle-user/caches/modules-2/files-2.1/org.ow2.asm" \
-             "${MAIN:-/nonexistent}/.gradle-user/caches/modules-2/files-2.1/org.ow2.asm"; do
+  # The Gradle home is the machine-wide one; a repo-local cache is no longer supported.
+  GRADLE_HOME_DIR="${GRADLE_USER_HOME:-$HOME/.gradle}"
+  for dir in "$ROOT/_libs" "$GRADLE_HOME_DIR/caches/modules-2/files-2.1/org.ow2.asm"; do
     [ -d "$dir" ] || continue
     found="$(find "$dir" -name 'asm-*.jar' 2>/dev/null | sort | tr '\n' "$SEP")"
     if [ -n "$found" ]; then ASM="$found"; break; fi

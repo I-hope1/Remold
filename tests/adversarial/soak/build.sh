@@ -28,7 +28,7 @@ esac
   exit 1
 }
 [ -f "$AGENT" ] || {
-  echo "missing agent JAR $AGENT (run: GRADLE_USER_HOME=$ROOT/.gradle-user ./gradlew :core:shadowJar)" >&2
+  echo "missing agent JAR $AGENT (run: ./gradlew :core:shadowJar, using the global Gradle home)" >&2
   exit 1
 }
 

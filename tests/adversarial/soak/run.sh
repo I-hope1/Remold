@@ -54,9 +54,9 @@ esac
 # The real agent JAR is a build artifact; build it on demand with the repo-local Gradle home.
 if [ ! -f "$AGENT" ]; then
   echo "== agent JAR missing, building :core:shadowJar =="
-  ( cd "$ROOT" && GRADLE_USER_HOME="${GRADLE_USER_HOME:-$ROOT/.gradle-user}" \
+  ( cd "$ROOT" && GRADLE_USER_HOME="${GRADLE_USER_HOME:-$HOME/.gradle}" \
       ./gradlew :core:shadowJar --console=plain -q ) || {
-    echo "cannot build $AGENT (run: GRADLE_USER_HOME=$ROOT/.gradle-user ./gradlew :core:shadowJar)" >&2
+    echo "cannot build $AGENT (run: ./gradlew :core:shadowJar, using the global Gradle home)" >&2
     exit 1
   }
 fi

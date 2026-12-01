@@ -21,9 +21,11 @@ import java.util.function.Consumer;
  * 时照样变绿，这正是本条存在的原因。因此先定位 {@code RemoldAgent.class} 实际来自哪个产物，再从<b>那个产物</b>里读
  * 字节；定位不到时不判通过，判 {@link Verdict#INCONCLUSIVE}。</p>
  *
- * <p><b>字节比较对 relocation 免疫</b>：发行 jar 由 shadowJar 把 {@code org.objectweb.asm} 重定位成
- * {@code remold.internal.asm}，因此 jar 内字节与构建目录字节<b>必然不同</b>，直接比 raw hash 必然假红。这里先把两侧
- * 常量池里的重定位前缀规范化回原始名再比哈希——归一化只修正包名，不掩盖任何其它差异。</p>
+ * <p><b>比较对象是规范化文本，不是 raw 字节</b>：发行 jar 由 shadowJar 把 {@code org.objectweb.asm} 重定位成
+ * {@code remold.internal.asm}，因此 jar 内字节与构建目录字节<b>必然不同</b>，直接比 raw hash 必然假红。这里把两侧
+ * 都抽成与常量池编号无关的规范文本（类名/父类/接口、字段与方法的 access+name+desc、排序后的常量集合，并把重定位
+ * 包名还原），再比哈希。代价是<b>边界</b>：规范文本不含指令流，<b>只改方法体的实现发现不了</b>
+ * （{@code docs/status.md} 风险 39 的残余面）。</p>
  */
 public final class AgentFreshness {
 

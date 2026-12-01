@@ -18,7 +18,21 @@ while [ $# -gt 0 ]; do
 done
 [ -x "$JBR/bin/java" ] || { echo "AF1-SKIP: no JBR" >&2; exit 3; }
 # The agent jar is the product under test; a missing or stale one makes every row meaningless.
-if [ ! -f "$AGENT" ] || [ -n "$(find "$ROOT/core/src" -name '*.java' -newer "$AGENT" -print -quit 2>/dev/null)" ]; then
+#
+# The tests/src side matters just as much and used to be missed: the probe is compiled against
+# tests/build/classes/java/main, so an edit to tests/src/AgentFreshness.java that is never recompiled makes every
+# row judge the OLD implementation - a mutation of the judgement itself then survives as a false green. The only
+# tests/src class this carrier consumes is AgentFreshness (the carrier's own probe lives in src/ and is always
+# recompiled), so its class file is the freshness marker here; a row that starts consuming another tests/src class
+# must extend this check.
+TESTS_CLASSES="$ROOT/tests/build/classes/java/main"
+TESTS_MARKER="$TESTS_CLASSES/AgentFreshness.class"
+stale=0
+[ -f "$AGENT" ] || stale=1
+[ -f "$TESTS_MARKER" ] || stale=1
+[ -n "$(find "$ROOT/core/src" -name '*.java' -newer "$AGENT" -print -quit 2>/dev/null)" ] && stale=1
+[ -n "$(find "$ROOT/tests/src" -name '*.java' -newer "$TESTS_MARKER" -print -quit 2>/dev/null)" ] && stale=1
+if [ "$stale" = "1" ]; then
   ( cd "$ROOT" && ./gradlew :core:shadowJar :tests:compileJava --console=plain -q ) || {
     echo "AF1-INCONCLUSIVE: cannot build the product" >&2; exit 3; }
 fi

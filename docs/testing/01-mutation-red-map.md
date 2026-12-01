@@ -27,7 +27,7 @@
 | m02 | `BytecodeCodeCheck.checkStackMapTable` · 条目数 vs `code_length` | `BytecodeCodeCheckTest#stackMapEntryCountBeyondCodeLengthIsRejected()`、`RejectCorpusManifestTest#gateVerdictsMatchTheDeclaredExpectations()` | killed |
 | m03 | `RemoldAgent.majorSafetyProblem` · class major < 50 门 | `RedefineEntryGateTest#legacyClassMajorIsRejected()`、`RejectCorpusManifestTest#gateVerdictsMatchTheDeclaredExpectations()` | killed |
 | m04 | `InitFixRuntimeDriver.isInitialized` · 未初始化守卫（不变量 1） | `RedteamRuntimeBytecodeRegressionTest#staticOnReloadIsNotInvokedOnAnUninitializedClass()`、`#initInFlightDistinguishesNeverInitializedFromRunningClinit()` | killed |
-| m05 | `InitFix.PENDING` · 弱键（不变量 2） | — | **survived** |
+| m05 | `InitFix.PENDING` · 弱键（不变量 2） | 载体层（不在 `:tests:test` 内）：`tests/adversarial/pending-lifecycle` 的 `indirect-graph` / `weakkey-map-cleanup` / `dual-loader` 三行由 GREEN 转 INCONCLUSIVE | **survived**（有强信号，非"无差异"；见 §4） |
 | m06 | `InitFixRuntimeDriver.isolatableLinkFailure` · LinkageError 窄判定（不变量 4） | — | **survived** |
 | m07 | `InitFixRuntimeDriver.afterRedefineFailed` · 失败时弹出暂存补丁 + 记台账（不变量 5） | — | **survived** |
 | m08 | `LayoutDecisionEngine` · 字段删除"批次外读者为空"才 WAIVE | `LayoutGateWiringTest#removedFieldWithOutOfBatchReaderIsRejected()`、`#staticFieldRemovalUsesTheSameReaderRule()`、`DynamicGateWiringTest#targetInBatchIsNotTreatedAsItsOwnReader()`、`DynamicLayoutWaiverTest#removedFieldWithAnOutOfBatchReaderIsStillRejected()`、`RemovedMemberScanIsolationTest#aRealReaderOfClassBStillRejectsIt()` | killed |
@@ -100,7 +100,7 @@ VCS 提交门的信号是**互斥**的。
 
 | 变异 | 机制 | 现在靠什么兜底 | 判定 |
 |:--|:--|:--|:--|
-| m05 | `PENDING` 弱键（不变量 2） | 无：`tests/src` 里没有对 `PENDING` 做弱引用/GC 断言；`BatchHotpathOptimizationTest` 只断言"没有 pending 时不探测" | **真缺口**（契约只靠注释与 review） |
+| m05 | `PENDING` 弱键（不变量 2） | `:tests:test` 内仍无弱引用/GC 断言（`BatchHotpathOptimizationTest` 只断言"没有 pending 时不探测"）；`tests/adversarial/pending-lifecycle` 的 GC 行能**观测到**契约被破坏，但把"30000ms 内未回收"归为 `INCONCLUSIVE`（exit 3）而不是红——"被钉住"与"GC 没跑到"在外部不可区分，判红需要未经证实的假设 | **真缺口（`:tests:test` 口径）**；载体层为"检测到但未命名" |
 | m06 | `isolatableLinkFailure`：`BootstrapMethodError` 的 cause 本身是 `LinkageError` 必须熔断 | 无：`UpdateRefLinkageGateTest` 测的是**另一个**函数（`UpdateRef.isHotSwapLinkageError`，更宽的分类），窄判定分支无断言 | **真缺口**（不变量 4 的例外条件没被测） |
 | m07 | `afterRedefineFailed` 弹出暂存补丁 + 记 `FieldLedger`（不变量 5） | 部分：`InitFixBatchLoopTest` 在 teardown 里调用该函数（从不作为被断言对象）、`ValueTypeReplayWiringTest` 只断言"replay 任务不得进台账"（负向） | **真缺口**（"失败即注销并记账"的正向终局无断言） |
 | m11 | `AnonHostResolver.groupHost` 采用更长的已知宿主名 | `AnonHostResolverTest` 存在，但没走到 `knownNames` 非空 + 更长父名的分支 | **真缺口**（同名测试给了"已覆盖"的错觉） |
@@ -109,6 +109,25 @@ VCS 提交门的信号是**互斥**的。
 共同的读法：5 条缺口全部集中在"**跨轮次生命周期**（弱键、缓存键、失败后注销）与**窄判定例外**
 （`BootstrapMethodError` 的 cause 分类）"，而这类行为在纯 JVM 单测里难以自然触发——它们更接近
 `initFixOracle` / `p05` / `RetryBookkeepingProbe` 那一层（本图谱只覆盖 `:tests:test`，见 §5）。
+
+### 4.1 m05 重测（AF2，2026-12-01，`REBUILD=1`）
+
+变异照 §3 原文：`InitFix.PENDING` 的 `Collections.synchronizedMap(new WeakHashMap<>())` →
+`Collections.synchronizedMap(new java.util.IdentityHashMap<>())`。载体
+`tests/adversarial/pending-lifecycle` 用 `REBUILD=1 bash …/run.sh --strict` 跑（**显式重建 jar**，
+`run.sh` 自己也检 `core/src` 比 jar 新就重建；上一轮 `mut-20261201082127-367d` 就是没重建造成的假存活）。
+
+| 读数 | 基线（`WeakHashMap`） | 变异后（`IdentityHashMap`） |
+|:--|:--|:--|
+| `indirect-graph.gc.hostCollected` / `loaderCollected` | `true` / `true`（`gc.rounds=1`，`33ms`） | `false` / `false`（`gc.rounds=347`，`30054ms`） |
+| `weakkey-map-cleanup.cleanup.sizeAfterCollection` | `0`（`sizeWhileLive=1` → `enqueuedWithinBudget=true`，`33ms`） | 取不到：`enqueuedWithinBudget=false`，`30075ms` 后 `failure=the host class was not collected within 30000ms` |
+| `dual-loader.dual.pendingAfter` | `1`（`enqueuedWithinBudget=true`，`37ms`） | 取不到：`gcEnqueued=false`，`30019ms` |
+| 载体总判定 | `PENDING-LIFECYCLE OK`（15 行全 OK），exit 0 | 三行 `INCONCLUSIVE`，`PENDING-LIFECYCLE INCONCLUSIVE`，**exit 3** |
+
+判定：**m05 仍是 survived，但不再是"无任何观测差异"**。载体确实观测到弱键契约被破坏（类不再被回收、清理逻辑
+无从检查），但把它归为 `INCONCLUSIVE` 而不是红：从外部无法区分"值图把 key 钉住了"与"GC 在 30s 内没跑到"，
+判红需要一条未经证实的假设（`C4` 明确禁止为了凑结论改预期）。要把它变成**可命名的红**，需要能证明"这些引用
+在运行期可达"的独立证据（例如把 §2 的值图审计搬到运行期并对 key 直接做 `Reference` 探针），属后续工作。
 
 ## 5. 边界（这张图谱能说什么、不能说什么）
 

@@ -6,7 +6,7 @@
 ## 跑法
 
 ```bash
-GRADLE_USER_HOME=/home/ubuntu/remold/.gradle-user \
+GRADLE_USER_HOME="${GRADLE_USER_HOME:-$HOME/.gradle}" \
 ./gradlew --offline :tests:anonFieldShapeProbe -Pp05.jbr=/opt/idea/jbr \
     -Pdrill.shape=<add|retype|drop> -Pdrill.gate=<reject|warn> [-Pdrill.anonGate=<reject|warn>]
 ```

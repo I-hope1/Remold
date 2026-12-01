@@ -68,7 +68,7 @@ REJECT_RUNTIME_JDK=/path/to/jdk25 bash tests/adversarial/reject/run.sh --skip-jb
 环境变量：`REJECT_JDK`（默认 `/home/ubuntu/.jdks/temurin-21.0.13`，需带 `javac`；同时是默认的**判定运行时**）、
 `REJECT_RUNTIME_JDK`（只换判定运行时、不换 javac，语料字节不变）、`JBR_HOME`（默认 `/opt/idea/jbr`）、
 `JBR25_HOME`（默认 `/home/ubuntu/deopt-study/jbr/ext25`）、`REJECT_AGENT_JAR`。
-agent JAR 缺失时 `run.sh` 会用 `GRADLE_USER_HOME=<repo>/.gradle-user` 自动 `:core:shadowJar`。
+agent JAR 缺失时 `run.sh` 会用全局 Gradle home（`${GRADLE_USER_HOME:-$HOME/.gradle}`）自动 `:core:shadowJar`。
 
 退出码：0 = 所有条目到达声明判定（已知缺陷以 `KNOWN-DEFECT` 单独报出）；1 = 存在 FAIL / CRASH / 非确定性
 （或 `--strict` 下的已知缺陷）。每个场景的 stdout 在 `build/runs/<runtime>.<id>.<mode>.log`，崩溃现场
@@ -86,7 +86,7 @@ agent JAR 缺失时 `run.sh` 会用 `GRADLE_USER_HOME=<repo>/.gradle-user` 自�
 JBR 且会主动触发 JVM 崩溃，不进 PR 门。Gradle 任务的跳过条件（非 Linux / 缺 JDK 21 toolchain /
 agent JAR 未构建）会打印 `rejectCorpusJvm SKIPPED: <原因>`，不静默变绿。
 javac 解析顺序：`REJECT_JDK` → `JDK21_HOME` → `JDK25_HOME` → `JAVA_HOME` → `PATH` 上的 `javac`
-（语料字节是 javac 版本的函数，因此要求 JDK 21+；找不到时脚本直接以非零退出）。
+（语料字节是 javac 版本的函数，因此要求 JDK 21+；找不到时脚本直接以非零退出）。ASM jar 从 `${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1/org.ow2.asm` 取，也可用 `ASM_JARS` 覆盖。。
 
 ## 3.2 校准基线（语料绑定 javac、判定绑定运行时主号）
 

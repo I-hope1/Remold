@@ -1,5 +1,7 @@
 # 战报 · 战役 battle-20261201031936-bebf
 
+> **文档类型**：审计记录（战役实证战报；全局实现状态以 [docs/status.md](../status.md) 为准）
+
 > 生成时间 2026-12-01T03:46:12.151Z · 阶段 reported-gaps · 基线 feat/initfix-batch-scan@f4203a659a0e · 证据 6 条（已作废 0）
 
 ## 1. 目标

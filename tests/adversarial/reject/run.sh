@@ -141,9 +141,9 @@ fi
 # worktree has no gradle.properties of its own and the sandbox HOME is not the one Gradle expects).
 if [ ! -f "$AGENT" ]; then
   echo "== agent JAR missing, building :core:shadowJar =="
-  ( cd "$ROOT" && GRADLE_USER_HOME="${GRADLE_USER_HOME:-$ROOT/.gradle-user}" \
+  ( cd "$ROOT" && GRADLE_USER_HOME="${GRADLE_USER_HOME:-$HOME/.gradle}" \
       ./gradlew :core:shadowJar --console=plain -q ) || {
-    echo "cannot build $AGENT (run: GRADLE_USER_HOME=$ROOT/.gradle-user ./gradlew :core:shadowJar)" >&2
+    echo "cannot build $AGENT (run: ./gradlew :core:shadowJar, using the global Gradle home)" >&2
     exit 1
   }
 fi

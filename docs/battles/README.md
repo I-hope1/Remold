@@ -48,7 +48,9 @@
 | [`BATTLE-20261121135205-8b0c-ANALYSIS.md`](BATTLE-20261121135205-8b0c-ANALYSIS.md) | 战报 · 战役 battle-20261121135205-8b0c（PR#56 评审 6 条收口） | 阶段 integrating · `battle_audit` **PASS** · `battle_seal` 已结案 · 证据 19 条 · 变异 6 击杀/11 次 · 5 挂账 |
 | [`BATTLE-20261129133653-1ed8-ANALYSIS.md`](BATTLE-20261129133653-1ed8-ANALYSIS.md) | 战报 · 战役 battle-20261129133653-1ed8（JVM 热更对抗测试体系：T01–T12 矩阵 + 4 套对抗探针 + 41 条畸形输入 corpus） | 阶段 integrating · `battle_audit` **PASS** · `battle_seal` 已结案 · 证据 56 条（2 条已作废）· 变异 2 击杀 · 7 挂账 |
 | [`BATTLE-20261130160944-6a7d-ANALYSIS.md`](BATTLE-20261130160944-6a7d-ANALYSIS.md) | 战报 · 战役 battle-20261130160944-6a7d（LA-X02 百级匿名类重排 + LA-X03 N 对 N 歧义） | `battle_audit` **PASS** · 已结案 · 证据 12 条 |
+| [`BATTLE-20261201032122-11a8-ANALYSIS.md`](BATTLE-20261201032122-11a8-ANALYSIS.md) | 战报 · 战役 battle-20261201032122-11a8（build-infra：清掉仓库内 `.gradle-user`，统一全局 gradle home） | `battle_audit` **PASS** · 已结案 · 证据 13 条 |
 | [`BATTLE-20261201031936-bebf-ANALYSIS.md`](BATTLE-20261201031936-bebf-ANALYSIS.md) | 战报 · 战役 battle-20261201031936-bebf（IF-X06-BATCH：8/16/32 宿主批级实例收集） | `battle_audit` **PASS** · 已结案 · 证据 6 条 |
+
 | [`BATTLE-20261130164502-e007-ANALYSIS.md`](BATTLE-20261130164502-e007-ANALYSIS.md) | 战报 · 战役 battle-20261130164502-e007（plan 表与散文同口径门禁 + 风险 37 登记） | `battle_audit` **PASS** · 已结案 · 证据 9 条 |
 | [`BATTLE-20261130151530-b0a2-ANALYSIS.md`](BATTLE-20261130151530-b0a2-ANALYSIS.md) | 战报 · 战役 battle-20261130151530-b0a2（PH-X08 Phase 0：serialization-old-ois 根因拆解 → JDK 流级陈旧描述符） | `battle_audit` **PASS** · 已结案 · 证据 13 条 |
 | [`BATTLE-20261130143740-23b1-ANALYSIS.md`](BATTLE-20261130143740-23b1-ANALYSIS.md) | 战报 · 战役 battle-20261130143740-23b1（标签通道第二个洞：按 PR 标签数组判定） | `battle_audit` **PASS** · 已结案 · 证据 8 条 |

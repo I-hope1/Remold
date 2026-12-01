@@ -38,8 +38,9 @@ JAVA="$JBR_HOME/bin/java$EXE"
 ASM=""
 [ -f "$B/asm.cp" ] && ASM="$(cat "$B/asm.cp")"
 # b/prod is the compiled engine; ASM must still be on the runtime classpath.
-for cand in "${ASM_JARS:-}" "$(dirname "$B")/_libs" "$HOME/.gradle/caches/modules-2/files-2.1/org.ow2.asm" \
-            "$(cd ../../.. && pwd)/.gradle-user/caches/modules-2/files-2.1/org.ow2.asm"; do
+GRADLE_HOME_DIR="${GRADLE_USER_HOME:-$HOME/.gradle}"
+for cand in "${ASM_JARS:-}" "$(dirname "$B")/_libs" \
+            "$GRADLE_HOME_DIR/caches/modules-2/files-2.1/org.ow2.asm"; do
   [ -n "$ASM" ] && break
   [ -d "$cand" ] || continue
   found="$(find "$cand" -name 'asm-*.jar' 2>/dev/null | sort | tr '\n' "$SEP")"

@@ -34,11 +34,11 @@
 **证据校验机制**：`plan.tsv` 每行的 `evidence` 列是 `PATH#Symbol`（`;` 分隔）。`check.sh` 逐行验证
 ① 状态∈五枚举；② 每个 PATH 在仓库内真实存在；③ `EXISTING` 行至少一个 Symbol，且该 Symbol 以
 `方法名(` 或整词形式出现在该载体里（防止截断名/凭空名蒙混）；④ 数据行数 = 表头 `# COUNT 74`。
-**本表通过**：`PLAN AUDIT OK`，实测 `rows=74 declared=74`、`EXISTING=24 MISSING=15 NEEDS_REAL_JBR=2 PARTIAL=33 UNVERIFIED=0`（读数原样取自 `bash tests/adversarial/plan-audit/check.sh` 的输出，不手算；换版本重跑后同步改这一行）。
+**本表通过**：`PLAN AUDIT OK`，实测 `rows=74 declared=74`、`EXISTING=25 MISSING=14 NEEDS_REAL_JBR=2 PARTIAL=33 UNVERIFIED=0`（读数原样取自 `bash tests/adversarial/plan-audit/check.sh` 的输出，不手算；换版本重跑后同步改这一行）。
 
 ## 2. 七方向大表（74 行）
 
-计数：`EXISTING=24`、`PARTIAL=33`、`MISSING=15`、`NEEDS_REAL_JBR=2`、`UNVERIFIED=0`（合计 74 行，与 `plan.tsv` 的 `# COUNT 74` 同口径；数字取自 `check.sh` 的实测输出，不手算）。
+计数：`EXISTING=25`、`PARTIAL=33`、`MISSING=14`、`NEEDS_REAL_JBR=2`、`UNVERIFIED=0`（合计 74 行，与 `plan.tsv` 的 `# COUNT 74` 同口径；数字取自 `check.sh` 的实测输出，不手算）。
 
 > `env` 列：`stock`＝标准 HotSpot 即可；`JBR`＝需要增强重定义运行时；`real`＝需要真实游戏/服务端。
 > 一行同时有 stock 与 JBR 证据时以缺口所需环境为准。
@@ -79,7 +79,7 @@
 | TX-X10 | 回滚后再提交同一新版本 | **MISSING** | — | 无“回滚→再提交同一版本”的序列夹具。最小夹具：失败一轮后重提同字节，断言链前进恰一代、无重复 seq | JBR |
 | TX-CRIT | 核心判据：Stage C 失败后能否区分「旧版本仍可用」与「JVM 已不可信」 | **EXISTING** | `tests/adversarial/txcrit/run.sh`（子进程载体，非 JUnit 符号；8 个场景 + 1 条未知模式自检：`control` / `injected` / `injected-persistent` / `group` / `group-inject` / `group-stuck` / `injected-stuck` 负控 / `real-jvm-reject`） | 四态 `RECOVERABLE`/`POISONED`/`VM_FATAL`/`INCONCLUSIVE` 二选一写死，且每场景分 `stateAtFailure` 与 `finalState` 两轴；**`real-jvm-reject` 曾因模式串不匹配（脚本 `real-jvm-reject` vs 探测端 `realreject`）静默降级为普通热更、产生假阳性 RECOVERABLE，已在 PR #103 修正**：模式名单一来源 + `--list-modes` 一致性断言 + 未知模式一律 `INCONCLUSIVE`，并以"真实 `redefineClasses` 计数 + JVM 拒绝类型/因果链 + Stage A 生效 + 旧体可用 + 台账不动 + 另一类后续合法热更只 +1"为硬判据。见 §4 | JBR |
 | MX-X01 | @Inject 方法增删 | **PARTIAL** | `MixinMemberAlignTest.java#methodOrderMatchesBaselineAndNewMembersGoLast`<br>`MixinMemberAlignTest.java#generatedNamesAreMappedBackAndCallSitesRewrite` | 成员顺序与生成名映射有断言；@Inject 增删后的注入点集合正确性依赖端到端探针（mixinProbe），单测层未断言注入点 | JBR |
-| MX-X02 | @At 注入点变更 | **MISSING** | — | 无“@At 目标变更”的夹具。最小夹具：v1 注入 RETURN、v2 注入 HEAD，断言旧调用点行为按新注入点生效且不重复注入 | JBR |
+| MX-X02 | `@At` 注入点变更 | **EXISTING** | `tests/adversarial/mixin-at/run.sh#at-changed-body-same`<br>`tests/adversarial/mixin-at/run.sh#host-service` | 真实 sponge Mixin 0.8.5 织入（离线自建 MixinService shim），`@At` 由 Mixin 自己的 `MixinTransformer` 解析，热更走生产入口 `MixinReWeaver.reweave` + `reload` + `redefineClasses`；v1 `enter;body;exit;handler@RETURN;` → v2 `handler@HEAD;enter;body;exit;`，每调用恰好 1 次、旧位置消失、方法体值不变；四组对照含「只改体不改点」与「去掉 mixin 次数为 0」；变异 2/2 击杀。边界（测试基础设施边界，非产品缺陷）见 `docs/status.md` 风险 40 | JBR |
 | MX-X03 | @Unique 成员增删 | **PARTIAL** | `MixinMemberAlignTest.java#modifiedBodyIsKeptNotReverted`<br>`MixinMemberAlignTest.java#reorderedInputWithoutRenameStillGetsOrdered` | @Unique 与目标类缓存字段同址的风险由布局门兜底；@Unique 自身增删无专门用例 | JBR |
 | MX-X04 | Mixin 类删除 | **PARTIAL** | `MixinConfigDiffTest.java#incompleteArrayIsRejectedInsteadOfTreatedAsEmpty`<br>`MixinClassInfoSyncTest.java#degradesToAnEmptyTokenWhenTheTransformerHasNoProcessor` | 配置差分的“不完整当空”有断言；Mixin 类被删除后目标类是否被回退/保留旧体无终局用例 | JBR |
 | MX-X05 | mixins.json 变更 | **EXISTING** | `MixinConfigDiffTest.java#parsesCommonMixinsArray`<br>`MixinConfigDiffTest.java#missingKeyMeansEmptyArray` | 配置解析与缺键语义有断言 | stock |

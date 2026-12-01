@@ -2403,10 +2403,47 @@ public class InitFix {
 		}
 	}
 
+
+	/**
+	 * 新一轮注册替换掉<b>尚未执行</b>的旧补丁时，把旧补丁里没补上的字段记进台账（{@code docs/status.md} 风险 38）。
+	 *
+	 * <p>为什么必须记账：一个补丁还留在 {@link #PENDING} 里，说明它<b>一个字段都没写进去</b>（写过就已
+	 * 被运行期驱动摘走）。redefine 一旦推进，这些字段在类结构里已经存在，下一轮的 Diff 不会再包含它们 ——
+	 * 不在这里记，它们就再也不会被处理。同族另外三条终止路径（{@link #cleanupStalePatches()} 的 TTL 清扫、
+	 * {@code afterRedefineFailed}、{@code discardPending}）都会记账，唯独替换路径此前直接丢弃。</p>
+	 *
+	 * <p>不记哪些：{@code replay()} 的任务是 L1 存量初值重放，按规格不写台账
+	 * （{@code docs/initfix/12-L1-existing-initializer-replay.md} §3），与清扫/失败路径用同一判据；
+	 * {@code applyFields} 与 {@code valueReplayTasks} 不在 {@link PatchPlan#allTasks()} 里，天然不参与。</p>
+	 *
+	 * <p>锁序：{@code PENDING} 锁内只摘除，台账写入全部放到锁外 —— 与 {@link #cleanupStalePatches()}
+	 * 同一形态，禁止"持 PENDING 锁去拿 LEDGER 锁"。{@code ledgerPutIfAbsent} 保证不覆盖更具体的原因。</p>
+	 */
+	private static void supersedePending(Class<?> host) {
+		if (host == null) return;
+		PendingPatch replaced;
+		synchronized (PENDING) {
+			replaced = PENDING.remove(host);
+		}
+		if (replaced == null) return;
+		List<String> fields = new ArrayList<>();
+		for (FieldPatchTask task : replaced.plan().allTasks()) {
+			if (task.replay()) continue;
+			fields.add(task.fieldName());
+		}
+		if (fields.isEmpty()) return;
+		for (String field : fields) {
+			ledgerPutIfAbsent(host, field, "previous pending patch replaced before apply");
+		}
+		log("Field init patch for " + host.getName()
+		    + " was replaced by a new round before it was applied; "
+		    + fields.size() + " field(s) recorded in FieldLedger");
+	}
+
 	private static void transformNow(Class<?> host, byte[] newBytes, ClassDiff diff) {
 		if (!RemoldAgent.INIT_FIX) return;
 
-		PENDING.remove(host);
+		supersedePending(host);
 		cleanupStalePatches();
 
 		// 注解被摘掉的字段：作废它的"已应用"记录（docs/initfix/03-runtime-driver.md §4）。

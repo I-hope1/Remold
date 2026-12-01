@@ -9,7 +9,7 @@
 |:---|:---|
 | **基准提交 (Baseline Commit)** | `v0.2.8` tag `f18851e`（annotated → commit `43fc583`，`main` @ `43fc583`）；上一发布 `v0.2.7` tag `0852506`，其代码基线 `db65bf0`；再上一发布 `v0.2.6` tag `2159d21`。v0.2.8 内容：前线 P0 安全门收口（枚举顺序门被 Mixin 对齐器抢跑、枚举常量集合变更假成功、读者扫描被无关常量池污染、`@RemoldReinit` 契约）、运行期日志英文化 + `verifyLogLanguage`、gradle-plugin agent 版本对账 + `cleanRemoldCache`、孤儿 lambda 保留旧体、`redefineDynamic` 接入两阶段、Linux aarch64 原生库、发版坐标自检大小写敏感（逐项见 [`releases/v0.2.8.md`](releases/v0.2.8.md)） |
 | **发布说明** | `v0.2.8` **已发布 2026-11-12**：[GitHub release](https://github.com/I-hope1/Remold/releases/tag/v0.2.8)（正文 [`releases/v0.2.8.md`](releases/v0.2.8.md)；JitPack 与 Gradle Plugin Portal 均已验证可解析）；上一发布 [`releases/v0.2.7`](https://github.com/I-hope1/Remold/releases/tag/v0.2.7)（历史档见 `releases/`） |
-| **最后更新时间** | 2026-11-30（风险 35 登记 Stage C 注入槽位的残余可写面与威胁模型判定（`docs/testing/02-stage-c-seam-threat-model.md`），并把"发行 JAR 完全不存在注入槽位"这类表述明确列为禁止；`docs/testing/ci-merge-gate.md` 定义 core/** 合并门禁判据 C7；`docs/testing/EXTREME-ADVERSARIAL-PLAN.md` 与 `plan-audit/plan.tsv` 补登 IF-X11（`PENDING` 弱键生命周期，MISSING，73 行））；此前 2026-11-28（风险 34 收窄为 fail-closed：非 enhanced 时既有 `static final` 字段改写逐字段拒绝并点名 `-XX:+AllowEnhancedClassRedefinition`（`bda6409` 的独立合入）；JBR 21.0.8 与 25.0.4.1 的 gate-off/on 均实测）；此前 2026-11-25（UI 元素源码视图 `UiSource` 调试入口，见 §6）；此前 2026-11-22（Kotlin 热更硬化战役 `battle-20261122151645-4c73`：宿主名后缀匿名类族改为整族 fail-closed 并修掉注入路径空键 NPE（新风险 32）；`@JvmField` / 静态字段初值不回填按设计边界登记（新风险 33）；此前 2026-11-21（v0.2.9 硬化线合入（PR #56）：redefine 入口合法性门禁（魔数/常量池/`major`/类名/ASM 全结构）与仓库级裸调用点守卫、`pending` 与 `loadedClassesMap` 按 `(scope, name)` 隔离、`sourceBytecodeCache` 按轮次 staged/commit；§5 拆为 5.1 活跃待修债务 / 5.2 已接受物理边界，风险 13/15/16 由「待修」改为「已落地 + 残余面」；`V3 S41` 登记为风险 31。此前 2026-11-21（发布链补齐 `plugin-mc-toast`：`release.yml` 与 `ci.yml` 的插件打包循环此前只含 `arc mixin forge fabric`，而 `RemoldConfigResolver` 已对 Fabric/Forge 默认自动加 `mc-toast`，导致下一版 release assets 缺该插件、仓库外用户落到 JitPack 兜底；同时把 `plugin-mc-toast` 登记进状态表与代码地图、清掉模板行里已被删除的 `com/example/client/*` 与 `HotSwapToastModelTest` 描述）。此前 2026-11-14（完成 **G0** 发布合规与真配置缓存改造 + `remold.attach(...)`：`gradle-plugin` 的 `com.gradle.plugin-publish` 升至 `2.2.1` 并声明 `compatibility { features { configurationCache = true } }`，重构 `RemoldPlugin` / 新增 `GenerateIdeaRunConfigTask`、`GenerateRemoldScriptTask`、`StartRemoldTask` 及延后本地同步，修复 `agentJar` 相对路径与构建输出目录配置期 `exists()` 失效，新增 `remold.attach(...)` 支持既有 `JavaExec` / `Test` / `TaskProvider` / 运行器注入；`validatePlugins` 与 TestKit `--configuration-cache` 全绿，§7 升为 `✅`，原 `§0.12`（现归档于 [`releases/historical-rounds-archive.md`](releases/historical-rounds-archive.md)）错链统一改指 [`releases/v0.2.8.md`](releases/v0.2.8.md)；此前 2026-11-13 为路线图重排：§4.1 合并"失效形态"排序、新增 §4.1.2 范围冻结与 §4.1.3 停车清单、§4.2 优先级重排、§7 门户口径纠偏、§5 风险 13/15/16/20 定级） |
+| **最后更新时间** | 2026-12-01（风险 39 登记探针新鲜度改为取证 JVM 实际加载的产物（jar 或目录）、以规范文本比对绕开 shadowJar 的 ASM relocation，并登记残余面：规范文本不含指令流，纯方法体改动不可见，详见 `docs/status.md` 风险 39 与 `docs/adversarial/08-af-x01-agent-freshness.md`）；此前 2026-11-30（风险 35 登记 Stage C 注入槽位的残余可写面与威胁模型判定（`docs/testing/02-stage-c-seam-threat-model.md`），并把"发行 JAR 完全不存在注入槽位"这类表述明确列为禁止；`docs/testing/ci-merge-gate.md` 定义 core/** 合并门禁判据 C7；`docs/testing/EXTREME-ADVERSARIAL-PLAN.md` 与 `plan-audit/plan.tsv` 补登 IF-X11（`PENDING` 弱键生命周期，MISSING，73 行））；此前 2026-11-28（风险 34 收窄为 fail-closed：非 enhanced 时既有 `static final` 字段改写逐字段拒绝并点名 `-XX:+AllowEnhancedClassRedefinition`（`bda6409` 的独立合入）；JBR 21.0.8 与 25.0.4.1 的 gate-off/on 均实测）；此前 2026-11-25（UI 元素源码视图 `UiSource` 调试入口，见 §6）；此前 2026-11-22（Kotlin 热更硬化战役 `battle-20261122151645-4c73`：宿主名后缀匿名类族改为整族 fail-closed 并修掉注入路径空键 NPE（新风险 32）；`@JvmField` / 静态字段初值不回填按设计边界登记（新风险 33）；此前 2026-11-21（v0.2.9 硬化线合入（PR #56）：redefine 入口合法性门禁（魔数/常量池/`major`/类名/ASM 全结构）与仓库级裸调用点守卫、`pending` 与 `loadedClassesMap` 按 `(scope, name)` 隔离、`sourceBytecodeCache` 按轮次 staged/commit；§5 拆为 5.1 活跃待修债务 / 5.2 已接受物理边界，风险 13/15/16 由「待修」改为「已落地 + 残余面」；`V3 S41` 登记为风险 31。此前 2026-11-21（发布链补齐 `plugin-mc-toast`：`release.yml` 与 `ci.yml` 的插件打包循环此前只含 `arc mixin forge fabric`，而 `RemoldConfigResolver` 已对 Fabric/Forge 默认自动加 `mc-toast`，导致下一版 release assets 缺该插件、仓库外用户落到 JitPack 兜底；同时把 `plugin-mc-toast` 登记进状态表与代码地图、清掉模板行里已被删除的 `com/example/client/*` 与 `HotSwapToastModelTest` 描述）。此前 2026-11-14（完成 **G0** 发布合规与真配置缓存改造 + `remold.attach(...)`：`gradle-plugin` 的 `com.gradle.plugin-publish` 升至 `2.2.1` 并声明 `compatibility { features { configurationCache = true } }`，重构 `RemoldPlugin` / 新增 `GenerateIdeaRunConfigTask`、`GenerateRemoldScriptTask`、`StartRemoldTask` 及延后本地同步，修复 `agentJar` 相对路径与构建输出目录配置期 `exists()` 失效，新增 `remold.attach(...)` 支持既有 `JavaExec` / `Test` / `TaskProvider` / 运行器注入；`validatePlugins` 与 TestKit `--configuration-cache` 全绿，§7 升为 `✅`，原 `§0.12`（现归档于 [`releases/historical-rounds-archive.md`](releases/historical-rounds-archive.md)）错链统一改指 [`releases/v0.2.8.md`](releases/v0.2.8.md)；此前 2026-11-13 为路线图重排：§4.1 合并"失效形态"排序、新增 §4.1.2 范围冻结与 §4.1.3 停车清单、§4.2 优先级重排、§7 门户口径纠偏、§5 风险 13/15/16/20 定级） |
 | **审计负责人 / 角色** | HotSwap 架构守卫小组 & 自动化回归验证套件 |
 | **更新触发条件** | 任何合入包含特性落地、架构偏离、安全门调整、测试基线变更或发现已知缺陷/残余风险的 PR/commit 时，必须同步原子化更新本文件。提交时由作者/维护者更新基准哈希。 |
 | **管辖范围与边界声明** | 本状态表权威管辖：<br>1. **匿名类拓扑对齐与安全门 (Anonymous Class Alignment & Safety Gates)**（[`docs/topology/`](topology/)）<br>2. **存量初始化修复器 (InitFix / Legacy Instance & Static Reinitialization)**（[`docs/initfix/`](initfix/)）<br>3. **物理内存偏移稳定性与第三方缓存驱逐 (Physical Memory Offset Stability & Reflection Cache Eviction)**（[`docs/offset/`](offset/)）<br>*边界与后续治理声明*：同属字节码重映射体系的 `LambdaAligner`（Lambda 表达式对齐器）以及 Mindustry UI 胶水层（`CellPropertyRef` / 动态参数表达式指纹），其实现状态当前由各自单元测试覆盖（`CellHelperTest` 35 个用例持续全绿、`LambdaAlignerTest` 等）；它们的详细状态审计矩阵尚未并入本总表，计划在下一轮治理中统一建立验收标准并纳入。 |
@@ -895,6 +895,38 @@
 - **边界**：只覆盖 `PENDING` 这一条路径；`RemoldAgent` 自己的按宿主命名缓存（`bytecodeCache` 等）是否钉住宿主未测；
   `@RemoldReinit` / L1 通道未纳入。
 - **关联设计规范**：[`02-closure-and-ledger.md`](initfix/02-closure-and-ledger.md) §2、`03-runtime-driver.md`。
+- **关联架构决策**：无。
+
+### 风险 39：探针新鲜度只比构建目录，`-javaagent` 挂上的那份产物从未被取证（已修复 + 残余面）
+
+- **风险描述与底层机制**：`tests/src/AgentFreshness` 是"探针读到的是我这一轮改的代码"的唯一入口，但旧实现只把
+  **探针 classpath 里的** core 类与 `core/build/classes/java/main` 的产物逐字节比对。Gradle 探针任务的 classpath
+  正是构建目录（`tests/build.gradle` 的 `implementation project(":core")`），而**真正被执行的那份 agent 字节**来自
+  `-javaagent:<shadowJar>`：两者是不同的产物。于是"jar 陈旧 / jar 被人替换 / 加载了别的版本"这三种形态下，判据照样
+  变绿；实测见 [`08-af-x01-agent-freshness.md`](adversarial/08-af-x01-agent-freshness.md)（陈旧 `-javaagent` jar +
+  新鲜构建产物 → `ok=true`，退出码 0）。
+- **为什么不能直接比 raw 字节**：`core/build.gradle` 的 `shadowJar { relocate 'org.objectweb.asm',
+  'remold.internal.asm' }` 会重定位 ASM，凡引用 ASM 的类在 jar 内外常量池必然不同（`remold/ref/InitFix.class`
+  构建产物 `8b356510…` vs jar `acf0dca4…`）；把类名还原回 `org/objectweb/asm` 之后再比**整段字节**同样不等
+  （`RemoldAgent` 归一化后 `c6e37daf…` vs 构建 `0975cda3…`）——shadowJar 还重排常量池、改写
+  `InnerClasses`/`BootstrapMethods`，整段字节比较不可用。否证过程见同文档 §3。
+- **性质**：测试基础设施缺陷（判据覆盖不到自己声称覆盖的形态）——不是产品运行期缺陷，但会让**变异不转红**被误读成
+  "断言不承载因果"。
+- **修复**：取证对象改为 **JVM 实际加载的产物**——`RemoldAgent.class.getProtectionDomain().getCodeSource().getLocation()`
+  （jar 走 `ZipFile`、目录走资源流；定位不到 → `Verdict.INCONCLUSIVE`，`isFresh()==false`）。两侧都抽成**与常量池
+  编号无关的规范文本**（类名/父类/接口、字段与方法的 access+name+desc、排序后的字符串与数字常量，并把重定位包名
+  还原）再比哈希，因此对 relocation 免疫；三分判定 `FRESH`/`STALE`/`INCONCLUSIVE`，"无法确认"不算通过。载体
+  `tests/adversarial/agent-freshness`（7 行）覆盖：正常发行 jar 必须 FRESH、jar 早于源码 / jar 重建但内容陈旧 /
+  jar 被替换 / 加载了别的版本一律 STALE、产物不可读 INCONCLUSIVE、以及 raw 字节确实不等的对照；变异（删掉规范文本
+  里的 relocation 还原）→ `relocated-jar` 红。载体 `run.sh` 另补一条前置：`tests/src` 比 `tests/build/classes`
+  新时先 `:tests:compileJava`，否则改判定本身也会假存活（实测：改判定不重编译 → `relocated-jar` 仍 GREEN）。
+- **残余面**：①规范文本**只覆盖 API 与常量**，**纯方法体改动发现不了**——实测把一个方法体插入 `NOP`（raw 变
+  `6497e408…`→`4bbd8a42…`）后 `judge(...)==FRESH`（规范文本两侧同为 `fbd05225…`）；同工作区内只有"两侧产物落在改动
+  两侧"时才能靠构建目录比对兜住，这一条是下一个"看起来有覆盖"的坑。②两侧产物都由同一份**未重建**的旧源码构建时
+  依然 FRESH——判据比的是产物与产物，不看源码时间戳（`gitState()` 只打印 sha/branch/dirty，未参与判定）。
+  ③`AGENT_CLASSES` 只列 `RemoldAgent`/`InitFix`/`ClassDiffUtil` 三个类，其它类的新鲜度不在覆盖内。
+- **关联设计规范**：[`docs/adversarial/08-af-x01-agent-freshness.md`](adversarial/08-af-x01-agent-freshness.md)
+  （七行读数、五类场景、`INCONCLUSIVE` 触发条件、两次假存活经过、整段字节归一化的否证）。
 - **关联架构决策**：无。
 
 ## 6. 框架集成插件与资源热更新 (Framework Plugins & Asset Hot-Reload)

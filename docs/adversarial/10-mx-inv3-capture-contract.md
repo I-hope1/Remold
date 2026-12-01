@@ -52,6 +52,68 @@
   正好就是战役要验证的「拒绝 → 后续合法请求 → 恢复」；
 - 它**不污染 VM**，满足 K1（不重启 JVM）；R4/R5 天然不可恢复，拿它们测"恢复能力"只会证明"必须重启"。
 
+## 2.1 改判：第二批从 R2 换到 R3（历史保留，改判原因如下）
+
+第二批按 §2 选定的 R2 搭载体时，实测到 R2 在离线环境**不可达**，因此改选 R3。原 §2 的选型理由保留在上面，
+不删除历史。
+
+**R2 为什么不可达（实测）**：合成类闸比较的是"已加载的合成内部类 vs 本轮新生成的字节"，而**合成内部类的
+`defineClass` 是平台的活**——裸 JVM 里没有任何东西做它：
+
+```
+[Mixin] synthetic inner class mxat.app.Target$Anonymous$<hash> field table vs loaded: loaded=[] fresh=[val$cir; this$0;]
+[Mixin] pre-generated 1 synthetic inner class(es) for mxat.app.Target before the InitFix metadata scan
+→ 首次调用：NoClassDefFoundError: mxat/app/Target$Anonymous$<hash>
+```
+
+名字是稳定的、字节也已登记，但闸永远看到 `loaded=[]`、永不拒绝，连基线候选都跑不起来。
+**这是测试基础设施边界，不是产品缺陷**：R2 的覆盖需要平台等价 define（Fabric/Forge 真机），列为缺口；
+载体不得自己写一段"替平台 define"的钩子——那会让"产品行为"与"载体替身"再也分不开。
+
+**R3 首轮实测：字段级结构变化被产品**容忍**，不构成拒绝**。两次候选都被接受（`redefineDynamic=true`）：
+
+| 候选 | 期望 | 实测 |
+|:--|:--|:--|
+| 删除具名字段 `count` | `REMOVED_FIELD` 拒绝 | 接受；`[MIXIN-ALIGN] retained 1 tombstone field(s) for baseline field(s) removed by the re-weave ([countI])`，`[LAYOUT-READERS] dangling=0` |
+| 同名字段改类型 `int`→`long` | `CHANGED_FIELD_TYPE` 拒绝 | 接受；同上（`[countJ]`） |
+
+即：`alignMixinGeneratedMembers` 把被删/被改的基线字段留成**墓碑字段**，实例布局保持不变，于是布局门无需拒绝。
+这条对"拒绝入口选谁"很关键——**字段形态不是 R3 的可触发面**。下一步要试的是"删除仍被批次外读者引用的
+**方法**"（`LAYOUT-READERS` 的 `dangling` 计数正是这个判据）或枚举常量顺序，二者都还没实测。
+
+**R3 第二轮实测：删方法 + 真批次外读者，门也没拒**。两轮尝试都实测了：
+
+| 轮 | 候选 | 期望 | 实测 |
+|:--|:--|:--|:--|
+| 1 | 删除 `tag()`，探针**反射**调用 | 拒 | 接受；`dangling=0`（反射不产生 `Methodref`，扫描看不到读者） |
+| 2 | 删除 `tag()`，探针**直接调用**（编译期 `invokevirtual`） | 拒 | 仍接受；`[LAYOUT-READERS] scanned 1 class(es) … dangling=0`，而宿主重定义后探针**当场抛 `NoSuchMethodError`** |
+
+即：读者扫描的**作用域没有覆盖载体的类**（只扫了 1 个类），于是"批次外读者确实存在且真的会在运行期炸"这条
+事实，没有进入 `dangling` 判据。这不是载体构造失败，是**可观测的产品行为**——按本批纪律只记录、不改生产代码。
+
+**结论（第二批）**：本环境里 Mixin 拒绝**无法构造**——
+- R2：合成内部类的 `defineClass` 是平台的活，裸 JVM 无物可做（`loaded=[]` → 永不拒绝 → `NoClassDefFoundError`）；
+- R3 字段形态：被 `alignMixinGeneratedMembers` 的墓碑字段吸收（布局不变，门无需拒绝）；
+- R3 方法形态 + 真批次外读者：读者扫描作用域不含载体类，`dangling=0`，门放行，随后运行期 `NoSuchMethodError`。
+
+因此第二批的三组对照只能到"合法基线 + 恢复轮"（两者都实测绿），"仅拒绝/拒绝后恢复"两行保持
+`INCONCLUSIVE`，`--strict` 保持非零。要覆盖 R2/R3，需要**平台等价环境**（Fabric/Forge 真机负责 define 合成类、
+且读者扫描能看见真实宿主读者），或先修读者扫描的作用域——后者属于产品侧问题，需另开最小修复 PR。
+
+
+## 2.2 止损结论（第二批收口）
+
+两轮上限用完，**本环境无法构造 Mixin 拒绝**——这是本批的有效结论，不再拓宽触发面。三条路径读数：
+
+| 路径 | 候选 | 期望 | 实测读数 |
+|:--|:--|:--|:--|
+| R2 合成类闸 | 混入匿名内部类的 mixin | 闸拒绝 | `field table vs loaded: loaded=[] fresh=[val$cir; this$0;]` → `pre-generated 1 synthetic inner class(es)` → `NoClassDefFoundError: mxat/app/Target$Anonymous$<hash>` |
+| R3 字段 | 删字段 / 改字段类型 | `REMOVED_FIELD` / `CHANGED_FIELD_TYPE` | 接受；`[MIXIN-ALIGN] retained 1 tombstone field(s) … ([countI]/[countJ])`、`dangling=0` |
+| R3 方法 | 删除载体真调的 `tag()`（直接 `invokevirtual`） | 拒绝 | 接受；`[LAYOUT-READERS] scanned 1 class(es) … dangling=0`，随后载体抛 `NoSuchMethodError` |
+
+登记为风险 41（覆盖面边界）与风险 42（`LAYOUT-READERS` 扫描范围，已观测未定位）。第二批的可交付部分是
+**合法基线 + 捕获列表生命周期**（同会话、`bootCount=1`），拒绝两行保持 `INCONCLUSIVE`。
+
 ## 3. 拒绝前后的状态转移表
 
 以 R2 的一轮为例（目标 `T`，合成类 `S`，捕获列表 X → 被拒；随后改为 Y）：

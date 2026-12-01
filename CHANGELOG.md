@@ -34,6 +34,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **MX-INV-3 载体：同会话捕获列表与恢复能力**：`tests/adversarial/mixin-capture` 在**同一 JVM、同一 Mixin 会话**里
+  驱动生产链（真 agent + `MixinHotswapPlugin.onAgentInit` 注册生产重织入桥 + `MixinHotSwap.handleIfMixin` 捕获入口 +
+  `redefineDynamic`），Oracle 是宿主自己写的 trace，捕获列表只作辅助证据。实测：同一份字节不再重复 redefine、
+  一个真变了的候选恰好一次 redefine、`bootCount=1` 证明没有偷偷新建会话。变异 M1（队列不排空）与 M3（重复追加）
+  被击杀；M2（禁用同字节短路）**存活**——去重实际在更底层的字节比较处发生，上层断言不承载因果，已如实记录。
+  两条登记：`docs/status.md` 风险 41（裸 JVM 构造不出 Mixin 拒绝面——R2 合成类需平台等价 define、R3 字段路径被
+  `[MIXIN-ALIGN]` 墓碑吸收；覆盖面边界，非产品缺陷）与风险 42（`[LAYOUT-READERS] scanned 1 class(es) … dangling=0`
+  而载体确有 `invokevirtual` 读者、重定义后当场 `NoSuchMethodError`；已观测、未定位、本批不修）。
+  `plan.tsv` 的 `MX-INV-3` 由 `MISSING` 改判 `PARTIAL`。读数见
+  [`docs/adversarial/11-mx-inv3-capture-carrier.md`](docs/adversarial/11-mx-inv3-capture-carrier.md)。
+
 - **两台拓扑对抗载体落地（100 类大规模重排 / 同形 N 对 N 歧义）**：`tests/adversarial/anon-bulk` 用真实 javac 在运行期
   生成 100 个结构相同的匿名类，按固定种子重排声明顺序、并按需改子集方法体 / 前插 / 删除，再走真实的
   `AnonClassAligner` + `Instrumentation.redefineClasses`；终局断言是**逐个旧存活实例调用自己的业务方法报回自己身份**

@@ -34,11 +34,11 @@
 **证据校验机制**：`plan.tsv` 每行的 `evidence` 列是 `PATH#Symbol`（`;` 分隔）。`check.sh` 逐行验证
 ① 状态∈五枚举；② 每个 PATH 在仓库内真实存在；③ `EXISTING` 行至少一个 Symbol，且该 Symbol 以
 `方法名(` 或整词形式出现在该载体里（防止截断名/凭空名蒙混）；④ 数据行数 = 表头 `# COUNT 74`。
-**本表通过**：`PLAN AUDIT OK`，实测 `rows=74 declared=74`、`EXISTING=25 MISSING=14 NEEDS_REAL_JBR=2 PARTIAL=33 UNVERIFIED=0`（读数原样取自 `bash tests/adversarial/plan-audit/check.sh` 的输出，不手算；换版本重跑后同步改这一行）。
+**本表通过**：`PLAN AUDIT OK`，实测 `rows=74 declared=74`、`EXISTING=25 MISSING=13 NEEDS_REAL_JBR=2 PARTIAL=34 UNVERIFIED=0`（读数原样取自 `bash tests/adversarial/plan-audit/check.sh` 的输出，不手算；换版本重跑后同步改这一行）。
 
 ## 2. 七方向大表（74 行）
 
-计数：`EXISTING=25`、`PARTIAL=33`、`MISSING=14`、`NEEDS_REAL_JBR=2`、`UNVERIFIED=0`（合计 74 行，与 `plan.tsv` 的 `# COUNT 74` 同口径；数字取自 `check.sh` 的实测输出，不手算）。
+计数：`EXISTING=25`、`PARTIAL=34`、`MISSING=13`、`NEEDS_REAL_JBR=2`、`UNVERIFIED=0`（合计 74 行，与 `plan.tsv` 的 `# COUNT 74` 同口径；数字取自 `check.sh` 的实测输出，不手算）。
 
 > `env` 列：`stock`＝标准 HotSpot 即可；`JBR`＝需要增强重定义运行时；`real`＝需要真实游戏/服务端。
 > 一行同时有 stock 与 JBR 证据时以缺口所需环境为准。
@@ -90,7 +90,7 @@
 | MX-X10 | Mixin 与 ClassInfo/模板三者一致性（端到端） | **PARTIAL** | `ClassInfoMemberSyncTest.java#newFieldIsAddedToTheStaleClassInfo`<br>`ForgeClassInfoSyncTest.java#syncRunsBeforeReloadSoNewMembersAreVisibleToTheConformCheck` | 模板→ClassInfo 同步有断言；ClassInfo→最终字节码这一段只靠 mixinProbe 端到端，单测层无 | JBR |
 | MX-INV-1 | 不变量：注入模板 = ClassInfo = 最终字节码 | **PARTIAL** | `ClassInfoMemberSyncTest.java#addedMembersAreRolledBackWhenReloadIsRejected`<br>`MixinMemberAlignTest.java#methodOrderMatchesBaselineAndNewMembersGoLast` | 两两一致有断言，三者同轮全等的断言缺失（需端到端字节码比对） | JBR |
 | MX-INV-2 | 不变量：合成匿名类不安全时宿主不得单独提交 | **EXISTING** | `MixinHotSwapWiringTest.java#aRejectedSyntheticClassAlsoStopsTheHostTargetRedefine`<br>`BytecodeGateTransactionTest.java#rejectedAnonymousClassKeepsItsWholeGroupOutOfTheCommit` | 两条独立用例各断言一次（合成类被拒→宿主不提交；匿名类被拒→整族不提交） | JBR |
-| MX-INV-3 | 不变量：拒绝后同会话可正确恢复捕获列表 | **MISSING** | — | 无“拒绝→同会话再热更→捕获列表正确”的序列夹具。最小夹具：一次被拒的捕获变更后，重新提交正确版本，断言旧槽位仍绑旧体、新槽位绑新体 | JBR |
+| MX-INV-3 | 不变量：拒绝后同会话可正确恢复捕获列表 | **PARTIAL** | `tests/adversarial/mixin-capture` | 载体在同一 JVM/同一会话驱动生产捕获入口（合法基线与捕获列表生命周期实测绿：同字节不重复 redefine、新候选恰好一次 redefine、`bootCount=1`）；**拒绝这一半未覆盖**——裸 JVM 构造不出 Mixin 拒绝面（R2 需平台等价 define；R3 字段路径被墓碑吸收；R3 方法路径 `LAYOUT-READERS dangling=0` 后运行期 `NoSuchMethodError`），见 `docs/status.md` 风险 41/42 | JBR |
 | PH-X01 | 父类加字段 + 子类旧 VarHandle | **PARTIAL** | `SuperclassDriftGateTest.java#testDeepInheritanceDrift`<br>`01-offset-and-reflection-cache.md` | 深继承漂移的持有者判据有断言；子类持有的旧 VarHandle 在父类加字段后是否失效，无运行期终局 | JBR |
 | PH-X02 | 父类删字段、子类仍读 | **EXISTING** | `RemovedMemberReadersTest.java#readerThroughSubclassOwnerIsFound`<br>`RemovedMemberReadersTest.java#crossBranchInheritanceStillReachesTheDeletedImplementation` | 批次外读者按 owner 向上分派查找，父类删字段的读者能被找到并拒绝 | stock |
 | PH-X03 | 父子同名字段（遮蔽） | **PARTIAL** | `RemovedMemberReadersTest.java#hidingSubclassFieldIsNotAReader`<br>`RemovedMemberReadersTest.java#staticFieldAbsorbedBySuperclassIsABenignFallback` | 遮蔽不算读者、静态字段被父类接住属良性回退，有断言；热更后写遮蔽字段的槽位归属无运行期终局（docs/runtime/05） | JBR |

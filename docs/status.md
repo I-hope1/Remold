@@ -9,7 +9,7 @@
 |:---|:---|
 | **基准提交 (Baseline Commit)** | `v0.2.8` tag `f18851e`（annotated → commit `43fc583`，`main` @ `43fc583`）；上一发布 `v0.2.7` tag `0852506`，其代码基线 `db65bf0`；再上一发布 `v0.2.6` tag `2159d21`。v0.2.8 内容：前线 P0 安全门收口（枚举顺序门被 Mixin 对齐器抢跑、枚举常量集合变更假成功、读者扫描被无关常量池污染、`@RemoldReinit` 契约）、运行期日志英文化 + `verifyLogLanguage`、gradle-plugin agent 版本对账 + `cleanRemoldCache`、孤儿 lambda 保留旧体、`redefineDynamic` 接入两阶段、Linux aarch64 原生库、发版坐标自检大小写敏感（逐项见 [`releases/v0.2.8.md`](releases/v0.2.8.md)） |
 | **发布说明** | `v0.2.8` **已发布 2026-11-12**：[GitHub release](https://github.com/I-hope1/Remold/releases/tag/v0.2.8)（正文 [`releases/v0.2.8.md`](releases/v0.2.8.md)；JitPack 与 Gradle Plugin Portal 均已验证可解析）；上一发布 [`releases/v0.2.7`](https://github.com/I-hope1/Remold/releases/tag/v0.2.7)（历史档见 `releases/`） |
-| **最后更新时间** | 2026-12-01（风险 39 登记探针新鲜度改为取证 JVM 实际加载的产物（jar 或目录）、以规范文本比对绕开 shadowJar 的 ASM relocation，并登记残余面：规范文本不含指令流，纯方法体改动不可见，详见 `docs/status.md` 风险 39 与 `docs/adversarial/08-af-x01-agent-freshness.md`）；此前 2026-11-30（风险 35 登记 Stage C 注入槽位的残余可写面与威胁模型判定（`docs/testing/02-stage-c-seam-threat-model.md`），并把"发行 JAR 完全不存在注入槽位"这类表述明确列为禁止；`docs/testing/ci-merge-gate.md` 定义 core/** 合并门禁判据 C7；`docs/testing/EXTREME-ADVERSARIAL-PLAN.md` 与 `plan-audit/plan.tsv` 补登 IF-X11（`PENDING` 弱键生命周期，MISSING，73 行））；此前 2026-11-28（风险 34 收窄为 fail-closed：非 enhanced 时既有 `static final` 字段改写逐字段拒绝并点名 `-XX:+AllowEnhancedClassRedefinition`（`bda6409` 的独立合入）；JBR 21.0.8 与 25.0.4.1 的 gate-off/on 均实测）；此前 2026-11-25（UI 元素源码视图 `UiSource` 调试入口，见 §6）；此前 2026-11-22（Kotlin 热更硬化战役 `battle-20261122151645-4c73`：宿主名后缀匿名类族改为整族 fail-closed 并修掉注入路径空键 NPE（新风险 32）；`@JvmField` / 静态字段初值不回填按设计边界登记（新风险 33）；此前 2026-11-21（v0.2.9 硬化线合入（PR #56）：redefine 入口合法性门禁（魔数/常量池/`major`/类名/ASM 全结构）与仓库级裸调用点守卫、`pending` 与 `loadedClassesMap` 按 `(scope, name)` 隔离、`sourceBytecodeCache` 按轮次 staged/commit；§5 拆为 5.1 活跃待修债务 / 5.2 已接受物理边界，风险 13/15/16 由「待修」改为「已落地 + 残余面」；`V3 S41` 登记为风险 31。此前 2026-11-21（发布链补齐 `plugin-mc-toast`：`release.yml` 与 `ci.yml` 的插件打包循环此前只含 `arc mixin forge fabric`，而 `RemoldConfigResolver` 已对 Fabric/Forge 默认自动加 `mc-toast`，导致下一版 release assets 缺该插件、仓库外用户落到 JitPack 兜底；同时把 `plugin-mc-toast` 登记进状态表与代码地图、清掉模板行里已被删除的 `com/example/client/*` 与 `HotSwapToastModelTest` 描述）。此前 2026-11-14（完成 **G0** 发布合规与真配置缓存改造 + `remold.attach(...)`：`gradle-plugin` 的 `com.gradle.plugin-publish` 升至 `2.2.1` 并声明 `compatibility { features { configurationCache = true } }`，重构 `RemoldPlugin` / 新增 `GenerateIdeaRunConfigTask`、`GenerateRemoldScriptTask`、`StartRemoldTask` 及延后本地同步，修复 `agentJar` 相对路径与构建输出目录配置期 `exists()` 失效，新增 `remold.attach(...)` 支持既有 `JavaExec` / `Test` / `TaskProvider` / 运行器注入；`validatePlugins` 与 TestKit `--configuration-cache` 全绿，§7 升为 `✅`，原 `§0.12`（现归档于 [`releases/historical-rounds-archive.md`](releases/historical-rounds-archive.md)）错链统一改指 [`releases/v0.2.8.md`](releases/v0.2.8.md)；此前 2026-11-13 为路线图重排：§4.1 合并"失效形态"排序、新增 §4.1.2 范围冻结与 §4.1.3 停车清单、§4.2 优先级重排、§7 门户口径纠偏、§5 风险 13/15/16/20 定级） |
+| **最后更新时间** | 2026-12-01（风险 41 登记"裸 JVM 构造不出 Mixin 拒绝面"的覆盖面边界与三条路径读数；风险 42 登记 `LAYOUT-READERS` 读者扫描看不到批次外已加载类这一已观测事实（未定位，另开 PR）；MX-INV-3 载体读数见 `docs/adversarial/11-mx-inv3-capture-carrier.md`）；此前 2026-12-01（风险 39 登记探针新鲜度改为取证 JVM 实际加载的产物（jar 或目录）、以规范文本比对绕开 shadowJar 的 ASM relocation，并登记残余面：规范文本不含指令流，纯方法体改动不可见，详见 `docs/status.md` 风险 39 与 `docs/adversarial/08-af-x01-agent-freshness.md`）；此前 2026-11-30（风险 35 登记 Stage C 注入槽位的残余可写面与威胁模型判定（`docs/testing/02-stage-c-seam-threat-model.md`），并把"发行 JAR 完全不存在注入槽位"这类表述明确列为禁止；`docs/testing/ci-merge-gate.md` 定义 core/** 合并门禁判据 C7；`docs/testing/EXTREME-ADVERSARIAL-PLAN.md` 与 `plan-audit/plan.tsv` 补登 IF-X11（`PENDING` 弱键生命周期，MISSING，73 行））；此前 2026-11-28（风险 34 收窄为 fail-closed：非 enhanced 时既有 `static final` 字段改写逐字段拒绝并点名 `-XX:+AllowEnhancedClassRedefinition`（`bda6409` 的独立合入）；JBR 21.0.8 与 25.0.4.1 的 gate-off/on 均实测）；此前 2026-11-25（UI 元素源码视图 `UiSource` 调试入口，见 §6）；此前 2026-11-22（Kotlin 热更硬化战役 `battle-20261122151645-4c73`：宿主名后缀匿名类族改为整族 fail-closed 并修掉注入路径空键 NPE（新风险 32）；`@JvmField` / 静态字段初值不回填按设计边界登记（新风险 33）；此前 2026-11-21（v0.2.9 硬化线合入（PR #56）：redefine 入口合法性门禁（魔数/常量池/`major`/类名/ASM 全结构）与仓库级裸调用点守卫、`pending` 与 `loadedClassesMap` 按 `(scope, name)` 隔离、`sourceBytecodeCache` 按轮次 staged/commit；§5 拆为 5.1 活跃待修债务 / 5.2 已接受物理边界，风险 13/15/16 由「待修」改为「已落地 + 残余面」；`V3 S41` 登记为风险 31。此前 2026-11-21（发布链补齐 `plugin-mc-toast`：`release.yml` 与 `ci.yml` 的插件打包循环此前只含 `arc mixin forge fabric`，而 `RemoldConfigResolver` 已对 Fabric/Forge 默认自动加 `mc-toast`，导致下一版 release assets 缺该插件、仓库外用户落到 JitPack 兜底；同时把 `plugin-mc-toast` 登记进状态表与代码地图、清掉模板行里已被删除的 `com/example/client/*` 与 `HotSwapToastModelTest` 描述）。此前 2026-11-14（完成 **G0** 发布合规与真配置缓存改造 + `remold.attach(...)`：`gradle-plugin` 的 `com.gradle.plugin-publish` 升至 `2.2.1` 并声明 `compatibility { features { configurationCache = true } }`，重构 `RemoldPlugin` / 新增 `GenerateIdeaRunConfigTask`、`GenerateRemoldScriptTask`、`StartRemoldTask` 及延后本地同步，修复 `agentJar` 相对路径与构建输出目录配置期 `exists()` 失效，新增 `remold.attach(...)` 支持既有 `JavaExec` / `Test` / `TaskProvider` / 运行器注入；`validatePlugins` 与 TestKit `--configuration-cache` 全绿，§7 升为 `✅`，原 `§0.12`（现归档于 [`releases/historical-rounds-archive.md`](releases/historical-rounds-archive.md)）错链统一改指 [`releases/v0.2.8.md`](releases/v0.2.8.md)；此前 2026-11-13 为路线图重排：§4.1 合并"失效形态"排序、新增 §4.1.2 范围冻结与 §4.1.3 停车清单、§4.2 优先级重排、§7 门户口径纠偏、§5 风险 13/15/16/20 定级） |
 | **审计负责人 / 角色** | HotSwap 架构守卫小组 & 自动化回归验证套件 |
 | **更新触发条件** | 任何合入包含特性落地、架构偏离、安全门调整、测试基线变更或发现已知缺陷/残余风险的 PR/commit 时，必须同步原子化更新本文件。提交时由作者/维护者更新基准哈希。 |
 | **管辖范围与边界声明** | 本状态表权威管辖：<br>1. **匿名类拓扑对齐与安全门 (Anonymous Class Alignment & Safety Gates)**（[`docs/topology/`](topology/)）<br>2. **存量初始化修复器 (InitFix / Legacy Instance & Static Reinitialization)**（[`docs/initfix/`](initfix/)）<br>3. **物理内存偏移稳定性与第三方缓存驱逐 (Physical Memory Offset Stability & Reflection Cache Eviction)**（[`docs/offset/`](offset/)）<br>*边界与后续治理声明*：同属字节码重映射体系的 `LambdaAligner`（Lambda 表达式对齐器）以及 Mindustry UI 胶水层（`CellPropertyRef` / 动态参数表达式指纹），其实现状态当前由各自单元测试覆盖（`CellHelperTest` 35 个用例持续全绿、`LambdaAlignerTest` 等）；它们的详细状态审计矩阵尚未并入本总表，计划在下一轮治理中统一建立验收标准并纳入。 |
@@ -947,6 +947,37 @@
   侧补丁流水线，热更是直接 `reweave` + `reload` + `redefineClasses`。
 - **关联设计规范**：[`docs/mixin/`](mixin/)、[`../tests/adversarial/mixin-at/README.md`](../tests/adversarial/mixin-at/README.md)
   （shim 成员清单与三个静默陷阱）、[`09-mx-x02-at-injection.md`](adversarial/09-mx-x02-at-injection.md)。
+- **关联架构决策**：无。
+
+### 风险 41：裸 JVM 里构造不出 Mixin 拒绝面（测试基础设施边界，非产品缺陷）
+
+- **风险描述**：`docs/adversarial/10-mx-inv3-capture-contract.md` §2 选定的两类拒绝入口在离线环境都触发不了，
+  于是"拒绝后同会话恢复"这一半无法被载体覆盖。三条路径逐条实测：
+  - **R2（合成类闸）**：闸比较"已加载的合成内部类 vs 本轮新生成字节"，而合成类的 `defineClass` 是**平台**的活。
+    裸 JVM 里 `loaded=[]`、`pre-generated 1 synthetic inner class(es)`、随后宿主首次调用
+    `NoClassDefFoundError: mxat/app/Target$Anonymous$<hash>` —— 闸永不拒绝，连基线候选都跑不起来。
+  - **R3 字段形态**：删字段 / 改字段类型都被**接受**，`[MIXIN-ALIGN] retained 1 tombstone field(s) …` 把旧字段留成
+    墓碑，实例布局不变，布局门无需拒绝。
+  - **R3 方法形态 + 真批次外读者**：见风险 42（门放行，随后运行期 `NoSuchMethodError`）。
+- **性质**：**覆盖面边界，不是产品缺陷**。载体不得自己写"替平台 define"的钩子——那会让产品行为与载体替身分不开。
+- **影响**：MX-INV-3 的"拒绝后恢复"只能到"合法基线 + 恢复轮"（两者实测绿）；拒绝两行保持 `INCONCLUSIVE`，
+  `--strict` 保持非零。`tests/adversarial/plan-audit/plan.tsv` 的 `MX-INV-3` 因此判 `PARTIAL`。
+- **关联实测**：`docs/adversarial/11-mx-inv3-capture-carrier.md`。
+- **关联架构决策**：无。
+
+### 风险 42：`LAYOUT-READERS` 的读者扫描看不到批次外已加载类（已观测，未定位）
+
+- **已观测事实**（`tests/adversarial/mixin-capture`，JBR 21，载体 `capture-lifecycle`/`reject-then-legal` 行）：
+  载体类里存在一个**真实的 `invokevirtual` 读者**（探针直接调用宿主的 `tag()`），删除该方法后 `redefineDynamic`
+  仍返回 `true`，日志为 `[LAYOUT-READERS] scanned 1 class(es) for removed members of 1 class(es) … dangling=0`，
+  而重定义后载体当场抛 `NoSuchMethodError`（读数 `trace.afterReject = v2 | <method removed: NoSuchMethodError> | …`）。
+  对照：改用**反射**调用时同样 `dangling=0`，但那次不构成证据——反射不产生 `Methodref`。
+- **未验证的推断**（**未定位，不下结论**）：可能与扫描范围口径有关（只扫批次内/被跟踪的类），也可能是设计如此
+  （批次外读者本就不在该门承诺内）。两种可能都没有被验证。
+- **与 `AGENTS.md` §1 的关系**：规范写的是"批次外扫当前字节码"，与 `scanned 1 class(es)` 的读数**看起来**不一致；
+  是否真不一致取决于"批次外"在该门的定义，本次没有查清。
+- **处置**：**不在本批修**。需要独立的排查 + 最小修复 PR（先确认扫描范围口径，再决定是扩范围还是改规范表述）。
+- **关联实测**：`docs/adversarial/11-mx-inv3-capture-carrier.md`。
 - **关联架构决策**：无。
 
 ## 6. 框架集成插件与资源热更新 (Framework Plugins & Asset Hot-Reload)

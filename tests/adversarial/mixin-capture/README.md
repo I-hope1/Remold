@@ -1,6 +1,7 @@
 # MX-INV-3 / second batch — same-session recovery after a refused round
 
 ```bash
+bash tests/adversarial/mixin-capture/expect.sh      # what this carrier is supposed to look like here (merge gate)
 bash tests/adversarial/mixin-capture/run.sh --strict
 bash tests/adversarial/mixin-capture/run.sh --list-modes
 bash tests/adversarial/mixin-capture/run.sh --only reject-then-legal
@@ -28,6 +29,17 @@ counter are read reflectively and reported as **auxiliary** evidence only — th
 `run.sh` refuses to judge on a stale tree: the agent jar must be newer than every file under `core/src`, and
 `plugin-mixin`/`tests` build output newer than their own sources. Otherwise the run exits `3` (INCONCLUSIVE) instead of
 reporting a verdict — the AF-X01 lesson (a verdict computed from last round's bytes is not a verdict).
+
+## `expect.sh` — the known state, encoded
+
+`run.sh --strict` exits non-zero on purpose in this environment, so it cannot be a merge gate by itself. `expect.sh`
+asserts the state that is correct *today* and exits 0 only then: carrier exit non-zero (and not 3, i.e. the artefacts
+were actually fresh), exactly the three refusal rows RED, `capture-lifecycle` GREEN, and the freshness line present.
+It is two-sided on purpose — the day a real host can produce a refusal those rows turn GREEN and `expect.sh` fails,
+which forces a re-read instead of letting a stale "known red" rot.
+
+This carrier is **not wired into CI**: the adversarial job runs a fixed list (reject / soak / concurrency /
+runtime-matrix) and does not scan the directory. It stays known-red until the environment gap (risks 41/42) closes.
 
 ## Carrier commands must not let a trailing `echo`/pipe decide the exit code
 

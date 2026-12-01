@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+- **Fixed**：同一宿主类连续两轮注册补丁且中间没有消费旧补丁时，被替代的 `PendingPatch` 里尚未写入的字段会被
+  静默丢弃——它们已经存在于类结构中、不会再出现在后续 Diff 里，也不在 `FieldLedger` 里，于是永久遗忘
+  （同族三条终止路径 TTL 清扫 / `afterRedefineFailed` / `discardPending` 都记账，只有替换路径漏）。
+  根因是 `InitFix.transformNow` 开头直接 `PENDING.remove(host)`。现在先走 `supersedePending`：`PENDING` 锁内摘除、
+  锁外按 `replay()` 过滤后用 `ledgerPutIfAbsent` 建欠账（不覆盖更具体原因、不持 `PENDING` 拿 `LEDGER`）。
+  回归：`tests/adversarial/pending-lifecycle` 的 `re-registration` 由声明 red 转绿 + 5 条 `supersede-*`；
+  变异（revert 实现）使 `run.sh --strict` 变红。详见 `docs/status.md` 风险 38。
 
 ### Added
 

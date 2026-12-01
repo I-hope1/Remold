@@ -52,6 +52,35 @@
   正好就是战役要验证的「拒绝 → 后续合法请求 → 恢复」；
 - 它**不污染 VM**，满足 K1（不重启 JVM）；R4/R5 天然不可恢复，拿它们测"恢复能力"只会证明"必须重启"。
 
+## 2.1 改判：第二批从 R2 换到 R3（历史保留，改判原因如下）
+
+第二批按 §2 选定的 R2 搭载体时，实测到 R2 在离线环境**不可达**，因此改选 R3。原 §2 的选型理由保留在上面，
+不删除历史。
+
+**R2 为什么不可达（实测）**：合成类闸比较的是"已加载的合成内部类 vs 本轮新生成的字节"，而**合成内部类的
+`defineClass` 是平台的活**——裸 JVM 里没有任何东西做它：
+
+```
+[Mixin] synthetic inner class mxat.app.Target$Anonymous$<hash> field table vs loaded: loaded=[] fresh=[val$cir; this$0;]
+[Mixin] pre-generated 1 synthetic inner class(es) for mxat.app.Target before the InitFix metadata scan
+→ 首次调用：NoClassDefFoundError: mxat/app/Target$Anonymous$<hash>
+```
+
+名字是稳定的、字节也已登记，但闸永远看到 `loaded=[]`、永不拒绝，连基线候选都跑不起来。
+**这是测试基础设施边界，不是产品缺陷**：R2 的覆盖需要平台等价 define（Fabric/Forge 真机），列为缺口；
+载体不得自己写一段"替平台 define"的钩子——那会让"产品行为"与"载体替身"再也分不开。
+
+**R3 首轮实测：字段级结构变化被产品**容忍**，不构成拒绝**。两次候选都被接受（`redefineDynamic=true`）：
+
+| 候选 | 期望 | 实测 |
+|:--|:--|:--|
+| 删除具名字段 `count` | `REMOVED_FIELD` 拒绝 | 接受；`[MIXIN-ALIGN] retained 1 tombstone field(s) for baseline field(s) removed by the re-weave ([countI])`，`[LAYOUT-READERS] dangling=0` |
+| 同名字段改类型 `int`→`long` | `CHANGED_FIELD_TYPE` 拒绝 | 接受；同上（`[countJ]`） |
+
+即：`alignMixinGeneratedMembers` 把被删/被改的基线字段留成**墓碑字段**，实例布局保持不变，于是布局门无需拒绝。
+这条对"拒绝入口选谁"很关键——**字段形态不是 R3 的可触发面**。下一步要试的是"删除仍被批次外读者引用的
+**方法**"（`LAYOUT-READERS` 的 `dangling` 计数正是这个判据）或枚举常量顺序，二者都还没实测。
+
 ## 3. 拒绝前后的状态转移表
 
 以 R2 的一轮为例（目标 `T`，合成类 `S`，捕获列表 X → 被拒；随后改为 Y）：

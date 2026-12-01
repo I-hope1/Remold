@@ -80,12 +80,17 @@ printf 'mxat.TestMixinService\n' > "$B/probe/META-INF/services/org.spongepowered
 printf 'mxat.TestGlobalPropertyService\n' > "$B/probe/META-INF/services/org.spongepowered.asm.service.IGlobalPropertyService"
 
 # ---- candidates (a = baseline, reject = field-table change, c = same shape, new body) and their host
-for v in a reject c; do
+# the mixin compiles against the host, so the host candidates go first
+for v in v1 reject c; do
   rm -rf "$B/fx/$v"; mkdir -p "$B/fx/$v"
   "$JBR/bin/javac" -proc:none -nowarn --release 13 -d "$B/fx/$v" -cp "$CP" $(find "src/fixture/$v" -name '*.java') \
     2>"$OUT/logs/fixture-$v.log" || {
     echo "INV3B-INCONCLUSIVE: fixture $v does not compile" >&2; exit 3; }
 done
+rm -rf "$B/fx/mixin"; mkdir -p "$B/fx/mixin"
+"$JBR/bin/javac" -proc:none -nowarn --release 13 -d "$B/fx/mixin" -cp "$CP:$B/fx/v1" \
+  $(find "src/fixture/mixin" -name '*.java') 2>"$OUT/logs/fixture-mixin.log" || {
+  echo "INV3B-INCONCLUSIVE: the mixin fixture does not compile" >&2; exit 3; }
 cat > "$B/res-base/mxat.mixins.json" <<'JSON'
 {
   "required": true,
@@ -115,8 +120,8 @@ worst=0
 for mode in $MODES; do
   row="$B/rows/$mode"
   rm -rf "$row"; mkdir -p "$row/mxat/app" "$row/mxat/mixin"
-  cp "$B/fx/a/mxat/app/Target.class" "$row/mxat/app/"
-  cp "$B/fx/a/mxat/mixin/TargetMixin.class" "$row/mxat/mixin/"
+  cp "$B/fx/v1/mxat/app/Target.class" "$row/mxat/app/"
+  cp "$B/fx/mixin/mxat/mixin/"*.class "$row/mxat/mixin/"
   cp "$B/res-base/mxat.mixins.json" "$row/"
   log="$OUT/logs/$mode.log"
   timeout 240 "$JBR/bin/java" "${JVM_ARGS[@]}" -Dmxat.resources="$row" -cp "$row:$B/probe:$CP" \

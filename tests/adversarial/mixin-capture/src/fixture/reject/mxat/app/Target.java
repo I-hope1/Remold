@@ -1,14 +1,15 @@
 package mxat.app;
 
 /**
- * The woven host. It lives outside the mixin package because Mixin refuses to transform a class that sits in a
- * declared mixin package. Its own trace is the only oracle this carrier trusts: the target writes its own
- * {@code enter}/{@code body}/{@code exit} and the handler only appends a marker, so a marker that appears can only
- * come from code that Mixin actually injected into this class.
+ * Refused candidate: the field keeps its name but changes its type. The layout gate refuses that outright - a live
+ * instance still holds the old value in the old type, so reading it as the new type would be garbage. Nothing about
+ * the mixin changes, so this round is purely about the host's own structural change.
  */
 public class Target {
 
 	public static final StringBuilder TRACE = new StringBuilder();
+
+	public long count = 7L;
 
 	public String run() {
 		TRACE.append("enter;");
@@ -19,7 +20,11 @@ public class Target {
 
 	String body() {
 		TRACE.append("body;");
-		return "v1";
+		return "v2";
+	}
+
+	public long count() {
+		return count;
 	}
 
 	public static String trace() {

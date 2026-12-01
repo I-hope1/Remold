@@ -149,73 +149,60 @@ public final class MixinCaptureProbe {
 	static String runRow() throws Throwable {
 		if (!boot()) return "INCONCLUSIVE";
 		String sessionBefore = sessionId();
-
-		// ---- group 1: the host is loaded first (plain source bytes: nothing in a bare JVM weaves it at load), then
-		// the baseline candidate is captured, which is what the production hot-swap does for a class that is already
-		// loaded. The trace before the capture is the "old behaviour" the later rounds have to move away from.
 		Class<?> target = Class.forName(TARGET, true, MixinCaptureProbe.class.getClassLoader());
 		out("trace.loaded", observe(target));
-		String acceptedA = capture("a");
-		out("capture.a.accepted", acceptedA);
-		check("true".equals(acceptedA), "the baseline candidate was handed to the production capture entry");
-		String baseTrace = awaitBehaviour(target, "anon-a", 20000L);
+
+		// ---- group 1: a legal mixin capture in this session (proves the capture path itself works)
+		String accepted = capture("mixin");
+		out("capture.mixin.accepted", accepted);
+		check("true".equals(accepted), "the mixin was handed to the production capture entry");
+		String baseTrace = awaitBehaviour(target, "handler@RETURN", 20000L);
 		out("trace.legal", baseTrace);
-		check(baseTrace.contains("handler@RETURN[anon-a!]"),
-			"the baseline candidate's handler runs on the loaded host and its anonymous class produced its tag ("
-				+ baseTrace + ")");
-		if (!baseTrace.contains("anon-a")) return failures == 0 ? "GREEN" : "RED";
+		check(baseTrace.contains("handler@RETURN;"),
+			"the captured mixin is woven into the loaded host (" + baseTrace + ")");
+		if (!baseTrace.contains("handler@RETURN;")) return failures == 0 ? "GREEN" : "RED";
 
-		if (!"legal-baseline".equals(MODE)) {
-			// ---- group 2: a genuinely different candidate the synthetic-class gate must refuse
-			int beforeReject = redefinitions();
-			long gatesBefore = gateRejected();
-			String acceptedReject = capture("reject");
-			out("reject.mixinAccepted", acceptedReject);
-			check("true".equals(acceptedReject),
-				"the refused candidate was really handed to the production capture entry (not silently ignored)");
-			awaitSettled();
-			int afterReject = redefinitions();
-			long gatesAfter = gateRejected();
-			out("reject.redefinitionsBefore", beforeReject);
-			out("reject.redefinitionsAfter", afterReject);
-			out("reject.gateRejectedDelta", gatesAfter - gatesBefore);
-			check(afterReject == beforeReject,
-				"the refused round performed zero redefinitions (" + beforeReject + " -> " + afterReject + ")");
-			check(gatesAfter > gatesBefore, "the synthetic-class gate really rejected a candidate (delta="
-				+ (gatesAfter - gatesBefore) + "), so the round was refused, not ignored");
-			check(blocked(TARGET), "the host is marked BLOCKED after the refusal (nothing was half-applied)");
-			check(pending().isEmpty() && pendingInner().isEmpty(),
-				"the capture list is empty after the refused round (take-and-clear, no silent retry): "
-					+ pending() + pendingInner());
-			String rejectedTrace = observe(target);
-			out("trace.afterReject", rejectedTrace);
-			check(rejectedTrace.equals(baseTrace),
-				"after the refusal the host still runs the previous candidate's behaviour (" + rejectedTrace + ")");
+		// ---- group 2: a host candidate the layout gate must refuse (a named class that removes a field)
+		int beforeReject = redefinitions();
+		Object refused = redefine("reject");
+		out("reject.redefineDynamic", refused);
+		out("reject.redefinitionsBefore", beforeReject);
+		out("reject.redefinitionsAfter", redefinitions());
+		check("false".equals(String.valueOf(refused)), "the layout gate refused the candidate (redefineDynamic=false)");
+		check(redefinitions() == beforeReject,
+			"the refused round performed zero redefinitions (" + beforeReject + " -> " + redefinitions() + ")");
+		String afterReject = observe(target);
+		out("trace.afterReject", afterReject);
+		check(afterReject.equals(baseTrace),
+			"the host still runs the previous behaviour, nothing was half-applied (" + afterReject + ")");
 
-			if ("reject-then-legal".equals(MODE)) {
-				// ---- group 3: a different, legal candidate in the same session must apply
-				int beforeRecovery = redefinitions();
-				String acceptedC = capture("c");
-				out("recovery.mixinAccepted", acceptedC);
-				check("true".equals(acceptedC), "the recovery candidate was handed to the same capture entry");
-				String recoveredTrace = awaitBehaviour(target, "anon-c", 30000L);
-				out("trace.recovered", recoveredTrace);
-				check(recoveredTrace.contains("handler@RETURN[anon-c!]"),
-					"the same session applied the new candidate: the handler now tags anon-c (" + recoveredTrace + ")");
-				check(!recoveredTrace.contains("anon-a") && !recoveredTrace.contains("anon-x"),
-					"no stale marker from the previous or refused candidate survived (" + recoveredTrace + ")");
-				check(redefinitions() > beforeRecovery,
-					"the recovery round really reached redefineClasses (" + beforeRecovery + " -> "
-						+ redefinitions() + ")");
-				check(sessionBefore.equals(sessionId()),
-					"the Mixin session is the same object as before the refusal (" + sessionBefore + ")");
-				check(count(recoveredTrace, "handler@") == 1,
-					"the handler still runs exactly once per call (" + count(recoveredTrace, "handler@") + ")");
-			}
-		}
+		// ---- group 3: a different, legal host candidate in the SAME session must apply
+		int beforeRecovery = redefinitions();
+		Object recovered = redefine("c");
+		out("recovery.redefineDynamic", recovered);
+		String recoveredTrace = awaitBehaviour(target, "v3", 30000L);
+		out("trace.recovered", recoveredTrace);
+		check("true".equals(String.valueOf(recovered)), "the same session accepted the new candidate");
+		check(recoveredTrace.contains("v3"), "the host really runs the new body (" + recoveredTrace + ")");
+		check(redefinitions() > beforeRecovery,
+			"the recovery round really reached redefineClasses (" + beforeRecovery + " -> " + redefinitions() + ")");
+		check(sessionBefore.equals(sessionId()),
+			"the Mixin session is the same object as before the refusal (" + sessionBefore + ")");
+		check(count(recoveredTrace, "handler@") == 1,
+			"the handler still runs exactly once per call (" + count(recoveredTrace, "handler@") + ")");
+
 		out("redefinitions.total", redefinitions());
-		out("gateRejected.total", gateRejected());
+		out("pending.after", pending() + "/" + pendingInner());
 		return failures == 0 ? "GREEN" : "RED";
+	}
+
+	/** Hand a host candidate to the production redefinition entry (this is the round the layout gate judges). */
+	static Object redefine(String candidate) throws Throwable {
+		byte[] bytes = Files.readAllBytes(fixtures().resolve(candidate).resolve("mxat/app/Target.class"));
+		out("redefine." + candidate + ".bytes", bytes.length);
+		RemoldAgentBridge.instrumentation();
+		return RemoldAgentBridge.redefineDynamic(Class.forName(TARGET, true,
+			MixinCaptureProbe.class.getClassLoader()), bytes);
 	}
 
 	// ------------------------------------------------------------------ production driving

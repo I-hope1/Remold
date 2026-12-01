@@ -1,9 +1,7 @@
 package mxat.app;
 
 /**
- * The host. Each candidate differs only in the way the round needs: {@code v1} is the baseline, {@code reject}
- * deletes a field (the layout gate refuses a named class that removes a field), {@code c} keeps the field and changes
- * only the body - the shape the product's recovery instruction asks for.
+ * The host. Recovery candidate: {@code tag()} is kept (the reader outside the batch is satisfied) and only the body changes.
  */
 public class Target {
 
@@ -23,8 +21,8 @@ public class Target {
 		return "v3";
 	}
 
-	public int count() {
-		return count;
+	public String tag() {
+		return "v1-tag";
 	}
 
 	public static String trace() {

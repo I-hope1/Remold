@@ -71,14 +71,6 @@ for pat in mixin-0.8.5.jar asm-9*.jar asm-tree-9*.jar asm-util-9*.jar asm-analys
 done
 echo "$CP" > "$OUT/logs/classpath.txt"
 
-# ---- probe + the reused host service (compiled here, never modified in place)
-"$JBR/bin/javac" -proc:none -nowarn -d "$B/probe" -cp "$CP" src/*.java "$SHIM"/*.java \
-  2>"$OUT/logs/probe-javac.log" || {
-  echo "INV3B-INCONCLUSIVE: probe does not compile (see results/logs/probe-javac.log)" >&2; exit 3; }
-mkdir -p "$B/probe/META-INF/services"
-printf 'mxat.TestMixinService\n' > "$B/probe/META-INF/services/org.spongepowered.asm.service.IMixinService"
-printf 'mxat.TestGlobalPropertyService\n' > "$B/probe/META-INF/services/org.spongepowered.asm.service.IGlobalPropertyService"
-
 # ---- candidates (a = baseline, reject = field-table change, c = same shape, new body) and their host
 # the mixin compiles against the host, so the host candidates go first
 for v in v1 reject c; do
@@ -101,6 +93,14 @@ cat > "$B/res-base/mxat.mixins.json" <<'JSON'
   "injectors": { "defaultRequire": 1 }
 }
 JSON
+
+# ---- probe + the reused host service (compiled here, never modified in place)
+"$JBR/bin/javac" -proc:none -nowarn -d "$B/probe" -cp "$CP:$B/fx/v1" src/*.java "$SHIM"/*.java \
+  2>"$OUT/logs/probe-javac.log" || {
+  echo "INV3B-INCONCLUSIVE: probe does not compile (see results/logs/probe-javac.log)" >&2; exit 3; }
+mkdir -p "$B/probe/META-INF/services"
+printf 'mxat.TestMixinService\n' > "$B/probe/META-INF/services/org.spongepowered.asm.service.IMixinService"
+printf 'mxat.TestGlobalPropertyService\n' > "$B/probe/META-INF/services/org.spongepowered.asm.service.IGlobalPropertyService"
 
 MODES="legal-baseline reject-only reject-then-legal"
 PROBE="$("$JBR/bin/java" -cp "$B/probe:$CP" MixinCaptureProbe --list-modes | awk '{print $2}' | tr '\n' ' ')"

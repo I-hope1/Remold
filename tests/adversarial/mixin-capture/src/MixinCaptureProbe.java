@@ -42,6 +42,8 @@ public final class MixinCaptureProbe {
 	static int checks;
 	static int failures;
 	static int notes;
+	/** How many times this JVM booted the Mixin session; the same-session claim is only honest if this stays 1. */
+	static int BOOT_COUNT;
 
 	static final String TARGET = "mxat.app.Target";
 	static final String MIXIN = "mxat.mixin.TargetMixin";
@@ -175,6 +177,8 @@ public final class MixinCaptureProbe {
 		out("trace.afterReject", afterReject);
 		check(afterReject.equals(baseTrace),
 			"the host still runs the previous behaviour, nothing was half-applied (" + afterReject + ")");
+		check(afterReject.contains("v1-tag"),
+			"the removed method is still there and still returns its old value (" + afterReject + ")");
 
 		// ---- group 3: a different, legal host candidate in the SAME session must apply
 		int beforeRecovery = redefinitions();
@@ -188,6 +192,7 @@ public final class MixinCaptureProbe {
 			"the recovery round really reached redefineClasses (" + beforeRecovery + " -> " + redefinitions() + ")");
 		check(sessionBefore.equals(sessionId()),
 			"the Mixin session is the same object as before the refusal (" + sessionBefore + ")");
+		check(BOOT_COUNT == 1, "the session was booted exactly once in this JVM (bootCount=" + BOOT_COUNT + ")");
 		check(count(recoveredTrace, "handler@") == 1,
 			"the handler still runs exactly once per call (" + count(recoveredTrace, "handler@") + ")");
 
@@ -227,7 +232,9 @@ public final class MixinCaptureProbe {
 				env.setActiveTransformer(transformer);
 			}
 			MixinEnvironment.getCurrentEnvironment().addConfiguration(CONFIG);
-			out("session", sessionId());
+			BOOT_COUNT++;
+		out("session", sessionId());
+		out("session.bootCount", BOOT_COUNT);
 			Instrumentation inst = RemoldAgentBridge.instrumentation();
 			out("instrumentation.real", inst != null);
 			// In a real host the platform plugin (fabric/forge/arc) runs this lifecycle entry, which registers the
@@ -311,7 +318,16 @@ public final class MixinCaptureProbe {
 		target.getMethod("reset").invoke(null);
 		Object instance = target.getDeclaredConstructor().newInstance();
 		Object value = target.getMethod("run").invoke(instance);
-		return String.valueOf(value) + " | " + String.valueOf(target.getMethod("trace").invoke(null));
+		// A direct call, not reflection: the reader scan looks for Methodref entries in loaded classes, so a
+		// reflective lookup would leave no trace and the removal would look harmless (measured).
+		String tag;
+		try {
+			tag = ((mxat.app.Target) instance).tag();
+		} catch (Throwable t) {
+			tag = "<method removed: " + t.getClass().getSimpleName() + ">";
+		}
+		return String.valueOf(value) + " | " + tag + " | "
+			+ String.valueOf(target.getMethod("trace").invoke(null));
 	}
 
 	// ------------------------------------------------------------------ observation of the system under test

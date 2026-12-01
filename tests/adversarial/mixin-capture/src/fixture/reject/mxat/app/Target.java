@@ -1,15 +1,14 @@
 package mxat.app;
 
 /**
- * Refused candidate: the field keeps its name but changes its type. The layout gate refuses that outright - a live
- * instance still holds the old value in the old type, so reading it as the new type would be garbage. Nothing about
- * the mixin changes, so this round is purely about the host's own structural change.
+ * Refused candidate: the method the carrier's own probe calls is gone. That reader is outside the batch, so the layout
+ * gate has to refuse the removal instead of letting the caller fail later with NoSuchMethodError.
  */
 public class Target {
 
 	public static final StringBuilder TRACE = new StringBuilder();
 
-	public long count = 7L;
+	public int count = 7;
 
 	public String run() {
 		TRACE.append("enter;");
@@ -21,10 +20,6 @@ public class Target {
 	String body() {
 		TRACE.append("body;");
 		return "v2";
-	}
-
-	public long count() {
-		return count;
 	}
 
 	public static String trace() {

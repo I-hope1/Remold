@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+- **Fixed（测试基础设施）**：探针的"新鲜度"判据此前只比较**探针 classpath 里的** core 类与 `core/build/classes/java/main`
+  的产物，而 Gradle 探针任务的 classpath 正是构建目录，真正被 `-javaagent` 执行的那份 jar 从未被取证——于是"jar 陈旧 /
+  jar 被人替换 / 加载了别的版本"三种形态下判据照样变绿（实测：陈旧 `-javaagent` jar + 新鲜构建产物 → 退出码 0）。
+  现在取证对象改为 **JVM 实际加载的产物**（`RemoldAgent.class` 的 `ProtectionDomain` 定位，jar 走 `ZipFile`、目录走资源流，
+  定位不到 → `INCONCLUSIVE` 且不算通过），两侧都抽成**与常量池编号无关的规范文本**（类名/父类/接口、字段与方法的
+  `access+name+desc`、排序后的常量）再比哈希，因此对 shadowJar 的 `relocate 'org.objectweb.asm'` 免疫——直接比 raw 字节
+  必然假红（同一类构建产物 `8b356510…` vs jar `acf0dca4…`），而"整段字节归一化"也不可行（`RemoldAgent` 还原包名后
+  `c6e37daf…` vs `0975cda3…`，shadowJar 还重排常量池）。载体 `tests/adversarial/agent-freshness` 的 7 行覆盖五类失真
+  场景 + `INCONCLUSIVE` + raw 对照；`run.sh` 另补"`tests/src` 比 `tests/build/classes` 新就先 `:tests:compileJava`"，
+  否则改判据本身会假存活（实测：不重编译时把 relocation 还原删掉，`relocated-jar` 仍 GREEN；修好后同一变异 RED）。
+  残余面（已登记 `docs/status.md` 风险 39）：规范文本不含指令流，**纯方法体改动发现不了**（实测插一条 `NOP` 后
+  `judge(...)==FRESH`）。读数与两次假存活经过见 `docs/adversarial/08-af-x01-agent-freshness.md`。
 - **Fixed**：同一宿主类连续两轮注册补丁且中间没有消费旧补丁时，被替代的 `PendingPatch` 里尚未写入的字段会被
   静默丢弃——它们已经存在于类结构中、不会再出现在后续 Diff 里，也不在 `FieldLedger` 里，于是永久遗忘
   （同族三条终止路径 TTL 清扫 / `afterRedefineFailed` / `discardPending` 都记账，只有替换路径漏）。

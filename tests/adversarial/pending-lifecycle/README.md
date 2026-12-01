@@ -92,9 +92,13 @@ Point 2 is measured, and it fails: `InitFix.transformNow` starts with `PENDING.r
 the current class, so the old patch's fields are neither in the new plan (they already exist in the class, so they
 are not in the new diff) nor in `FieldLedger` (they were never booked while pending). See §5.
 
-## 5. The one product observation (red row, no fix applied here)
+## 5. The one product observation (red row, no fix applied here; outstanding debt, risk 38)
 
 **Replacing a pending patch silently drops the debt of the patch it replaces.**
+
+This is a product defect observation, **not** accepted behaviour: the three sibling terminal paths all book the debt,
+only this one does not. It is registered as outstanding debt in `docs/status.md` risk 38, and this batch does not
+touch `core/`.
 
 - Observed: `re-registration` -> `rereg.ledgerAfterSecondRegistration = []` while `label` was never written and is
   no longer part of any future diff. The three other terminal paths (`cleanupStalePatches`, `afterRedefineFailed`,

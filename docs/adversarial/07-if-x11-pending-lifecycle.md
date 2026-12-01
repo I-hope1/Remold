@@ -3,7 +3,7 @@
 > **文档类型**：实测记录（只登记读数与口径；实现状态以 [`docs/status.md`](../status.md) 为准）
 
 > 载体为 `tests/adversarial/pending-lifecycle`（`run.sh --strict`）。本文件不登记实现状态：机制状态与残余风险
-> 见 [`docs/status.md`](../status.md)（含风险 37）。
+> 见 [`docs/status.md`](../status.md)（含风险 38）。
 > 生产代码在本轮**未改动**：发现的一处语义缺口只做观测与最小修复建议（§5）。
 
 ## 1. 入口与被测对象
@@ -73,9 +73,11 @@ graph.nodesVisited     ≈ 100（深度 ≤ 8，只跟实例字段，不跟 stat
 
 读数：`mutation-check: killed=2 survived=0`。
 
-## 5. 观测到的语义缺口（未修，附最小修复方案）
+## 5. 观测到的语义缺口（待修债务，未修，附最小修复方案）
 
 **同一 `Class` 再次注册补丁时，被替代补丁的未补字段欠账被静默丢弃。**
+
+这是**产品缺陷观察**，不是"按设计如此"：同族另三条终止路径都会记账，唯独这一条漏；`core/` 在本批未改动。
 
 - 读数：`re-registration` 行 → `firstLedger=[]` → `secondPatchGenerated=true` → `patchReplaced=true` →
   `ledgerAfterSecondRegistration=[]`。`label` 既没被写过，也不在下一轮 Diff 里（它已经存在于类中），

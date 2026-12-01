@@ -878,7 +878,7 @@
   [`04-target-design.md`](initfix/04-target-design.md) §1（两阶段与布局语义）。
 - **关联架构决策**：无。
 
-### 风险 37：同一 `Class` 再次注册补丁时，被替代补丁的未补字段欠账被静默丢弃
+### 风险 38：同一 `Class` 再次注册补丁时，被替代补丁的未补字段欠账被静默丢弃（待修债务）
 
 - **风险描述与底层机制**：`InitFix.PENDING` 的 value（`PendingPatch`）在**被新一轮注册覆盖**时只做
   `PENDING.remove(host)`，随后按**当前**类的 diff 重新规划；被摘除补丁从未写入的字段既不在新计划里（它们已经存在于
@@ -886,7 +886,8 @@
   `afterRedefineFailed` / `discardPending`，都会把非 `replay` 任务记入台账）不一致，属于永久遗忘。
 - **触发条件**：同一宿主类连续两轮 `transform` 之间没有 `afterRedefine`/`afterRedefineFailed`/`discardPending`
   消费掉旧补丁（快速连续热更、或上一轮补丁窗口被错过之后紧接着又来一轮）。
-- **当前处置（待修）**：观测与最小修复方案见 [`docs/adversarial/07-if-x11-pending-lifecycle.md`](adversarial/07-if-x11-pending-lifecycle.md) §5
+- **性质**：产品缺陷观察，**不是**"按设计如此"——同族另外三条终止路径都会记账，唯独这一条漏；本批只观测与给方案，不修 `core/`。
+- **当前处置（待修债务）**：观测与最小修复方案见 [`docs/adversarial/07-if-x11-pending-lifecycle.md`](adversarial/07-if-x11-pending-lifecycle.md) §5
   （在 `transformNow` 的 `PENDING.remove` 处保留被摘除补丁，对 `replay() == false` 的任务
   `ledgerPutIfAbsent(..., "previous pending patch replaced before apply")`，不需要给 `PendingPatch` 加字段）。载体
   `tests/adversarial/pending-lifecycle` 的 `re-registration` 行把它声明为 **red**，`--strict` 要求"实际=声明"，

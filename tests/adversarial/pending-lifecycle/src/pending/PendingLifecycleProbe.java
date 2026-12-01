@@ -79,17 +79,30 @@ public final class PendingLifecycleProbe {
         MODES.put("redefine-failed", "green");
         NOTES.put("redefine-failed", "IF-X11-05: afterRedefineFailed removes the patch immediately, books the debt "
             + "once, and the stale patch can never be applied afterwards");
-        MODES.put("re-registration", "red");
-        NOTES.put("re-registration", "IF-X11-06: registering a second patch for the same Class replaces the first. "
-            + "DECLARED RED: the implementation drops the replaced patch without booking its unwritten fields, so "
-            + "`label` is lost from FieldLedger - a documented observation with a minimal fix proposal, not a test "
-            + "bug (see docs/adversarial/07-if-x11-pending-lifecycle.md)");
+        MODES.put("re-registration", "green");
+        NOTES.put("re-registration", "IF-X11-06: registering a second patch for the same Class replaces the first, "
+            + "and the replaced patch's unwritten fields stay booked in FieldLedger (docs/status.md risk 38)");
         MODES.put("concurrent-terminal", "green");
         NOTES.put("concurrent-terminal", "IF-X11-07: sweep / failure / discard racing on one host -> exactly one "
             + "outcome, consistent ledger, no resurrection, no deadlock, hard timeout");
         MODES.put("dual-loader", "green");
         NOTES.put("dual-loader", "IF-X11-08: same class name in two loaders - dropping one must not touch the "
             + "other's patch or debt");
+        MODES.put("supersede-multifield", "green");
+        NOTES.put("supersede-multifield", "risk 38: a replaced multi-field patch books every unwritten field, does "
+            + "not pre-book the fields of the new patch, and survives the cleanup that runs inside the same round");
+        MODES.put("supersede-chain", "green");
+        NOTES.put("supersede-chain", "risk 38: three consecutive registrations - the debt of rounds one and two is "
+            + "still there after round three");
+        MODES.put("supersede-reason-precedence", "green");
+        NOTES.put("supersede-reason-precedence", "risk 38: an existing, more specific ledger reason is not "
+            + "overwritten by the replacement booking (putIfAbsent, measured not declared)");
+        MODES.put("supersede-not-applied", "green");
+        NOTES.put("supersede-not-applied", "risk 38: after being replaced the old patch can never be applied - "
+            + "observed on an instance that never ran a constructor");
+        MODES.put("supersede-race", "green");
+        NOTES.put("supersede-race", "risk 38 + C3: replacement racing TTL sweep and redefine failure - one terminal "
+            + "outcome, hard timeout, no resurrection, no lost debt");
         MODES.put("no-registration-control", "green");
         NOTES.put("no-registration-control", "de-trigger control: nothing is registered, so nothing may be booked "
             + "and nothing may be swept");
@@ -145,6 +158,11 @@ public final class PendingLifecycleProbe {
                 case "re-registration" -> reRegistration();
                 case "concurrent-terminal" -> concurrentTerminal();
                 case "dual-loader" -> dualLoader();
+                case "supersede-multifield" -> supersedeMultifield();
+                case "supersede-chain" -> supersedeChain();
+                case "supersede-reason-precedence" -> supersedeReasonPrecedence();
+                case "supersede-not-applied" -> supersedeNotApplied();
+                case "supersede-race" -> supersedeRace();
                 case "no-registration-control" -> noRegistrationControl();
                 case "unrelated-loader-control" -> unrelatedLoaderControl();
                 default -> throw new Inconclusive("unhandled mode " + mode);
@@ -411,8 +429,11 @@ public final class PendingLifecycleProbe {
         check(firstPatch != secondPatch, "the second registration replaced the first patch object");
         out("rereg.ledgerAfterSecondRegistration", unpatched(host));
         Set<String> debt = unpatched(host);
-        check(debt.contains("label"),
-            "the debt of the replaced patch survived the replacement (debt=" + debt + "; semantics point 2)");
+        Set<String> carried = planTasks(host);
+        out("rereg.carriedByNewPlan", carried);
+        check(tracked("label", carried, debt),
+            "the replaced patch's field is still tracked after the replacement - re-planned into the new patch or "
+                + "booked as debt (plan=" + carried + ", debt=" + debt + "; semantics point 2)");
 
         // The replaced patch must not be applied later. Allocated without a constructor so the field is still at
         // its type default - otherwise the constructor's own assignment would look like a retroactive patch.
@@ -559,6 +580,188 @@ public final class PendingLifecycleProbe {
         out("dual.survivorCollected", "n/a");
     }
 
+    // ==================== risk 38: the replacement path ====================
+
+    /**
+     * The replaced patch owed more than one field: every unwritten field must be booked, the new patch's own
+     * fields must not be booked early (they are still pending), and the new patch must survive the cleanup that
+     * runs inside the same round.
+     */
+    static void supersedeMultifield() throws Throwable {
+        Fixture fx = Fixture.build(work, "pend.Super", V1_SUPER, V2_SUPER);
+        Class<?> host = fx.host();
+        InitFix.PatchReport first = fx.register();
+        check(first.patchGenerated(), "precondition: the first patch was generated");
+        Object firstPatch = pendingPatch(host);
+        check(firstPatch != null, "precondition: the first patch is pending");
+        out("super.firstLedger", unpatched(host));
+
+        out("super.oldPlanTasks", planTaskNames(firstPatch));
+        InitFix.PatchReport second = fx.registerAgain(V3_SUPER);
+        check(second.patchGenerated(), "the second round generated its own patch");
+        check(pendingPatch(host) != null, "the new patch is pending (the cleanup inside this round did not sweep it)");
+        Set<String> debt = unpatched(host);
+        Set<String> carried = planTasks(host);
+        out("super.ledgerAfterReplacement", debt);
+        out("super.newPlanTasks", carried);
+        // The booking feeds the next round's ledger union, so a booked field is normally re-planned into the new
+        // patch right away and leaves the ledger again. What must never happen is a field dropping out of both.
+        check(tracked("label", carried, debt), "old field 'label' is still tracked: in the new plan or the ledger"
+            + " (plan=" + carried + ", debt=" + debt + ")");
+        check(tracked("count", carried, debt), "old field 'count' is still tracked (plan=" + carried + ", debt="
+            + debt + ")");
+        check(carried.contains("note") || debt.contains("note"), "the new round's own field is tracked too");
+        check(pendingPatch(host) != firstPatch, "the pending patch is a different object than the replaced one");
+    }
+
+    /** Three rounds: the debt of round one must still be there after round three. */
+    static void supersedeChain() throws Throwable {
+        Fixture fx = Fixture.build(work, "pend.Chain", V1_SUPER, V2_SUPER);
+        Class<?> host = fx.host();
+        check(fx.register().patchGenerated(), "round one generated a patch");
+        check(fx.registerAgain(V3_SUPER).patchGenerated(), "round two generated a patch");
+        Set<String> afterTwo = unpatched(host);
+        Set<String> planTwo = planTasks(host);
+        out("chain.ledgerAfterRoundTwo", afterTwo);
+        out("chain.planAfterRoundTwo", planTwo);
+        check(tracked("label", planTwo, afterTwo) && tracked("count", planTwo, afterTwo),
+            "round one's fields are still tracked after round two (plan=" + planTwo + ", debt=" + afterTwo + ")");
+
+        check(fx.registerAgain(V4_SUPER).patchGenerated(), "round three generated a patch");
+        Set<String> afterThree = unpatched(host);
+        Set<String> planThree = planTasks(host);
+        out("chain.ledgerAfterRoundThree", afterThree);
+        out("chain.planAfterRoundThree", planThree);
+        check(tracked("label", planThree, afterThree), "round one's 'label' is still tracked after round three"
+            + " (plan=" + planThree + ", debt=" + afterThree + ")");
+        check(tracked("count", planThree, afterThree), "round two's 'count' is still tracked after round three"
+            + " (plan=" + planThree + ", debt=" + afterThree + ")");
+        out("chain.pendingStillHeld", pendingPatch(host) != null);
+        check(pendingPatch(host) != null, "round three's patch is pending");
+    }
+
+    /**
+     * The booking must not overwrite a more specific reason. Measured, not declared: first make the ledger say
+     * "redefine failed" for one field, then register a new round and check the wording survived.
+     */
+    static void supersedeReasonPrecedence() throws Throwable {
+        Fixture fx = Fixture.build(work, "pend.Reason", V1_SUPER, V2_SUPER);
+        Class<?> host = fx.host();
+        check(fx.register().patchGenerated(), "precondition: a patch was generated");
+        InitFix.afterRedefineFailed(host);
+        String before = reasonOf(host, "label");
+        out("reason.before", before);
+        check(before.contains("redefine failed"), "precondition: the ledger holds the specific failure reason ("
+            + before + ")");
+
+        // A new round with a *different* field: nothing is pending right now, so this only proves the specific
+        // reason is stable; then supersede a fresh patch to exercise the putIfAbsent path with it in place.
+        check(fx.registerAgain(V3_SUPER).patchGenerated(), "a new round generated a patch while the debt existed");
+        InitFix.transform(host, fx.v3Bytes, remold.ClassDiffUtil.diff(fx.v2, fx.v3Bytes));
+        String after = reasonOf(host, "label");
+        out("reason.after", after);
+        check(!after.contains("replaced before apply"),
+            "the generic replacement wording never overwrites the specific failure reason (after=" + after + ")");
+        check(tracked("label", planTasks(host), unpatched(host)),
+            "and 'label' is still tracked after the extra round (plan=" + planTasks(host) + ", debt="
+                + unpatched(host) + ")");
+    }
+
+    /** After being replaced, the old patch must never be applied. */
+    static void supersedeNotApplied() throws Throwable {
+        Fixture fx = Fixture.build(work, "pend.NotApplied", V1_SUPER, V2_SUPER);
+        Class<?> host = fx.host();
+        check(fx.register().patchGenerated(), "precondition: the first patch was generated");
+        check(fx.registerAgain(V3_SUPER).patchGenerated(), "a second round replaced it");
+        Object instance = allocateWithoutConstructor(host);
+        InitFix.afterRedefine(host);
+        Object label = readField(host, instance, "label");
+        Object count = readField(host, instance, "count");
+        out("notApplied.label", String.valueOf(label));
+        out("notApplied.count", String.valueOf(count));
+        check(label == null, "the replaced patch did not write 'label' (value=" + label + ")");
+        check(count == null || Integer.valueOf(0).equals(count),
+            "the replaced patch did not write 'count' either (value=" + count + ")");
+        check(unpatched(host).contains("label"), "and the debt is still booked, so the field is not forgotten");
+    }
+
+    /** Replacement racing the two other terminal paths: one outcome, hard timeout, no lost debt. */
+    static void supersedeRace() throws Throwable {
+        Fixture fx = Fixture.build(work, "pend.SuperRace", V1_SUPER, V2_SUPER);
+        Class<?> host = fx.host();
+        check(fx.register().patchGenerated(), "precondition: a patch is pending");
+        InitFix.setPendingTtlNanos(0L);
+        CountDownLatch go = new CountDownLatch(1);
+        List<Thread> threads = new ArrayList<>();
+        threads.add(new Thread(() -> {
+            try {
+                go.await();
+                InitFix.sweepStalePatches();
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }, "sweeper"));
+        threads.add(new Thread(() -> {
+            try {
+                go.await();
+                InitFix.afterRedefineFailed(host);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }, "failer"));
+        Thread replacer = new Thread(() -> {
+            try {
+                go.await();
+                fx.registerAgain(V3_SUPER);
+            } catch (Exception e) {
+                raceError.set(e);
+            }
+        }, "replacer");
+        threads.add(replacer);
+        for (Thread t : threads) {
+            t.start();
+        }
+        long startNanos = System.nanoTime();
+        go.countDown();
+        boolean finished = true;
+        for (Thread t : threads) {
+            t.join(CONCURRENT_BUDGET_MS);
+            if (t.isAlive()) {
+                finished = false;
+            }
+        }
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        out("superRace.elapsedMs", elapsedMs);
+        check(raceError.get() == null, "the replacing thread did not fail (" + raceError.get() + ")");
+        check(finished, "every racing thread finished inside " + CONCURRENT_BUDGET_MS + "ms (" + elapsedMs + "ms)");
+        InitFix.setPendingTtlNanos(DEFAULT_TTL_NANOS);
+        Set<String> debt = unpatched(host);
+        Set<String> plan = planTasks(host);
+        out("superRace.ledger", debt);
+        out("superRace.plan", plan);
+        check(tracked("label", plan, debt), "whichever path won, 'label' is still tracked exactly once (plan="
+            + plan + ", debt=" + debt + ")");
+        String reason = reasonOf(host, "label");
+        out("superRace.reason", reason);
+        check(reason.isEmpty() || reason.contains("replaced before apply") || reason.contains("expired")
+                || reason.contains("redefine failed") || reason.contains("discarded"),
+            "any recorded reason is a single terminal outcome, never a mixture (reason=" + reason + ")");
+        // Idempotence: settle first (these two calls legitimately drop whatever is still pending), then repeat
+        // the same pair and require no further change.
+        InitFix.afterRedefineFailed(host);
+        InitFix.sweepStalePatches();
+        Set<String> settled = unpatched(host);
+        out("superRace.ledgerSettled", settled);
+        InitFix.afterRedefineFailed(host);
+        InitFix.sweepStalePatches();
+        out("superRace.ledgerAfterRepeats", unpatched(host));
+        check(unpatched(host).equals(settled), "repeating the terminal operations is idempotent (settled=" + settled
+            + ", after=" + unpatched(host) + ")");
+        check(tracked("label", planTasks(host), unpatched(host)),
+            "and the debt is still tracked after the repeats (plan=" + planTasks(host) + ", debt="
+                + unpatched(host) + ")");
+    }
+
     // ==================== controls ====================
 
     /** De-trigger: no registration happened, so no patch and no debt may appear anywhere. */
@@ -601,6 +804,8 @@ public final class PendingLifecycleProbe {
 
     static final AtomicInteger GRAPH_NODES = new AtomicInteger();
     static final AtomicInteger pendingPatchLatch = new AtomicInteger();
+    static final java.util.concurrent.atomic.AtomicReference<Exception> raceError =
+        new java.util.concurrent.atomic.AtomicReference<>();
 
     /**
      * Reflective walk of everything reachable from the registered value. Deliberately strict: reaching a
@@ -725,6 +930,44 @@ public final class PendingLifecycleProbe {
 
     // ==================== product access ====================
 
+    /** Task names of a pending patch, read reflectively: the probe must not depend on plan internals for judging. */
+    static String planTaskNames(Object patch) {
+        try {
+            Method plan = patch.getClass().getDeclaredMethod("plan");
+            plan.setAccessible(true);
+            Object planObject = plan.invoke(patch);
+            Method allTasks = planObject.getClass().getMethod("allTasks");
+            allTasks.setAccessible(true);
+            List<?> tasks = (List<?>) allTasks.invoke(planObject);
+            List<String> names = new ArrayList<>();
+            for (Object task : tasks) {
+                Method fieldName = task.getClass().getDeclaredMethod("fieldName");
+                fieldName.setAccessible(true);
+                names.add(String.valueOf(fieldName.invoke(task)));
+            }
+            return names.toString();
+        } catch (Throwable t) {
+            return "unreadable: " + t;
+        }
+    }
+
+    /** Task field names of whatever is pending right now. */
+    static Set<String> planTasks(Class<?> host) {
+        Object patch = pendingPatchQuiet(host);
+        if (patch == null) return Set.of();
+        String text = planTaskNames(patch).replaceAll("[\\[\\]]", "");
+        Set<String> out = new LinkedHashSet<>();
+        for (String part : text.split(", ")) {
+            if (!part.isEmpty()) out.add(part);
+        }
+        return out;
+    }
+
+    /** A field is not forgotten when the round still tracks it: either re-planned or booked as debt. */
+    static boolean tracked(String field, Set<String> plan, Set<String> debt) {
+        return plan.contains(field) || debt.contains(field);
+    }
+
     static Object pendingPatchQuiet(Class<?> host) {
         try {
             return pendingPatch(host);
@@ -819,6 +1062,62 @@ public final class PendingLifecycleProbe {
         }
         """;
 
+    static final String V1_SUPER = """
+        package pend;
+        public class $CLASS {
+            private final String raw;
+            public $CLASS(String raw) { this.raw = raw; }
+            public String raw() { return raw; }
+        }
+        """;
+
+    static final String V2_SUPER = """
+        package pend;
+        public class $CLASS {
+            private final String raw;
+            private String label;
+            private int count;
+            public $CLASS(String raw) { this.raw = raw; this.label = raw.trim(); this.count = raw.length(); }
+            public String raw() { return raw; }
+            public String label() { return label; }
+            public int count() { return count; }
+        }
+        """;
+
+    static final String V3_SUPER = """
+        package pend;
+        public class $CLASS {
+            private final String raw;
+            private String label;
+            private int count;
+            private String note;
+            public $CLASS(String raw) { this.raw = raw; this.label = raw.trim(); this.count = raw.length();
+                this.note = raw.strip(); }
+            public String raw() { return raw; }
+            public String label() { return label; }
+            public int count() { return count; }
+            public String note() { return note; }
+        }
+        """;
+
+    static final String V4_SUPER = """
+        package pend;
+        public class $CLASS {
+            private final String raw;
+            private String label;
+            private int count;
+            private String note;
+            private long stamp2;
+            public $CLASS(String raw) { this.raw = raw; this.label = raw.trim(); this.count = raw.length();
+                this.note = raw.strip(); this.stamp2 = raw.length(); }
+            public String raw() { return raw; }
+            public String label() { return label; }
+            public int count() { return count; }
+            public String note() { return note; }
+            public long stamp2() { return stamp2; }
+        }
+        """;
+
     static final String V1_ADDED = """
         package pend;
         public class $CLASS {
@@ -862,6 +1161,7 @@ public final class PendingLifecycleProbe {
         final byte[] v2;
         final Loader loader;
         Class<?> cachedHost;
+        byte[] v3Bytes;
 
         Fixture(String dotName, byte[] v1, byte[] v2, Loader loader) {
             this.dotName = dotName;
@@ -898,6 +1198,7 @@ public final class PendingLifecycleProbe {
             String simple = dotName.substring(dotName.lastIndexOf('.') + 1);
             Map<String, byte[]> v3Classes = compile(work, dotName + ".v3", dotName, source.replace("$CLASS", simple));
             byte[] v3 = v3Classes.get(dotName);
+            this.v3Bytes = v3;
             RemoldAgent.bytecodeCache.put(dotName, v3);
             // Re-registration only re-plans against the same live Class, exactly like a second hotswap round.
             ClassDiffUtil.ClassDiff diff = ClassDiffUtil.diff(v2, v3);

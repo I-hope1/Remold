@@ -44,8 +44,14 @@ if [ ! -x "$JBR/bin/java" ]; then
   exit 3
 fi
 
-if [ "${REBUILD:-0}" = "1" ] || [ ! -f "$AGENT" ]; then
-  echo "== building :core:shadowJar (REBUILD=${REBUILD:-0}) =="
+# A stale agent jar would let a mutation run against the *old* bytecode and silently survive, so rebuild whenever
+# any core source is newer than the jar (REBUILD=1 forces it, REBUILD=0 does not opt out of the freshness check).
+STALE=0
+if [ -f "$AGENT" ] && [ -n "$(find "$ROOT/core/src" -name '*.java' -newer "$AGENT" -print -quit 2>/dev/null)" ]; then
+  STALE=1
+fi
+if [ "${REBUILD:-0}" = "1" ] || [ ! -f "$AGENT" ] || [ "$STALE" = "1" ]; then
+  echo "== building :core:shadowJar (REBUILD=${REBUILD:-0} stale=$STALE) =="
   ( cd "$ROOT" && ./gradlew :core:shadowJar --console=plain -q ) || {
     echo "PENDING-INCONCLUSIVE: cannot build $AGENT" >&2; exit 3; }
 fi
@@ -69,7 +75,7 @@ fi
 
 # The script's own list must match the probe's: a typo or a renamed row otherwise turns into a quietly skipped
 # experiment instead of a failure.
-SCRIPT_MODES="indirect-graph weakkey-map-cleanup ttl-expired ttl-live-control redefine-failed re-registration concurrent-terminal dual-loader no-registration-control unrelated-loader-control"
+SCRIPT_MODES="indirect-graph weakkey-map-cleanup ttl-expired ttl-live-control redefine-failed re-registration concurrent-terminal dual-loader supersede-multifield supersede-chain supersede-reason-precedence supersede-not-applied supersede-race no-registration-control unrelated-loader-control"
 PROBE_MODES="$(printf '%s\n' "$MODE_LINES" | awk '{print $1}' | sort | tr '\n' ' ' | sed 's/ $//')"
 if [ "$PROBE_MODES" != "$(printf '%s\n' $SCRIPT_MODES | sort | tr '\n' ' ' | sed 's/ $//')" ]; then
   echo "PENDING-FAIL: probe rows and script rows disagree" >&2

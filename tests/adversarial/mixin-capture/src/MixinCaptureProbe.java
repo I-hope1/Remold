@@ -1,0 +1,520 @@
+import java.lang.instrument.ClassDefinition;
+import java.lang.instrument.Instrumentation;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import mxat.TestMixinService;
+
+import org.spongepowered.asm.launch.MixinBootstrap;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.mixin.transformer.IMixinTransformer;
+import org.spongepowered.asm.service.IMixinService;
+import org.spongepowered.asm.service.MixinService;
+
+/**
+ * MX-INV-3 second batch: after one round is refused, does the <b>same</b> JVM and the <b>same</b> Mixin session still
+ * apply a later, genuinely different candidate?
+ *
+ * <p>Everything runs through the production entry points: the candidate is handed to
+ * {@code MixinHotSwap.handleIfMixin} (the capture entry the agent's bytecode bridge calls), the capture list and the
+ * synthetic-class gate do their own work, and the resulting redefinition is what the target's behaviour shows. No fake
+ * transformer, no hand-written injection, no restart, no session rebuild.</p>
+ *
+ * <p>The oracle is the host class' own trace, not the capture list: the target writes {@code enter}/{@code body}/
+ * {@code exit} itself and the handler only appends a marker, so a marker in the trace can only come from code Mixin
+ * really injected into the loaded class. The capture list, {@code BLOCKED} and the gate counters are read as
+ * <b>auxiliary</b> evidence - they are the system under test and cannot be their own proof.</p>
+ */
+public final class MixinCaptureProbe {
+
+	static final Map<String, String> MODES = new LinkedHashMap<>();
+	static String MODE = "inv3b";
+	static int checks;
+	static int failures;
+	static int notes;
+
+	static final String TARGET = "mxat.app.Target";
+	static final String MIXIN = "mxat.mixin.TargetMixin";
+	static final String CONFIG = "mxat.mixins.json";
+
+	/** Redefinitions the JVM was actually asked to perform, recorded through a delegating proxy. */
+	static final List<String> REDEFINED = Collections.synchronizedList(new ArrayList<>());
+
+	static {
+		MODES.put("legal-baseline", "green");
+		MODES.put("reject-only", "green");
+		MODES.put("reject-then-legal", "green");
+	}
+
+	public static void main(String[] args) throws Throwable {
+		if (args.length >= 1 && "--diag-weave".equals(args[0])) {
+			diagWeave(false);
+			return;
+		}
+		if (args.length >= 1 && "--diag-dynamic".equals(args[0])) {
+			diagDynamic();
+			return;
+		}
+		if (args.length >= 1 && "--diag-capture-weave".equals(args[0])) {
+			diagWeave(true);
+			return;
+		}
+		if (args.length >= 1 && "--list-modes".equals(args[0])) {
+			MODES.forEach((k, v) -> System.out.println("MODE " + k + " " + v));
+			return;
+		}
+		MODE = args[0];
+		if (!MODES.containsKey(MODE)) {
+			out("VERDICT", "INCONCLUSIVE");
+			System.exit(2);
+		}
+		out("declared", MODES.get(MODE));
+		String outcome;
+		try {
+			outcome = runRow();
+		} catch (Throwable t) {
+			note("row threw: " + describe(t));
+			outcome = "INCONCLUSIVE";
+		}
+		out("checks", checks);
+		out("failures", failures);
+		out("VERDICT", outcome);
+		boolean agrees = outcome.equalsIgnoreCase(MODES.get(MODE));
+		out("verdictMatchesDeclaration", agrees);
+		System.exit("INCONCLUSIVE".equals(outcome) ? 2 : (agrees ? 0 : 1));
+	}
+
+	/** Diagnostic: does the production re-weaver inject at all in this JVM (independent of the capture entry)? */
+	static void diagWeave(boolean captureFirst) throws Throwable {
+		boot();
+		if (captureFirst) out("diag.capture", capture("a"));
+		Class<?> target = Class.forName(TARGET, true, MixinCaptureProbe.class.getClassLoader());
+		byte[] source = Files.readAllBytes(resources().resolve("mxat/app/Target.class"));
+		byte[] woven = MixinReWeaverBridge.reweave(TARGET, source);
+		out("diag.source.len", source.length);
+		out("diag.woven.len", woven == null ? "null" : woven.length);
+		out("diag.woven.changed", woven != null && !java.util.Arrays.equals(source, woven));
+		out("diag.woven.hasHandler", woven != null
+			&& new String(woven, java.nio.charset.StandardCharsets.ISO_8859_1).contains("handler@"));
+		out("diag.trace.before", observe(target));
+		if (woven != null && !java.util.Arrays.equals(source, woven)) {
+			RemoldAgentBridge.instrumentation();
+			java.lang.instrument.Instrumentation inst = RemoldAgentBridge.instrumentation();
+			inst.redefineClasses(new ClassDefinition[]{new ClassDefinition(target, woven)});
+			out("diag.trace.after", observe(target));
+		}
+		out("diag.redefinitions", redefinitions());
+	}
+
+	/** Diagnostic: run the production redefinition entry by hand and watch the behaviour. */
+	static void diagDynamic() throws Throwable {
+		boot();
+		Class<?> target = Class.forName(TARGET, true, MixinCaptureProbe.class.getClassLoader());
+		out("diag.trace.before", observe(target));
+		byte[] source = Files.readAllBytes(resources().resolve("mxat/app/Target.class"));
+		out("diag.source.hasHandler", new String(source, java.nio.charset.StandardCharsets.ISO_8859_1)
+			.contains("handler@"));
+		RemoldAgentBridge.instrumentation();
+		Object ok = RemoldAgentBridge.redefineDynamic(target, source);
+		out("diag.dynamic.ok", ok);
+		out("diag.trace.after", observe(target));
+		out("diag.redefinitions", redefinitions());
+	}
+
+	static final class MixinReWeaverBridge {
+
+		static byte[] reweave(String dotName, byte[] source) {
+			try {
+				Class<?> cls = Class.forName("remold.mixin.MixinReWeaver");
+				Method m = cls.getDeclaredMethod("reweave", String.class, byte[].class);
+				m.setAccessible(true);
+				return (byte[]) m.invoke(null, dotName, source);
+			} catch (Throwable t) {
+				note("reweave failed: " + describe(t));
+				return null;
+			}
+		}
+	}
+
+	static String runRow() throws Throwable {
+		if (!boot()) return "INCONCLUSIVE";
+		String sessionBefore = sessionId();
+
+		// ---- group 1: the host is loaded first (plain source bytes: nothing in a bare JVM weaves it at load), then
+		// the baseline candidate is captured, which is what the production hot-swap does for a class that is already
+		// loaded. The trace before the capture is the "old behaviour" the later rounds have to move away from.
+		Class<?> target = Class.forName(TARGET, true, MixinCaptureProbe.class.getClassLoader());
+		out("trace.loaded", observe(target));
+		String acceptedA = capture("a");
+		out("capture.a.accepted", acceptedA);
+		check("true".equals(acceptedA), "the baseline candidate was handed to the production capture entry");
+		String baseTrace = awaitBehaviour(target, "anon-a", 20000L);
+		out("trace.legal", baseTrace);
+		check(baseTrace.contains("handler@RETURN[anon-a!]"),
+			"the baseline candidate's handler runs on the loaded host and its anonymous class produced its tag ("
+				+ baseTrace + ")");
+		if (!baseTrace.contains("anon-a")) return failures == 0 ? "GREEN" : "RED";
+
+		if (!"legal-baseline".equals(MODE)) {
+			// ---- group 2: a genuinely different candidate the synthetic-class gate must refuse
+			int beforeReject = redefinitions();
+			long gatesBefore = gateRejected();
+			String acceptedReject = capture("reject");
+			out("reject.mixinAccepted", acceptedReject);
+			check("true".equals(acceptedReject),
+				"the refused candidate was really handed to the production capture entry (not silently ignored)");
+			awaitSettled();
+			int afterReject = redefinitions();
+			long gatesAfter = gateRejected();
+			out("reject.redefinitionsBefore", beforeReject);
+			out("reject.redefinitionsAfter", afterReject);
+			out("reject.gateRejectedDelta", gatesAfter - gatesBefore);
+			check(afterReject == beforeReject,
+				"the refused round performed zero redefinitions (" + beforeReject + " -> " + afterReject + ")");
+			check(gatesAfter > gatesBefore, "the synthetic-class gate really rejected a candidate (delta="
+				+ (gatesAfter - gatesBefore) + "), so the round was refused, not ignored");
+			check(blocked(TARGET), "the host is marked BLOCKED after the refusal (nothing was half-applied)");
+			check(pending().isEmpty() && pendingInner().isEmpty(),
+				"the capture list is empty after the refused round (take-and-clear, no silent retry): "
+					+ pending() + pendingInner());
+			String rejectedTrace = observe(target);
+			out("trace.afterReject", rejectedTrace);
+			check(rejectedTrace.equals(baseTrace),
+				"after the refusal the host still runs the previous candidate's behaviour (" + rejectedTrace + ")");
+
+			if ("reject-then-legal".equals(MODE)) {
+				// ---- group 3: a different, legal candidate in the same session must apply
+				int beforeRecovery = redefinitions();
+				String acceptedC = capture("c");
+				out("recovery.mixinAccepted", acceptedC);
+				check("true".equals(acceptedC), "the recovery candidate was handed to the same capture entry");
+				String recoveredTrace = awaitBehaviour(target, "anon-c", 30000L);
+				out("trace.recovered", recoveredTrace);
+				check(recoveredTrace.contains("handler@RETURN[anon-c!]"),
+					"the same session applied the new candidate: the handler now tags anon-c (" + recoveredTrace + ")");
+				check(!recoveredTrace.contains("anon-a") && !recoveredTrace.contains("anon-x"),
+					"no stale marker from the previous or refused candidate survived (" + recoveredTrace + ")");
+				check(redefinitions() > beforeRecovery,
+					"the recovery round really reached redefineClasses (" + beforeRecovery + " -> "
+						+ redefinitions() + ")");
+				check(sessionBefore.equals(sessionId()),
+					"the Mixin session is the same object as before the refusal (" + sessionBefore + ")");
+				check(count(recoveredTrace, "handler@") == 1,
+					"the handler still runs exactly once per call (" + count(recoveredTrace, "handler@") + ")");
+			}
+		}
+		out("redefinitions.total", redefinitions());
+		out("gateRejected.total", gateRejected());
+		return failures == 0 ? "GREEN" : "RED";
+	}
+
+	// ------------------------------------------------------------------ production driving
+
+	/** Boot Mixin with the carrier's host service and install Mixin's own transformer (no session rebuild later). */
+	static boolean boot() {
+		try {
+			MixinBootstrap.init();
+			IMixinService service = MixinService.getService();
+			if (!(service instanceof TestMixinService)) {
+				note("the live Mixin service is not the carrier's shim: " + service.getClass().getName());
+				return false;
+			}
+			MixinEnvironment env = MixinEnvironment.getDefaultEnvironment();
+			Object active = env.getActiveTransformer();
+			IMixinTransformer transformer = active instanceof IMixinTransformer ? (IMixinTransformer) active : null;
+			if (transformer == null) {
+				Class<?> cls = Class.forName("org.spongepowered.asm.mixin.transformer.MixinTransformer");
+				java.lang.reflect.Constructor<?> ctor = cls.getDeclaredConstructor();
+				ctor.setAccessible(true);
+				transformer = (IMixinTransformer) ctor.newInstance();
+				env.setActiveTransformer(transformer);
+			}
+			MixinEnvironment.getCurrentEnvironment().addConfiguration(CONFIG);
+			out("session", sessionId());
+			Instrumentation inst = RemoldAgentBridge.instrumentation();
+			out("instrumentation.real", inst != null);
+			// In a real host the platform plugin (fabric/forge/arc) runs this lifecycle entry, which registers the
+			// production re-weaving bridge; this carrier plays that part so the production path is the code under
+			// test instead of a hand-rolled stand-in.
+			out("plugin.bridgeRegistered", installMixinPlugin(inst));
+			return true;
+		} catch (Throwable t) {
+			note("boot failed: " + describe(t));
+			out("boot.failure", describe(t));
+			return false;
+		}
+	}
+
+	/** Run the mixin plugin's own init so the production re-weaving bridge is registered, as a platform would. */
+	static boolean installMixinPlugin(Instrumentation inst) {
+		try {
+			Class<?> cls = Class.forName("remold.mixin.MixinHotswapPlugin");
+			Object plugin = cls.getDeclaredConstructor().newInstance();
+			cls.getMethod("onAgentInit", Instrumentation.class).invoke(plugin, inst);
+			return true;
+		} catch (Throwable t) {
+			note("cannot install the mixin plugin: " + describe(t));
+			return false;
+		}
+	}
+
+	/** Hand a candidate to the production capture entry and report whether it was accepted as a mixin. */
+	static String capture(String candidate) throws Throwable {
+		Path dir = fixtures().resolve(candidate).resolve("mxat/mixin");
+		// Every class of the candidate goes into the service's resource root: the mixin *and* its anonymous inner
+		// class. Installing only the outer class was measured to fail - Mixin then reports "inner class bytecode is
+		// unavailable for mxat.mixin.TargetMixin$1", and the round never becomes a candidate at all.
+		List<Path> classes = new ArrayList<>();
+		try (java.util.stream.Stream<Path> stream = Files.list(dir)) {
+			stream.filter(f -> f.getFileName().toString().endsWith(".class")).forEach(classes::add);
+		}
+		Collections.sort(classes);
+		for (Path file : classes) {
+			Files.copy(file, resources().resolve("mxat/mixin").resolve(file.getFileName().toString()),
+				java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+		}
+		out("capture." + candidate + ".classes", classes.size());
+		byte[] data = Files.readAllBytes(dir.resolve("TargetMixin.class"));
+		Object accepted = MixinHotSwapBridge.handleIfMixin(MIXIN, data);
+		return String.valueOf(accepted);
+	}
+
+	static String captureAndObserve(Class<?> target, String candidate, String marker) throws Throwable {
+		String accepted = capture(candidate);
+		out("capture." + candidate + ".accepted", accepted);
+		check("true".equals(accepted), "candidate " + candidate + " was handed to the production capture entry");
+		return awaitBehaviour(target, marker, 30000L);
+	}
+
+	/**
+	 * Bounded wait for the behaviour change. The flush runs on the production worker thread, so the only honest signal
+	 * is the target's own trace - never a fixed sleep and never the capture list.
+	 */
+	static String awaitBehaviour(Class<?> target, String marker, long timeoutMs) throws Throwable {
+		long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+		String last = "";
+		while (System.nanoTime() < deadline) {
+			last = observe(target);
+			if (last.contains(marker)) return last;
+			Thread.sleep(25L);
+		}
+		return last;
+	}
+
+	/** Give the worker a moment to finish a round that is expected to do nothing, then report. */
+	static void awaitSettled() throws Throwable {
+		long deadline = System.nanoTime() + 3_000_000_000L;
+		while (System.nanoTime() < deadline) {
+			if (pending().isEmpty() && pendingInner().isEmpty() && blocked(TARGET)) return;
+			Thread.sleep(25L);
+		}
+	}
+
+	static String observe(Class<?> target) throws Throwable {
+		target.getMethod("reset").invoke(null);
+		Object instance = target.getDeclaredConstructor().newInstance();
+		Object value = target.getMethod("run").invoke(instance);
+		return String.valueOf(value) + " | " + String.valueOf(target.getMethod("trace").invoke(null));
+	}
+
+	// ------------------------------------------------------------------ observation of the system under test
+
+	static String sessionId() {
+		try {
+			Object service = MixinService.getService();
+			Object env = MixinEnvironment.getCurrentEnvironment();
+			return Integer.toHexString(System.identityHashCode(service)) + "/"
+				+ Integer.toHexString(System.identityHashCode(env));
+		} catch (Throwable t) {
+			return "unavailable:" + t;
+		}
+	}
+
+	static int redefinitions() {
+		synchronized (REDEFINED) {
+			return REDEFINED.size();
+		}
+	}
+
+	@SuppressWarnings("unchecked")
+	static Set<String> pending() {
+		return (Set<String>) MixinHotSwapBridge.field("PENDING");
+	}
+
+	@SuppressWarnings("unchecked")
+	static Map<String, Set<String>> pendingInner() {
+		return (Map<String, Set<String>>) MixinHotSwapBridge.field("PENDING_INNER");
+	}
+
+	static boolean blocked(String dotName) {
+		return MixinInnerClassBridge.isBlocked(dotName);
+	}
+
+	static long gateRejected() {
+		return MixinInnerClassBridge.counter("GATE_REJECTED");
+	}
+
+	// ------------------------------------------------------------------ plumbing
+
+	static Path resources() {
+		return Paths.get(System.getProperty("mxat.resources", ".")).toAbsolutePath();
+	}
+
+	static Path fixtures() {
+		return Paths.get(System.getProperty("mxat.fixtures", "b/fx")).toAbsolutePath();
+	}
+
+	static int count(String haystack, String needle) {
+		int n = 0;
+		for (int i = haystack.indexOf(needle); i >= 0; i = haystack.indexOf(needle, i + needle.length())) n++;
+		return n;
+	}
+
+	static void check(boolean ok, String message) {
+		checks++;
+		if (!ok) failures++;
+		out("check." + checks, (ok ? "PASS: " : "FAIL: ") + message);
+	}
+
+	static void note(String message) {
+		out("note." + (++notes), message);
+	}
+
+	static String describe(Throwable t) {
+		StringBuilder sb = new StringBuilder(String.valueOf(t));
+		for (Throwable c = t.getCause(); c != null; c = c.getCause()) sb.append(" <- ").append(c);
+		return sb.toString();
+	}
+
+	static void out(String key, Object value) {
+		System.out.println("OBS " + MODE + "." + key + " = " + value);
+	}
+
+	// ------------------------------------------------------------------ reflective bridges
+
+	/**
+	 * The product classes this carrier drives are public entry points; the two state accessors it observes are not, so
+	 * they are read reflectively and reported as <b>auxiliary</b> evidence only. Nothing is written through them.
+	 */
+	static final class MixinHotSwapBridge {
+
+		static Object handleIfMixin(String dotName, byte[] bytes) throws Throwable {
+			Class<?> cls = Class.forName("remold.mixin.MixinHotSwap");
+			return cls.getMethod("handleIfMixin", String.class, byte[].class).invoke(null, dotName, bytes);
+		}
+
+		static Object field(String name) {
+			try {
+				Class<?> cls = Class.forName("remold.mixin.MixinHotSwap");
+				java.lang.reflect.Field f = cls.getDeclaredField(name);
+				f.setAccessible(true);
+				Object value = f.get(null);
+				if (value instanceof Set) {
+					synchronized (value) {
+						return new java.util.LinkedHashSet<>((Set<?>) value);
+					}
+				}
+				if (value instanceof Map) {
+					synchronized (value) {
+						return new LinkedHashMap<>((Map<?, ?>) value);
+					}
+				}
+				return value;
+			} catch (Throwable t) {
+				return Collections.emptyMap();
+			}
+		}
+	}
+
+	static final class MixinInnerClassBridge {
+
+		static boolean isBlocked(String dotName) {
+			try {
+				Class<?> cls = Class.forName("remold.mixin.MixinInnerClassHotSwap");
+				Method m = cls.getDeclaredMethod("isBlocked", String.class);
+				m.setAccessible(true);
+				return Boolean.TRUE.equals(m.invoke(null, dotName));
+			} catch (Throwable t) {
+				return false;
+			}
+		}
+
+		static long counter(String name) {
+			try {
+				Class<?> cls = Class.forName("remold.mixin.MixinInnerClassHotSwap");
+				java.lang.reflect.Field f = cls.getDeclaredField(name);
+				f.setAccessible(true);
+				Object value = f.get(null);
+				return value instanceof java.util.concurrent.atomic.AtomicInteger
+					? ((java.util.concurrent.atomic.AtomicInteger) value).get() : -1L;
+			} catch (Throwable t) {
+				return -1L;
+			}
+		}
+	}
+
+	/** The real instrumentation, wrapped so the carrier can count what the JVM was actually asked to redefine. */
+	static final class RemoldAgentBridge {
+
+		static Instrumentation instrumentation() {
+			try {
+				Class<?> cls = Class.forName("remold.RemoldAgent");
+				Instrumentation real = (Instrumentation) cls.getMethod("getInstrumentation").invoke(null);
+				if (real == null) return null;
+				if (Proxy.isProxyClass(real.getClass())) return real;
+				Instrumentation proxy = (Instrumentation) Proxy.newProxyInstance(
+					MixinCaptureProbe.class.getClassLoader(), new Class<?>[] {Instrumentation.class},
+					new Recorder(real));
+				cls.getMethod("swapInstrumentationForTest", Instrumentation.class).invoke(null, proxy);
+				return proxy;
+			} catch (Throwable t) {
+				note("cannot wrap the instrumentation: " + describe(t));
+				return null;
+			}
+		}
+
+		static Object redefineDynamic(Class<?> target, byte[] bytes) {
+		try {
+			Class<?> cls = Class.forName("remold.RemoldAgent");
+			return cls.getMethod("redefineDynamic", Class.class, byte[].class).invoke(null, target, bytes);
+		} catch (Throwable t) {
+			note("redefineDynamic failed: " + describe(t));
+			return "error:" + describe(t);
+		}
+	}
+
+	static final class Recorder implements InvocationHandler {
+
+			private final Instrumentation delegate;
+
+			Recorder(Instrumentation delegate) {
+				this.delegate = delegate;
+			}
+
+			@Override
+			public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+				if ("redefineClasses".equals(method.getName()) && args != null && args.length == 1
+					&& args[0] instanceof ClassDefinition[]) {
+					for (ClassDefinition definition : (ClassDefinition[]) args[0]) {
+						REDEFINED.add(definition.getDefinitionClass().getName());
+					}
+				}
+				try {
+					return method.invoke(delegate, args);
+				} catch (java.lang.reflect.InvocationTargetException e) {
+					throw e.getCause();
+				}
+			}
+		}
+	}
+}

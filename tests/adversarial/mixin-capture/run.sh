@@ -48,14 +48,19 @@ fi
 
 # ---- the row must run this round's artefacts; otherwise the verdict is INCONCLUSIVE, never PASS (AF-X01's lesson)
 AGENT_JAR="$ROOT/core/build/libs/remold-agent.jar"
-newer_src="$(find "$ROOT/core/src" "$ROOT/plugin-mixin/src" "$ROOT/tests/src" -name '*.java' \
-             -newer "$AGENT_JAR" -print -quit 2>/dev/null)"
+# The jar only carries core; plugin-mixin and tests are consumed as class directories, so each output is compared
+# with its own sources. A mutation that was never rebuilt must never be reported as a kill (AF-X01), so the build
+# above runs whenever a source is newer, and these checks only confirm the result.
+newer_src="$(find "$ROOT/core/src" -name '*.java' -newer "$AGENT_JAR" -print -quit 2>/dev/null)"
 [ -z "$newer_src" ] || { echo "INV3B-INCONCLUSIVE: $newer_src is newer than the agent jar ($AGENT_JAR)" >&2; exit 3; }
 JAR_SHA="$(sha256sum "$AGENT_JAR" | cut -d' ' -f1)"
 # plugin-mixin and tests are compiled separately from the agent jar, so each is checked against its own sources;
 # comparing them to the jar would fail on a tree that is perfectly fresh.
-for pair in "plugin-mixin/src:plugin-mixin/build/classes/java/main" "tests/src:tests/build/classes/java/main"; do
+# sentinels, not directories: a directory's mtime does not move when a file inside it is rewritten
+for pair in "plugin-mixin/src:plugin-mixin/build/classes/java/main/remold/mixin/MixinReWeaver.class" \
+            "tests/src:tests/build/classes/java/main/remold/RemoldAgent.class"; do
   src="$ROOT/${pair%%:*}"; out="$ROOT/${pair##*:}"
+  [ -f "$out" ] || continue
   stale="$(find "$src" -name '*.java' -newer "$out" -print -quit 2>/dev/null)"
   [ -z "$stale" ] || { echo "INV3B-INCONCLUSIVE: $stale is newer than $out" >&2; exit 3; }
 done
@@ -79,10 +84,12 @@ for v in v1 reject c; do
     2>"$OUT/logs/fixture-$v.log" || {
     echo "INV3B-INCONCLUSIVE: fixture $v does not compile" >&2; exit 3; }
 done
-rm -rf "$B/fx/mixin"; mkdir -p "$B/fx/mixin"
-"$JBR/bin/javac" -proc:none -nowarn --release 13 -d "$B/fx/mixin" -cp "$CP:$B/fx/v1" \
-  $(find "src/fixture/mixin" -name '*.java') 2>"$OUT/logs/fixture-mixin.log" || {
-  echo "INV3B-INCONCLUSIVE: the mixin fixture does not compile" >&2; exit 3; }
+for v in mixin mixin2; do
+rm -rf "$B/fx/$v"; mkdir -p "$B/fx/$v"
+"$JBR/bin/javac" -proc:none -nowarn --release 13 -d "$B/fx/$v" -cp "$CP:$B/fx/v1" \
+  $(find "src/fixture/$v" -name '*.java') 2>"$OUT/logs/fixture-$v.log" || {
+  echo "INV3B-INCONCLUSIVE: the $v fixture does not compile" >&2; exit 3; }
+done
 cat > "$B/res-base/mxat.mixins.json" <<'JSON'
 {
   "required": true,
@@ -102,7 +109,7 @@ mkdir -p "$B/probe/META-INF/services"
 printf 'mxat.TestMixinService\n' > "$B/probe/META-INF/services/org.spongepowered.asm.service.IMixinService"
 printf 'mxat.TestGlobalPropertyService\n' > "$B/probe/META-INF/services/org.spongepowered.asm.service.IGlobalPropertyService"
 
-MODES="legal-baseline reject-only reject-then-legal"
+MODES="legal-baseline reject-only reject-then-legal capture-lifecycle"
 PROBE="$("$JBR/bin/java" -cp "$B/probe:$CP" MixinCaptureProbe --list-modes | awk '{print $2}' | tr '\n' ' ')"
 [ "$(printf '%s\n' $PROBE | tr ' ' '\n' | sort | tr '\n' ' ')" = "$(printf '%s\n' $MODES | tr ' ' '\n' | sort | tr '\n' ' ')" ] || {
   echo "INV3B-FAIL: probe rows and script rows disagree: [$PROBE]" >&2; exit 1; }

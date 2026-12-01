@@ -56,6 +56,7 @@ public final class MixinCaptureProbe {
 		MODES.put("legal-baseline", "green");
 		MODES.put("reject-only", "green");
 		MODES.put("reject-then-legal", "green");
+		MODES.put("capture-lifecycle", "green");
 	}
 
 	public static void main(String[] args) throws Throwable {
@@ -151,6 +152,7 @@ public final class MixinCaptureProbe {
 	static String runRow() throws Throwable {
 		if (!boot()) return "INCONCLUSIVE";
 		String sessionBefore = sessionId();
+		if ("capture-lifecycle".equals(MODE)) return captureLifecycle();
 		Class<?> target = Class.forName(TARGET, true, MixinCaptureProbe.class.getClassLoader());
 		out("trace.loaded", observe(target));
 
@@ -199,6 +201,62 @@ public final class MixinCaptureProbe {
 		out("redefinitions.total", redefinitions());
 		out("pending.after", pending() + "/" + pendingInner());
 		return failures == 0 ? "GREEN" : "RED";
+	}
+
+	/**
+	 * The capture list's own lifecycle, which is reachable without any refusal: the same candidate twice (the second
+	 * must not be re-applied), then a different candidate (it must be captured independently, not merged with or
+	 * blocked by the previous round), and never more than one redefinition of the target per round.
+	 */
+	static String captureLifecycle() throws Throwable {
+		Class<?> target = Class.forName(TARGET, true, MixinCaptureProbe.class.getClassLoader());
+		String accepted = capture("mixin");
+		check("true".equals(accepted), "the mixin was handed to the production capture entry");
+		String first = awaitBehaviour(target, "handler@RETURN", 20000L);
+		out("trace.first", first);
+		check(first.contains("handler@RETURN;"), "the first capture applied (" + first + ")");
+
+		// same bytes again: the product must not re-apply an identical candidate
+		int beforeSame = redefinitions();
+		String sameAccepted = capture("mixin");
+		out("same.accepted", sameAccepted);
+		awaitSettledQuiet(2000L);
+		int afterSame = redefinitions();
+		out("same.redefinitionsBefore", beforeSame);
+		out("same.redefinitionsAfter", afterSame);
+		check(afterSame == beforeSame,
+			"capturing the identical candidate did not redefine the target again (" + beforeSame + " -> "
+				+ afterSame + ")");
+
+		// a different candidate must be captured on its own, not folded into a stale queue entry
+		Files.copy(fixtures().resolve("mixin2").resolve("mxat/mixin/TargetMixin.class"),
+			resources().resolve("mxat/mixin/TargetMixin.class"),
+			java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+		int beforeNew = redefinitions();
+		byte[] data = Files.readAllBytes(fixtures().resolve("mixin2").resolve("mxat/mixin/TargetMixin.class"));
+		Object newAccepted = MixinHotSwapBridge.handleIfMixin(MIXIN, data);
+		out("new.accepted", newAccepted);
+		String second = awaitBehaviour(target, "handler@SECOND", 20000L);
+		out("trace.second", second);
+		check(second.contains("handler@SECOND;"), "the different candidate applied on its own (" + second + ")");
+		int afterNew = redefinitions();
+		out("new.redefinitionsBefore", beforeNew);
+		out("new.redefinitionsAfter", afterNew);
+		check(afterNew - beforeNew == 1,
+			"one new candidate produced exactly one redefinition of the target (" + (afterNew - beforeNew) + ")");
+		check(count(second, "handler@") == 1, "the handler runs exactly once per call (" + count(second, "handler@") + ")");
+		out("pending.after", pending() + "/" + pendingInner());
+		check(pending().isEmpty() && pendingInner().isEmpty(),
+			"the capture list is drained after the rounds (" + pending() + pendingInner() + ")");
+		return failures == 0 ? "GREEN" : "RED";
+	}
+
+	static void awaitSettledQuiet(long timeoutMs) throws Throwable {
+		long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+		while (System.nanoTime() < deadline) {
+			if (pending().isEmpty() && pendingInner().isEmpty()) return;
+			Thread.sleep(25L);
+		}
 	}
 
 	/** Hand a host candidate to the production redefinition entry (this is the round the layout gate judges). */

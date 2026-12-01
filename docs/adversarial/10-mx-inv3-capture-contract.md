@@ -101,6 +101,19 @@
 且读者扫描能看见真实宿主读者），或先修读者扫描的作用域——后者属于产品侧问题，需另开最小修复 PR。
 
 
+## 2.2 止损结论（第二批收口）
+
+两轮上限用完，**本环境无法构造 Mixin 拒绝**——这是本批的有效结论，不再拓宽触发面。三条路径读数：
+
+| 路径 | 候选 | 期望 | 实测读数 |
+|:--|:--|:--|:--|
+| R2 合成类闸 | 混入匿名内部类的 mixin | 闸拒绝 | `field table vs loaded: loaded=[] fresh=[val$cir; this$0;]` → `pre-generated 1 synthetic inner class(es)` → `NoClassDefFoundError: mxat/app/Target$Anonymous$<hash>` |
+| R3 字段 | 删字段 / 改字段类型 | `REMOVED_FIELD` / `CHANGED_FIELD_TYPE` | 接受；`[MIXIN-ALIGN] retained 1 tombstone field(s) … ([countI]/[countJ])`、`dangling=0` |
+| R3 方法 | 删除载体真调的 `tag()`（直接 `invokevirtual`） | 拒绝 | 接受；`[LAYOUT-READERS] scanned 1 class(es) … dangling=0`，随后载体抛 `NoSuchMethodError` |
+
+登记为风险 41（覆盖面边界）与风险 42（`LAYOUT-READERS` 扫描范围，已观测未定位）。第二批的可交付部分是
+**合法基线 + 捕获列表生命周期**（同会话、`bootCount=1`），拒绝两行保持 `INCONCLUSIVE`。
+
 ## 3. 拒绝前后的状态转移表
 
 以 R2 的一轮为例（目标 `T`，合成类 `S`，捕获列表 X → 被拒；随后改为 Y）：

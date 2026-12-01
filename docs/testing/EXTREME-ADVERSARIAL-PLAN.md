@@ -34,11 +34,11 @@
 **证据校验机制**：`plan.tsv` 每行的 `evidence` 列是 `PATH#Symbol`（`;` 分隔）。`check.sh` 逐行验证
 ① 状态∈五枚举；② 每个 PATH 在仓库内真实存在；③ `EXISTING` 行至少一个 Symbol，且该 Symbol 以
 `方法名(` 或整词形式出现在该载体里（防止截断名/凭空名蒙混）；④ 数据行数 = 表头 `# COUNT 74`。
-**本表通过**：`PLAN AUDIT OK`，实测 `rows=74 declared=74`、`EXISTING=23 MISSING=16 NEEDS_REAL_JBR=2 PARTIAL=33 UNVERIFIED=0`（读数原样取自 `bash tests/adversarial/plan-audit/check.sh` 的输出，不手算；换版本重跑后同步改这一行）。
+**本表通过**：`PLAN AUDIT OK`，实测 `rows=74 declared=74`、`EXISTING=24 MISSING=15 NEEDS_REAL_JBR=2 PARTIAL=33 UNVERIFIED=0`（读数原样取自 `bash tests/adversarial/plan-audit/check.sh` 的输出，不手算；换版本重跑后同步改这一行）。
 
 ## 2. 七方向大表（74 行）
 
-计数：`EXISTING=23`、`PARTIAL=33`、`MISSING=16`、`NEEDS_REAL_JBR=2`、`UNVERIFIED=0`（合计 74 行，与 `plan.tsv` 的 `# COUNT 74` 同口径；数字取自 `check.sh` 的实测输出，不手算）。
+计数：`EXISTING=24`、`PARTIAL=33`、`MISSING=15`、`NEEDS_REAL_JBR=2`、`UNVERIFIED=0`（合计 74 行，与 `plan.tsv` 的 `# COUNT 74` 同口径；数字取自 `check.sh` 的实测输出，不手算）。
 
 > `env` 列：`stock`＝标准 HotSpot 即可；`JBR`＝需要增强重定义运行时；`real`＝需要真实游戏/服务端。
 > 一行同时有 stock 与 JBR 证据时以缺口所需环境为准。
@@ -56,7 +56,7 @@
 | IF-X08 | 依赖链中间失败隔离：中间节点失败不得污染上下游 | **PARTIAL** | `InitFixBatchLoopTest.java#batchFailureIsolatesBadInstancesRespectsBudgetAndPropagatesFatalLinkageError` | 隔离在“同批逐实例”层有断言；跨类依赖链（A→B→C 中间失败）无夹具 | stock |
 | IF-X09 | 连续多轮初值修改与 FieldLedger 代际 | **EXISTING** | `RemovedFieldDebtTest.java#deletingTheFieldReleasesOnlyItsOwnDebt`<br>`LedgerResetAndBootstrapSlotTest.java#resetClearsForgottenCounters` | 代际台账的“删除即释放本字段债务”与“重置清计数”都有断言；连续多轮由 VCS 探针补充（见 PH-X10） | stock |
 | IF-X10 | 同字段多线程竞争 CAS（条件写不得覆盖新值） | **PARTIAL** | `UpdateRefConcurrencyTest.java#testCompositeActionConcurrency`<br>`InitFixBatchLoopTest.java#batchConditionalExpectedWritesAndRecordsReplayStats` | 有并发容器与条件写计数断言；缺少“两个线程同时按旧初值 CAS 打同一字段，只有一个成功、另一个跳过”的终局；红图谱 m05 显示 PENDING 弱键本身无测试（docs/testing/01-mutation-red-map.md）。**该终局的最小夹具载体由 ICAS 批次并行建立**（`tests/adversarial/initfix-cas/`），合流后改判并回填路径 | JBR |
-| IF-X11 | `PENDING` 弱键的生命周期（不变量 2：`synchronizedMap(WeakHashMap<Class<?>, PendingPatch>)`，值不得持 `Class<?>` 强引用，5 分钟 TTL 清扫） | **MISSING** | `docs/testing/01-mutation-red-map.md#m05` | 红图谱 m05 把 `PENDING` 的 `WeakHashMap` 改成 `IdentityHashMap` 后 **survived**：全仓没有任何 JUnit 断言检查"弱键契约"（没有弱引用/GC 断言，`BatchHotpathOptimizationTest` 只断言"没有 pending 时不探测"），`PendingPatch` 是否反向持 `Class<?>` 也没有字节码/字段层面的断言。本行**只登记缺口，不代表已消除**：本轮不新增载体、不改 `core/`；最小的可验证形态是"登记一条 pending → 丢掉所有强引用 → 显式 full GC → 弱表条目消失"，外加"`PendingPatch` 的字段表里不出现 `java.lang.Class` 类型"。载体建立后改判并回填路径 | stock |
+| IF-X11 | `PENDING` 弱键的生命周期（不变量 2：`synchronizedMap(WeakHashMap<Class<?>, PendingPatch>)`，值不得持 `Class<?>` 强引用，5 分钟 TTL 清扫） | **EXISTING** | `tests/adversarial/pending-lifecycle/run.sh#indirect-graph`<br>`tests/adversarial/pending-lifecycle/run.sh#ttl-expired`<br>`tests/adversarial/pending-lifecycle/run.sh#re-registration` | 10 行独立子 JVM：值对象图静态走查（`classEdges`/`loaderEdges`/`hostInstanceEdges` 均 none，含 `ConstantInitSpec.value` 与 `ReplayField.expected/newRaw` 两条间接路径）+ 一次性 Loader 的真实回收（`WeakReference`+`ReferenceQueue`+有界等待，读数 28~35ms；单次 `System.gc()` 不算通过，预算内未确认判 INCONCLUSIVE）；A 类卸载路径与 B 类 TTL 路径分开判；`afterRedefineFailed` 立即注销（0ms）且二次通知幂等；三路并发终止唯一、无死锁；双 Loader 同名类互不影响；两条负对照。变异 M1「到期不记账」/M2「提前清理」分别由 `ttl-expired` / `ttl-live-control` 击杀（`killed=2 survived=0`）。观察：同一 Class 再次注册时被替代补丁的欠账被静默丢弃——`re-registration` 行声明为 red 并附最小修复方案，本批不改 `core/` | stock |
 | LA-X01 | 100 个相似 Lambda 中间插入一个：旧 callsite 不得错绑 | **EXISTING** | `LambdaAlignTortureTest.java#appendingLambdaShiftsEveryOldSlot`<br>`LambdaAlignTortureTest.java#multiRoundInsertionKeepsEveryOldSlot` | 插入位移 + 多轮插入后每个旧槽位仍绑旧体的断言；规模为夹具生成而非字面 100 | stock |
 | LA-X02 | 100 个相似匿名类重排 | **EXISTING** | `anon-bulk/run.sh#bulk-reorder-t1`<br>`anon-bulk/run.sh#bulk-reorder-modified`<br>`anon-bulk/run.sh#bulk-edit-distinct` | 真实 javac 生成 100 个匿名类 + 真实 JBR 增强重定义；终局 Oracle 是逐个旧存活实例调用**自己的业务方法**报回自己身份（不用类名/映射计数/日志），8 场景 × 3 固定种子 = 24 行、错误映射 0，删除/前插/三轮连排均不串位；变异 M1（注入静默错配）与 M2（跳过重定义）均被击杀。缺口：实例方法、捕获外部状态、嵌套匿名、接口/枚举宿主、Kotlin 匿名对象未覆盖 | JBR |
 | LA-X03 | 同形 N 对 N 歧义（多个结构相同候选） | **EXISTING** | `anon-ambiguity/run.sh#analysis`<br>`anon-ambiguity/run.sh#commit`<br>`anon-ambiguity/run.sh#live`<br>`anon-ambiguity/run.sh#naive-ordinal` | 真实 javac 造出 3 个**全证据面不可区分**的候选（`distinct_shapes=1 of 3`、`distinct_hashes=3 of 3`），三层分开判：分析层严格模式拒绝整组并点名“缺唯一证据”、提交层三旧类全成孤儿且新类推到新编号、实例层零次重定义且旧实例跑旧版本；两组对照证明不误拒唯一证据组（2/2 正确配对），`naive-ordinal` 伪双射变异只红一条（`kept=0/3`）⇒“静默对调旧实例实现”这一风险经实测存在。缺口：`LayoutGate` 布局判定、深度 >1 级联树未覆盖 | JBR |

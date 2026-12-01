@@ -228,7 +228,7 @@
 
 | 机制 / 条目 | 状态 | 规范章节 | 落地位置 | 验收证据与决策依据 |
 |:---|:---:|:---|:---|:---|
-| 五条核心不变量 | ✅ | [`AGENTS.md`](../AGENTS.md) §2 | `InitFix` 主流程入口与熔断保护 | 未初始化守卫、PENDING 弱键 (5min TTL)、PatchReport 解耦、LinkageError 窄熔断、afterRedefineFailed 立即注销；`initFixOracle` 51 场景 / 350 断言持续守卫 |
+| 五条核心不变量 | ✅ | [`AGENTS.md`](../AGENTS.md) §2 | `InitFix` 主流程入口与熔断保护 | 未初始化守卫、PENDING 弱键 (5min TTL)、PatchReport 解耦、LinkageError 窄熔断、afterRedefineFailed 立即注销；`initFixOracle` 51 场景 / 350 断言持续守卫；`tests/adversarial/pending-lifecycle` 10 行分开验弱键回收、TTL 欠账、失败注销、并发终止与双 `ClassLoader` 隔离 |
 | 批次级单次堆遍历（同一批 K 个类的实例收集 / 存活预探测） | ✅ | [`05-jvmti-heap.md`](initfix/05-jvmti-heap.md) §「批次实例收集」 | `LibTool.getInstancesBatch` / `hasLiveInstancesBatch`（native `nGetInstancesBatch` / `nHasLiveInstancesBatch`）；`InitFix.beginBatchInstanceCollection` / `takeBatchInstances`；`RemoldAgent.setLivenessBatch` / `prefetchBatchLiveness` | `initFixBatchScanProbe`：`[0]` 最小复现（4 类×3 实例，单次/切块/重复三种形态，守局部帧生命周期）、`[1]` 真实活实例 `SELF` vs `INCLUDE_SUBCLASSES` 终局断言、`[2]` K=1/4/8/16/64 开/关读数（K=16 collect 145.0→52.4 ms、K=64 632.3→268.9 ms，逐轮交替 21 轮）、`[4]` 布局门 K=64 零实例类 64 次→1 次遍历、`[5]` 20 万无关对象大堆对照（K=64 批 357.9 ms vs 逐类 779.6 ms，结果逐项相等）；`BatchHeapScanEquivalenceTest` 等价门禁（含不在 targets 里的存活子类、分块遍历次数）；`BatchLivenessPrefetchTest` 带去触发对照；变异检查 3/3 击杀（丢子类→多态等价红；批收集退化逐类→遍历次数红；恢复修复前局部帧生命周期→探针 `[0]` 与大堆对照红）。**口径**：实例收集分块上限 16（检索 tag 预算）、存在性探测上限 64；K<8 不接合（一次批遍历 ≈9 倍单类遍历）；`core/libs/*.so` 未随本批重编，旧库走逐类降级 |
 | 离线元数据契约 (`ClassHierarchyOracle`) | ✅ | [`01-safety-gate.md`](initfix/01-safety-gate.md) §5 | `ClassHierarchyOracle` / `HierarchyTreeOracle` | 全程无类加载；流式字节码扫描；`AnnotationTransformer.HierarchyTree` 底座支撑 |
 | 新增字段遮蔽祖先同名字段（DCEVM 迁移复制继承值） | ✅ | [`03-runtime-driver.md`](initfix/03-runtime-driver.md) §3（写入协议）、[`01-safety-gate.md`](initfix/01-safety-gate.md) §1 | `InitFix.detectShadowedAddedFields` / `InitFix.synthesizeZeroValueShadowExtracts` / `ClassHierarchyOracle.findInheritedField` / `HotswapBridge.KIND_CONDITIONAL_ANCESTOR` | 分析期只用字节码元数据按**重定义前**层级定位祖先链上最近的同名同描述符声明（不含被重定义类自身；DCEVM 迁移复制的就是旧层级那条声明的值，按批次新字节码解析会让比较基准随补丁顺序漂移），运行期以该祖先字段在同实例上的读数作为条件 CAS 的期望值：**只有**等于祖先读数才按新初值回写，其余一律跳过并 warn（含槽位恰好等于类型默认值的情形——期望值从来不是类型默认值，那是普通条件写的口径）。**访问权限不是边界**：DCEVM 迁移复制不区分访问权限，`private`/跨包包内祖先照常采纳，运行期祖先读数走完整权限 lookup；只有静态性不符与不可解析的超类链 fail-closed 退回零值 CAS 并 warn，运行期 bootstrap 复核同一口径（链接失败只隔离该字段）。**T0 例外**：遮蔽新增字段不参与 T0 零值等价判定（存量槽位是继承值、不是类型默认值），“只声明不赋值”的形态补一份“压入类型零值 + 写字段”的合成切片，显式写回新初值（可能是 0）。**已知保守边界**：同一批 Stage B 里祖先字段若被 `@RemoldReinit` 先改写成新值，期望值与迁移副本对不上 → 保守跳过（漏补而非误写），刻意不改成强制写。非遮蔽新增字段语义不变。实测 JBR 21.0.8 + DCEVM `:tests:shadowFieldProbe`（三层夹具 `BaseG0 -> MidG1 -> LeafG2` + 匿名子类实例）：`mid.x=200`/`mid.bx=15`/`mid.mx=31`、祖先槽位 `10/10`、`leaf.x=300`、`leaf.lx=540`、`anon.lx=540`，下一轮 `v3m=46`/`v3l=586`/anon `586`；T0 组 `zero.x=0`/`bare.x=0`（祖先仍 10/10）；private 组 `sub.x=200`（私有槽位仍 10）；单测 `ShadowFieldInitFixTest` 22 例；变异检查见 `docs/battles/` 战报 |
@@ -876,6 +876,24 @@
   自定义 `readObject` 与复杂对象图未测。
 - **关联设计规范**：[`01-ph-x08-phase0-triage.md`](serialization/01-ph-x08-phase0-triage.md)、
   [`04-target-design.md`](initfix/04-target-design.md) §1（两阶段与布局语义）。
+- **关联架构决策**：无。
+
+### 风险 37：同一 `Class` 再次注册补丁时，被替代补丁的未补字段欠账被静默丢弃
+
+- **风险描述与底层机制**：`InitFix.PENDING` 的 value（`PendingPatch`）在**被新一轮注册覆盖**时只做
+  `PENDING.remove(host)`，随后按**当前**类的 diff 重新规划；被摘除补丁从未写入的字段既不在新计划里（它们已经存在于
+  类结构中，不会再出现在 diff 里），也没有进 `FieldLedger`——与另外三条终止路径（`cleanupStalePatches` /
+  `afterRedefineFailed` / `discardPending`，都会把非 `replay` 任务记入台账）不一致，属于永久遗忘。
+- **触发条件**：同一宿主类连续两轮 `transform` 之间没有 `afterRedefine`/`afterRedefineFailed`/`discardPending`
+  消费掉旧补丁（快速连续热更、或上一轮补丁窗口被错过之后紧接着又来一轮）。
+- **当前处置（待修）**：观测与最小修复方案见 [`docs/adversarial/07-if-x11-pending-lifecycle.md`](adversarial/07-if-x11-pending-lifecycle.md) §5
+  （在 `transformNow` 的 `PENDING.remove` 处保留被摘除补丁，对 `replay() == false` 的任务
+  `ledgerPutIfAbsent(..., "previous pending patch replaced before apply")`，不需要给 `PendingPatch` 加字段）。载体
+  `tests/adversarial/pending-lifecycle` 的 `re-registration` 行把它声明为 **red**，`--strict` 要求"实际=声明"，
+  修好后必须同步把声明改成 green，否则门禁以"声明过期"报红。
+- **边界**：只覆盖 `PENDING` 这一条路径；`RemoldAgent` 自己的按宿主命名缓存（`bytecodeCache` 等）是否钉住宿主未测；
+  `@RemoldReinit` / L1 通道未纳入。
+- **关联设计规范**：[`02-closure-and-ledger.md`](initfix/02-closure-and-ledger.md) §2、`03-runtime-driver.md`。
 - **关联架构决策**：无。
 
 ## 6. 框架集成插件与资源热更新 (Framework Plugins & Asset Hot-Reload)

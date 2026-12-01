@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+- **Added**：Mixin 线的离线测试底座——`tests/adversarial/mixin-at` 自建 `MixinService` shim（8 个抽象成员 +
+  `getPrimaryContainer()` / `IGlobalPropertyService` / `asm-commons` 三个清单外必需项），在普通 JVM 里装起真实的
+  `MixinTransformer`，于是 `@At` 能被真实解析而不再依赖手写 ASM 模拟注入。用它可以观测「`@At("RETURN")` 热更成
+  `@At("HEAD")`」的终局：trace 由目标类自己写入，v1 `enter;body;exit;handler@RETURN;` → v2
+  `handler@HEAD;enter;body;exit;`，每调用恰好一次、旧位置消失。覆盖面与边界（sided 被静默跳过、refmap 未覆盖、
+  只验 RETURN/HEAD）见 `docs/status.md` 风险 40。
 - **Fixed（测试基础设施）**：探针的"新鲜度"判据此前只比较**探针 classpath 里的** core 类与 `core/build/classes/java/main`
   的产物，而 Gradle 探针任务的 classpath 正是构建目录，真正被 `-javaagent` 执行的那份 jar 从未被取证——于是"jar 陈旧 /
   jar 被人替换 / 加载了别的版本"三种形态下判据照样变绿（实测：陈旧 `-javaagent` jar + 新鲜构建产物 → 退出码 0）。

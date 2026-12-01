@@ -929,6 +929,26 @@
   （七行读数、五类场景、`INCONCLUSIVE` 触发条件、两次假存活经过、整段字节归一化的否证）。
 - **关联架构决策**：无。
 
+### 风险 40：Mixin 离线路线的残余面（测试基础设施边界，非产品缺陷）
+
+- **风险描述与底层机制**：`tests/adversarial/mixin-at` 为了能在离线 JVM 里观测 `@At`，自建了一个
+  `MixinService` shim（`MixinServiceAbstract` 的 8 个抽象成员 + 3 个清单外必需项：非 null 的
+  `getPrimaryContainer()`、独立的 `IGlobalPropertyService` 注册、`asm-commons` 上 classpath），并反射创建
+  `MixinTransformer` 后用 `MixinEnvironment.setActiveTransformer` 装入。这套底座能解析 `@At`，但它的覆盖面由
+  shim 的能力边界决定，而非由产品边界决定——shim 没有平台 agent、没有 side 判定、没有 refmap 支持。
+- **触发条件**：任何超出「非 sided、无混淆映射、单 handler、少数 `@At` 取值」的 mixin 形态——该载体会**静默跳过**
+  或直接不适用，而不会被判红。
+- **当前处置（已接受的测试边界）**：载体在 `docs/adversarial/09-mx-x02-at-injection.md` §7 与本条同时登记缺口；
+  既有 mixin 断言未改动。**性质**：这是测试基础设施边界，不是产品缺陷；产品侧未发现缺陷，本线未改
+  `core/`、`plugin-mixin/` 与 `tests/build.gradle`。
+- **残余面**：①**sided mixin 在此环境被静默跳过**（只留一行 `sided mixins will not be applied` warning）；
+  ②**refmap / 混淆映射未覆盖**；③`@At` 只覆盖 `RETURN`→`HEAD` 这一对（`@At(value="INVOKE", target=…)`、
+  `@At("TAIL")`、多 handler 未验）；④**未经 debounce/trigger 层**（`MixinHotSwap.flushPendingTargets`）与 agent
+  侧补丁流水线，热更是直接 `reweave` + `reload` + `redefineClasses`。
+- **关联设计规范**：[`docs/mixin/`](mixin/)、[`../tests/adversarial/mixin-at/README.md`](../tests/adversarial/mixin-at/README.md)
+  （shim 成员清单与三个静默陷阱）、[`09-mx-x02-at-injection.md`](adversarial/09-mx-x02-at-injection.md)。
+- **关联架构决策**：无。
+
 ## 6. 框架集成插件与资源热更新 (Framework Plugins & Asset Hot-Reload)
 
 插件 SPI 契约：[`api/src/remold/HotswapPlugin.java`](../api/src/remold/HotswapPlugin.java)

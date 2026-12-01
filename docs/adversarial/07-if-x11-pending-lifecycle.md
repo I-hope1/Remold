@@ -73,7 +73,7 @@ graph.nodesVisited     ≈ 100（深度 ≤ 8，只跟实例字段，不跟 stat
 
 读数：`mutation-check: killed=2 survived=0`。
 
-## 5. 观测到的语义缺口（待修债务，未修，附最小修复方案）
+## 5. 语义缺口：修复前观测与修复后读数（风险 38，`114fb38` 已修）
 
 **同一 `Class` 再次注册补丁时，被替代补丁的未补字段欠账被静默丢弃。**
 
@@ -89,7 +89,10 @@ graph.nodesVisited     ≈ 100（深度 ≤ 8，只跟实例字段，不跟 stat
   `plan().allTasks()` 中 `replay() == false` 的字段执行
   `ledgerPutIfAbsent(host, task.fieldName(), "previous pending patch replaced before apply")`，
   与 `afterRedefineFailed` 逐条对齐；不需要给 `PendingPatch` 加字段。
-- 该行在载体里声明为 **red**（`MODES` 表），`--strict` 要求"实际=声明"：修好后必须把声明改成 green，
+- **修复后读数**：`re-registration` 转绿（`ledgerAfterSecondRegistration` 为空是正确结果——台账并集当场把
+  `label` 重新纳入新补丁计划，判据改为"新计划 ∪ 台账"仍被跟踪）；新增 `supersede-multifield` / `supersede-chain` /
+  `supersede-reason-precedence` / `supersede-not-applied` / `supersede-race` 五行；变异 revert 实现后 `--strict` 变红。
+- 修复前该行在载体里声明为 **red**（`MODES` 表），`--strict` 要求"实际=声明"：修好后必须把声明改成 green，
   否则门禁会以"声明过期"报红。
 
 ## 6. 未覆盖

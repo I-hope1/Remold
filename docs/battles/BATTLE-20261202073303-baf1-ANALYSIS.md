@@ -1,5 +1,7 @@
 # 战报 · 战役 battle-20261202073303-baf1
 
+> **文档类型**：审计记录（战役实证战报；全局实现状态以 [docs/status.md](../status.md) 为准）
+
 > 生成时间 2026-12-02T07:40:25.014Z · 阶段 reported · 基线 feat/dangling-inventory@2868c0356d8e · 证据 6 条（已作废 0）
 
 ## 1. 目标

@@ -69,6 +69,10 @@ The batch then moved to R3 (the layout gate) and measured two more shapes, both 
 | field removed / field type changed | `REMOVED_FIELD` / `CHANGED_FIELD_TYPE` | accepted — `alignMixinGeneratedMembers` keeps the old field as a tombstone, layout unchanged, `LAYOUT-READERS dangling=0` |
 | method the carrier really calls, removed | dangling reader refused | accepted — `LAYOUT-READERS scanned 1 class(es) … dangling=0`, and the carrier then throws `NoSuchMethodError` at the call site |
 
+The `dangling=0` reading above depends on that counter and is affected by risk 42 (`docs/status.md`): with an empty
+root set `scanned()` still returns true, so "no readers" and "never looked" are not distinguishable. The row is not
+evidence that no reader exists; the inventory is in `docs/adversarial/14-dangling0-inventory.md`.
+
 So in this environment no Mixin refusal can be constructed: the reader scan's scope does not include the carrier's own
 class, and generated synthetic classes are the platform's to define. The rows therefore stay **INCONCLUSIVE** —
 never green — and `--strict` stays non-zero. Covering R2/R3 needs a platform-equivalent environment, or a fix to the

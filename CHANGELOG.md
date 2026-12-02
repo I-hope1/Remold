@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+- **Fixed**：`MixinHotSwap.flushPendingTargets` 里同一谓词被写成两条相邻 `else if`，第一条体为空（合并残留），
+  使 JVM 级重定义失败（`InternalError`/`VerifyError`）的归因分支**永不可达**——用户看到的是 `isEnhancedHotswapEnabled`
+  分支的"去改字段/看 LayoutGate"，而正确提示是"立刻重启，这不是 LayoutGate 拒绝"。删掉空分支（1 行）后归因恢复。
+  回归：`tests/src/remold/mixin/DeadBranchReachabilityTest.java`（编译产物谓词计数）与
+  `DeadBranchDynamicTest`（真实 `InternalError` + 真实 `flushPendingTargets` 捕获文案），修复前两条均红、修复后绿。
 - **Added**：Mixin 线的离线测试底座——`tests/adversarial/mixin-at` 自建 `MixinService` shim（8 个抽象成员 +
   `getPrimaryContainer()` / `IGlobalPropertyService` / `asm-commons` 三个清单外必需项），在普通 JVM 里装起真实的
   `MixinTransformer`，于是 `@At` 能被真实解析而不再依赖手写 ASM 模拟注入。用它可以观测「`@At("RETURN")` 热更成

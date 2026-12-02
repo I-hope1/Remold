@@ -796,7 +796,6 @@ public final class MixinHotSwap {
 					+ "; the identical candidate bytes are not retried, and restoring the capture list makes the"
 					+ " next batch evaluate again (same session, no restart).");
 			} else if (RemoldAgent.lastRedefineFailedAtVmLevel() || RemoldAgent.isVmRedefinitionPoisoned(name)) {
-			} else if (RemoldAgent.lastRedefineFailedAtVmLevel() || RemoldAgent.isVmRedefinitionPoisoned(name)) {
 				// 归因纠偏：JVM 级失败（InternalError/VerifyError）与布局拒绝是两码事，
 				// 把它引向 LayoutGate 会让用户去改字段，而真正该做的是立刻重启。
 				RemoldAgent.warn("[Mixin] Target class " + name + " was re-woven but the redefine failed at JVM level"

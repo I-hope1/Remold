@@ -73,6 +73,126 @@ dependencies {
 	api "org.ow2.asm:asm-tree:$asmVersion"
 }
 
+// ---------------------------------------------------------------------------------------------
+// Build stamp (`META-INF/remold-build-stamp`)
+//
+// WHY: a probe that runs with `-javaagent` executes bytes from a *product* (a jar, or a classes
+// directory) that is not necessarily the output of this build. Comparing the running bytes with
+// `core/build/classes/java/main` cannot answer "which product is actually loaded", and raw byte
+// comparison is useless across relocation. So the build writes its own provenance into the product:
+// git SHA + dirty flag + a fingerprint of the sources that produced it + the sha256 of every stamped
+// class in the form it takes inside that product. The freshness gate (tests/src/AgentFreshness) reads
+// that entry *from the product the JVM loaded* and compares it with the workspace; see
+// docs/adversarial/08-af-x01-agent-freshness.md and docs/status.md risk 39.
+//
+// The stamp is emitted in two forms because both are loadable products:
+//   form=jar  -> `post` hashes are the bytes as they sit in the jar (post-relocation), `pre` hashes
+//                are the build output they came from;
+//   form=dir  -> `pre` hashes only: the classes directory IS the product, so its bytes are the
+//                pre-relocation ones.
+// The source fingerprint covers every file under `api/src` and `core/src` (the modules whose classes
+// are bundled into the agent jar), so "source edited, product not rebuilt" is detectable even when
+// both sides are stale copies of the same bytes.
+// ---------------------------------------------------------------------------------------------
+def buildStampEntry = 'META-INF/remold-build-stamp'
+def buildStampClasses = ['remold/RemoldAgent.class', 'remold/ref/InitFix.class']
+
+def stampSha256Hex = { byte[] bytes ->
+	new java.math.BigInteger(1,
+			java.security.MessageDigest.getInstance('SHA-256').digest(bytes)).toString(16).padLeft(64, '0')
+}
+
+def stampGit = { String... args ->
+	try {
+		def process = new ProcessBuilder(['git'] + args.toList())
+				.directory(rootProject.projectDir).redirectErrorStream(true).start()
+		String text = process.inputStream.getText('UTF-8').trim()
+		process.waitFor()
+		return text
+	} catch (Throwable t) {
+		return 'unavailable'
+	}
+}
+
+/** sha256 over `<repo-relative path> NUL <sha256 of content> LF` for every file under api/src + core/src, sorted. */
+def stampSourceFingerprint = {
+	def rootPath = rootProject.projectDir.toPath()
+	List<String> entries = []
+	['api/src', 'core/src'].each { String relativeDir ->
+		def base = rootPath.resolve(relativeDir)
+		if (!java.nio.file.Files.isDirectory(base)) return
+		def stream = java.nio.file.Files.walk(base)
+		try {
+			stream.filter { java.nio.file.Files.isRegularFile(it) }.forEach { path ->
+				String relative = rootPath.relativize(path).toString().replace(java.io.File.separator, '/')
+				entries.add(relative + '\u0000' + stampSha256Hex(java.nio.file.Files.readAllBytes(path)) + '\n')
+			}
+		} finally {
+			stream.close()
+		}
+	}
+	entries.sort()
+	return stampSha256Hex(entries.join('').getBytes('UTF-8'))
+}
+
+/** The stamp text for one product form; `jarFile` is required for form=jar (post-relocation hashes). */
+def stampTextFor = { String form, File jarFile ->
+	File classesDir = new File(layout.buildDirectory.get().asFile, 'classes/java/main')
+	List<String> lines = []
+	lines.add('stamp.schema=1')
+	lines.add("stamp.form=${form}")
+	lines.add("stamp.git.sha=${stampGit('rev-parse', 'HEAD')}")
+	lines.add("stamp.git.short=${stampGit('rev-parse', '--short', 'HEAD')}")
+	lines.add("stamp.git.branch=${stampGit('rev-parse', '--abbrev-ref', 'HEAD')}")
+	lines.add("stamp.git.dirty=${stampGit('status', '--porcelain').isEmpty() ? 'false' : 'true'}")
+	lines.add("stamp.built.at=${java.time.Instant.now().toString()}")
+	lines.add("stamp.sources.fingerprint=${stampSourceFingerprint()}")
+	lines.add("stamp.classes.count=${buildStampClasses.size()}")
+	buildStampClasses.each { String resource ->
+		File pre = new File(classesDir, resource)
+		lines.add("stamp.class.${resource}.pre=${pre.isFile() ? stampSha256Hex(pre.bytes) : 'missing'}")
+	}
+	if (form == 'jar') {
+		def zip = new java.util.zip.ZipFile(jarFile)
+		try {
+			buildStampClasses.each { String resource ->
+				def entry = zip.getEntry(resource)
+				lines.add("stamp.class.${resource}.post="
+						+ (entry == null ? 'missing' : stampSha256Hex(zip.getInputStream(entry).bytes)))
+			}
+		} finally {
+			zip.close()
+		}
+	}
+	return lines.join('\n') + '\n'
+}
+
+/** Rewrites `jarFile` with a fresh stamp entry; the rest of the archive is copied verbatim. */
+def writeStampIntoJar = { File jarFile ->
+	File temporary = new File(jarFile.parentFile, jarFile.name + '.stamp-tmp')
+	def zip = new java.util.zip.ZipFile(jarFile)
+	try {
+		def out = new java.util.zip.ZipOutputStream(new java.io.BufferedOutputStream(new java.io.FileOutputStream(temporary)))
+		try {
+			zip.entries().each { entry ->
+				if (entry.name == buildStampEntry) return
+				out.putNextEntry(new java.util.zip.ZipEntry(entry.name))
+				if (!entry.directory) out.write(zip.getInputStream(entry).bytes)
+				out.closeEntry()
+			}
+			out.putNextEntry(new java.util.zip.ZipEntry(buildStampEntry))
+			out.write(stampTextFor('jar', jarFile).getBytes('UTF-8'))
+			out.closeEntry()
+		} finally {
+			out.close()
+		}
+	} finally {
+		zip.close()
+	}
+	java.nio.file.Files.move(temporary.toPath(), jarFile.toPath(),
+			java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+}
+
 shadowJar {
 	archiveFileName.set('remold-agent.jar')
 	manifest {
@@ -92,7 +212,15 @@ shadowJar {
 		into('libs')
 	}
 	exclude "module-info.class"
+	// The directory-form stamp belongs to the classes output, not to the jar: the jar gets its own
+	// form=jar entry below (post-relocation hashes), and copying the directory one would leave two
+	// entries with the same name.
+	exclude buildStampEntry
 	relocate 'org.objectweb.asm', 'remold.internal.asm'
+	// Relocation rewrites the bytes, so the stamp can only be computed once the archive exists.
+	doLast {
+		writeStampIntoJar(archiveFile.get().asFile)
+	}
 }
 
 jar {
@@ -101,7 +229,32 @@ jar {
 	from('libs') {
 		into('libs')
 	}
+	exclude buildStampEntry
+	doLast {
+		writeStampIntoJar(archiveFile.get().asFile)
+	}
 }
+
+// The directory form of the product (`core/build/classes/java/main`, which is what a Gradle probe
+// classpath resolves to) carries its own stamp so that a directory-loaded product is identifiable
+// too. Without it a probe that never sees the jar would have no way to name its own product.
+tasks.register('writeBuildStamp') {
+	group = 'build'
+	description = 'Writes META-INF/remold-build-stamp into the classes output (directory-form product)'
+	dependsOn tasks.named('compileJava')
+	// No declared output on purpose: the file lands inside the classes directory that every consumer of
+	// this module reads, and declaring it as an output makes Gradle reject those consumers as
+	// "implicit dependency" violations. The task is cheap (one git call + one source walk) and is
+	// re-run on every build, which is what a per-build provenance marker needs anyway.
+	def stampFile = layout.buildDirectory.file("classes/java/main/${buildStampEntry}")
+	doLast {
+		File target = stampFile.get().asFile
+		target.parentFile.mkdirs()
+		target.setText(stampTextFor('dir', null), 'UTF-8')
+	}
+}
+
+tasks.named('classes') { finalizedBy 'writeBuildStamp' }
 
 
 test {
@@ -241,3 +394,84 @@ tasks.register('verifyReleaseAgentHasNoTestSeam') {
 }
 
 tasks.named('check') { dependsOn 'verifyReleaseAgentHasNoTestSeam' }
+
+// ---------------------------------------------------------------------------------------------
+// Build guard: the shipped jar must carry a stamp that describes its own content and this build's
+// sources. Without this, a silent regression in the stamp writer would only surface as every probe
+// going INCONCLUSIVE, which is much harder to attribute than a failing gate.
+// ---------------------------------------------------------------------------------------------
+tasks.register('verifyAgentBuildStamp') {
+	group = 'verification'
+	description = 'Fails if the release agent jar has no build stamp, or a stamp that misdescribes it'
+	dependsOn shadowJar
+	doLast {
+		def jarFile = shadowJar.archiveFile.get().asFile
+		/** Returns the list of ways `stampText` misdescribes `jarFile`; empty means consistent. */
+		def stampFailures = { String stampText, File product ->
+			Map<String, String> fields = [:]
+			stampText.readLines().each { String line ->
+				int eq = line.indexOf('=')
+				if (eq > 0) fields.put(line.substring(0, eq), line.substring(eq + 1))
+			}
+			List<String> found = []
+			if (fields.get('stamp.schema') != '1') found.add('stamp.schema is not 1')
+			if (fields.get('stamp.form') != 'jar') found.add("stamp.form is ${fields.get('stamp.form')}, expected jar")
+			def sha = fields.get('stamp.git.sha')
+			if (sha == null || sha.isEmpty() || sha == 'unavailable') found.add('stamp.git.sha missing')
+			def dirty = fields.get('stamp.git.dirty')
+			if (dirty != 'true' && dirty != 'false') found.add("stamp.git.dirty is ${dirty}")
+			if (fields.get('stamp.built.at') == null) found.add('stamp.built.at missing')
+			if (fields.get('stamp.sources.fingerprint') != stampSourceFingerprint()) {
+				found.add('stamp.sources.fingerprint does not match the current sources')
+			}
+			int count = (fields.get('stamp.classes.count') ?: '0') as int
+			if (count != buildStampClasses.size()) found.add("stamp.classes.count is ${count}")
+			def zip = new java.util.zip.ZipFile(product)
+			try {
+				buildStampClasses.each { String resource ->
+					def entry = zip.getEntry(resource)
+					if (entry == null) {
+						found.add("stamp declares ${resource} but the jar has no such entry")
+						return
+					}
+					String actual = stampSha256Hex(zip.getInputStream(entry).bytes)
+					String postKey = "stamp.class.${resource}.post"
+					String declared = fields.get(postKey)
+					if (declared == null) {
+						found.add("stamp.class.${resource}.post missing")
+					} else if (declared != actual) {
+						found.add("stamp.class.${resource}.post does not match the jar entry")
+					}
+				}
+			} finally {
+				zip.close()
+			}
+			return found
+		}
+		def zip = new java.util.zip.ZipFile(jarFile)
+		String stampText
+		try {
+			def entry = zip.getEntry(buildStampEntry)
+			if (entry == null) throw new GradleException("[stamp-check] ${jarFile} has no ${buildStampEntry}")
+			stampText = new String(zip.getInputStream(entry).bytes, 'UTF-8')
+		} finally {
+			zip.close()
+		}
+		List<String> failures = stampFailures(stampText, jarFile)
+		// Negative control: the same check must reject a stamp that misdescribes the product, otherwise
+		// this verification could pass because it compares nothing.
+		String tampered = stampText
+				.replaceAll(/stamp\.sources\.fingerprint=.*/, 'stamp.sources.fingerprint=' + ('0' * 64))
+				.replaceAll(/stamp\.class\.remold\/RemoldAgent\.class\.post=.*/,
+						'stamp.class.remold/RemoldAgent.class.post=' + ('0' * 64))
+		if (stampFailures(tampered, jarFile).isEmpty()) {
+			failures.add('negative control: a tampered stamp was accepted (the check is vacuous)')
+		}
+		if (!failures.isEmpty()) {
+			throw new GradleException("[stamp-check] FAILED:\n  - " + failures.join('\n  - '))
+		}
+		logger.lifecycle("[stamp-check] OK: ${jarFile.name} carries a stamp matching its content and this build's sources")
+	}
+}
+
+tasks.named('check') { dependsOn 'verifyAgentBuildStamp' }

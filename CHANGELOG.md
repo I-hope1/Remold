@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+- **Fixed（测试基础设施，取代下面那条"规范文本"收口）**：新鲜度门改判**产物自带的 build-stamp**——`core/build.gradle`
+  在 agent jar 与 `core/build/classes/java/main` 里各写一份 `META-INF/remold-build-stamp`（git `sha`/`dirty`、
+  `built.at`、`api/src`+`core/src` 全部文件的源码指纹、参与类 `RemoldAgent`/`InitFix` 的 `pre`（构建输出字节）与
+  `post`（jar 内 relocation 之后字节）sha256）。`tests/src/AgentFreshness` 的取证对象是**JVM 实际加载的产物**：
+  首选 `CodeSource`；本仓库 `AgentBootstrap` 用 bootstrap loader 定义 agent 类（`CodeSource` 为 `null`），此时退到
+  `-javaagent:` 运行期参数并要求候选唯一，否则 `INCONCLUSIVE`；stamp **从同一产物里读**。判定分三条轴
+  （`product` / `build-output` / `sources`），任一不符即 `STALE` 并点名轴，读不到即 `INCONCLUSIVE`（不算通过）；
+  规范文本比对降级为诊断读数（它看不见方法体，因此"stamp 红 + canonical 绿"正是归因证据）。守卫
+  `:core:verifyAgentBuildStamp`（挂 `check`，含被篡改 stamp 的负向对照）。载体
+  `tests/adversarial/agent-freshness` 扩到 8 行（新增 `stale-stamp`，`stale-stamp`/`source-newer-than-jar`/
+  `jar-rebuilt-stale-content` 三行上 canonical 仍 FRESH 而 stamp 判 STALE = 旧门会放行的形态），新增
+  `reverse-control.sh`（进程级：本轮 jar→FRESH/0；只改一个方法体的 jar→`STALE(product)`/1 且 canonical FRESH；
+  剥掉 stamp 的 jar→`INCONCLUSIVE(stamp-missing)`/2）与 `mutation-check.sh`（删源码轴/删产物轴各杀一行）。
+  回扫旧账：INV3 M1（去 `PENDING.clear()`）、M3（`batch.addAll(PENDING)`）在 `mixin-capture --only
+  capture-lifecycle`（基线 GREEN）上仍 killed；PR #118 空 `else if` 重插后 `DeadBranchReachabilityTest` 仍
+  `2 tests completed, 2 failed`——三条结论均不降级。读数、反向对照与残面（stamp 只覆盖 core；`plugin-*` 无 stamp）
+  见 `docs/adversarial/08-af-x01-agent-freshness.md`，状态见 `docs/status.md` 风险 39。
 - **Fixed**：`MixinHotSwap.flushPendingTargets` 里同一谓词被写成两条相邻 `else if`，第一条体为空（合并残留），
   使 JVM 级重定义失败（`InternalError`/`VerifyError`）的归因分支**永不可达**——用户看到的是 `isEnhancedHotswapEnabled`
   分支的"去改字段/看 LayoutGate"，而正确提示是"立刻重启，这不是 LayoutGate 拒绝"。删掉空分支（1 行）后归因恢复。

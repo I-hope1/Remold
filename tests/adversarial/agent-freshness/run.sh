@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# AF-X01: does AgentFreshness judge the product the JVM actually loaded?
+# AF-X01: does AgentFreshness judge the product the JVM actually loaded, by the stamp the build wrote into it?
 #   bash tests/adversarial/agent-freshness/run.sh --strict
+#
+# Two readings per row are printed separately: `stamp` (the judgement under test) and `canonical` (the older
+# relocation-normalised text comparison, now diagnostic only - it cannot see method bodies, so "stamp STALE +
+# canonical FRESH" is what proves a red was produced by the stamp and not by a weaker gate).
 set -uo pipefail
 cd "$(dirname "$0")"
 HERE="$PWD"; ROOT="$(cd ../../.. && pwd)"
@@ -25,16 +29,23 @@ done
 # tests/src class this carrier consumes is AgentFreshness (the carrier's own probe lives in src/ and is always
 # recompiled), so its class file is the freshness marker here; a row that starts consuming another tests/src class
 # must extend this check.
+#
+# The stamp is written by core/build.gradle, so an edit to that build file invalidates the product too.
 TESTS_CLASSES="$ROOT/tests/build/classes/java/main"
 TESTS_MARKER="$TESTS_CLASSES/AgentFreshness.class"
 stale=0
 [ -f "$AGENT" ] || stale=1
 [ -f "$TESTS_MARKER" ] || stale=1
-[ -n "$(find "$ROOT/core/src" -name '*.java' -newer "$AGENT" -print -quit 2>/dev/null)" ] && stale=1
+[ -n "$(find "$ROOT/api/src" "$ROOT/core/src" -name '*.java' -newer "$AGENT" -print -quit 2>/dev/null)" ] && stale=1
 [ -n "$(find "$ROOT/tests/src" -name '*.java' -newer "$TESTS_MARKER" -print -quit 2>/dev/null)" ] && stale=1
+[ "$ROOT/core/build.gradle" -nt "$AGENT" ] && stale=1
 if [ "$stale" = "1" ]; then
   ( cd "$ROOT" && ./gradlew :core:shadowJar :tests:compileJava --console=plain -q ) || {
     echo "AF1-INCONCLUSIVE: cannot build the product" >&2; exit 3; }
+fi
+# The product must carry the stamp this gate reads; without it every row would be INCONCLUSIVE for one reason.
+if ! unzip -l "$AGENT" 2>/dev/null | grep -q 'META-INF/remold-build-stamp'; then
+  echo "AF1-INCONCLUSIVE: $AGENT carries no META-INF/remold-build-stamp" >&2; exit 3
 fi
 ASM="$(find "${GRADLE_USER_HOME:-$HOME/.gradle}/caches" -name 'asm-9*.jar' 2>/dev/null | grep -v sources | head -1)"
 [ -n "$ASM" ] || { echo "AF1-INCONCLUSIVE: no asm jar for the probe classpath" >&2; exit 3; }
@@ -42,13 +53,13 @@ CP="$ROOT/tests/build/classes/java/main:$AGENT:$ASM"
 mkdir -p "$B/probe" "$OUT/logs"
 "$JBR/bin/javac" -nowarn -d "$B/probe" -cp "$CP" src/*.java 2>"$OUT/logs/probe-javac.log" || {
   echo "AF1-FAIL: probe does not compile" >&2; exit 3; }
-MODES="relocated-jar source-newer-than-jar jar-rebuilt-stale-content jar-replaced wrong-product-loaded unknown-product raw-byte-control"
+MODES="relocated-jar source-newer-than-jar jar-rebuilt-stale-content jar-replaced wrong-product-loaded unknown-product stale-stamp raw-byte-control"
 PROBE="$("$JBR/bin/java" -cp "$B/probe:$CP" AgentFreshnessProbe --list-modes | awk '{print $2}' | tr '\n' ' ' | sed 's/ $//')"
 [ "$(printf '%s\n' $PROBE | tr ' ' '\n' | sort | tr '\n' ' ')" = "$(printf '%s\n' $MODES | tr ' ' '\n' | sort | tr '\n' ' ')" ] || {
   echo "AF1-FAIL: probe rows and script rows disagree: probe=[$PROBE]" >&2; exit 1; }
 [ "$ONLY" = "__list__" ] && { printf '%s\n' $MODES; exit 0; }
 [ -n "$ONLY" ] && MODES="$ONLY"
-printf '%-30s %-8s %-6s %s\n' row declared result verdict
+printf '%-30s %-8s %-8s %-10s %-6s %s\n' row declared stamp canonical result reason
 worst=0
 for mode in $MODES; do
   log="$OUT/logs/$mode.log"
@@ -57,6 +68,9 @@ for mode in $MODES; do
   declared=$(sed -n "s/^OBS $mode\.declared = //p" "$log" | tail -1); [ -z "$declared" ] && declared="green"
   observed=$(sed -n "s/^OBS $mode\.VERDICT = //p" "$log" | tail -1)
   fails=$(sed -n "s/^OBS $mode\.failures = //p" "$log" | tail -1)
+  stamp=$(sed -n "s/^OBS $mode\.stamp = //p" "$log" | tail -1)
+  canon=$(sed -n "s/^OBS $mode\.canonical = //p" "$log" | tail -1)
+  reason=$(sed -n "s/^OBS $mode\.reason = //p" "$log" | tail -1)
   case "$rc" in
     0) result="OK";;
     1) result="MISMATCH";;
@@ -65,7 +79,8 @@ for mode in $MODES; do
     126|127) result="HARNESS($rc)";;
     *) result="CRASH($rc)";;
   esac
-  printf '%-30s %-8s %-6s %s\n' "$mode" "$declared" "${fails:--}" "${observed:--} $result"
+  printf '%-30s %-8s %-8s %-10s %-6s %s %s\n' "$mode" "$declared" "${stamp:--}" "${canon:--}" \
+    "${fails:--}" "${reason:--}" "$result"
   case "$result" in OK) ;; INCONCLUSIVE) [ "$worst" -eq 0 ] && worst=3;; *) worst=1;; esac
 done
 echo

@@ -8,12 +8,15 @@ One command, no CI run needed:
 
 It answers three questions and exits 0 only when all of them hold:
 
-  1. STRUCTURE — the gate job exists and is shaped so that "skipped" can never pass:
-     `needs` includes `fast-probes` and `adversarial`, its `if` uses `always()` (so the job
-     survives either producer being skipped), it has no workflow-level `paths:` filter, and
-     none of its steps carries an `if:` that could turn the verdict into a silent skip. The
-     fast producer itself must be PR-scoped by event type only — no `paths:` filter and no
-     label guard, because either one can leave the required gate without a result.
+  1. STRUCTURE — two files, two jobs, and the wall between them:
+       ci.yml            fast-probes -> core-pr-adversarial-gate (the only required context)
+       adversarial-full  build-native -> adversarial-full (never required, never in `needs`)
+     The gate's `needs` includes `fast-probes`, its `if` uses `always()` (so it survives that
+     producer being skipped), it has no `paths:` filter, and none of its steps carries an
+     `if:`. The fast producer must be PR-scoped by event type only — no `paths:` filter and
+     no label guard, because either one leaves the required gate without a result. The full
+     layer must keep its own native build, pin a concrete commit, report an artifact, and
+     stay out of the required path entirely.
 
   2. BEHAVIOUR — the shell text embedded in the two gate steps is extracted from the YAML and
      executed for real (the `git diff` step against a throw-away repository, the verdict step
@@ -52,14 +55,26 @@ except ImportError:  # pragma: no cover - PyYAML is a CI image dependency, not a
 GATE_JOB = "core-pr-adversarial-gate"
 ADVERSARIAL_JOB = "adversarial"
 FAST_JOB = "fast-probes"
+FULL_JOB = "adversarial-full"
+FULL_CONTEXT = "Adversarial Full (label, not required)"
+REQUIRED_CONTEXT = "Core PR Adversarial Gate (core/** needs a real probe run)"
 FAST_STEPS = (":core:verifyAgentBuildStamp", "tests/adversarial/agent-freshness/run.sh --strict")
+# The probes that existed before the move; the full layer is their only home, so losing one is a coverage cut.
+FULL_COVERAGE = (
+    "bash tests/adversarial/reject/run.sh --strict",
+    "bash tests/adversarial/soak/run.sh --strict",
+    "bash tests/adversarial/concurrency/run.sh",
+    "bash tests/adversarial/runtime-matrix/run.sh",
+)
 REGULAR_JOBS = ["test", "test-dcevm", "p05-probe", "build-jars", "verify-macos", "verify-windows"]
 # The only label expression that survives to the next push: the PR carries its labels, so the array is populated
 # on every event that has a pull_request object, while `github.event.label.name` is populated on `labeled` only.
 LABEL_ARRAY_EXPR = "contains(github.event.pull_request.labels.*.name, 'ci:adversarial')"
-DEFAULT_YAML = os.path.join(
+_WORKFLOWS = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-    ".github", "workflows", "ci.yml")
+    ".github", "workflows")
+DEFAULT_YAML = os.path.join(_WORKFLOWS, "ci.yml")
+DEFAULT_FULL_YAML = os.path.join(_WORKFLOWS, "adversarial-full.yml")
 
 
 def workflow_hooks(doc):
@@ -104,8 +119,11 @@ def check_structure(doc, v):
     needs = gate.get("needs") or []
     if isinstance(needs, str):
         needs = [needs]
-    v.check(ADVERSARIAL_JOB in needs,
-            "%s.needs must include %r (got %r)" % (GATE_JOB, ADVERSARIAL_JOB, needs))
+    for forbidden in (ADVERSARIAL_JOB, FULL_JOB):
+        v.check(forbidden not in needs,
+                "%s.needs must not include %r: a PR must never wait for the full adversarial layer "
+                "(it is schedule/dispatch/label driven and is not a required check) - got %r"
+                % (GATE_JOB, forbidden, needs))
     v.check(FAST_JOB in needs,
             "%s.needs must include %r: the required gate has to consume the fast probe result, "
             "otherwise a PR merges on a regression that never ran (got %r)" % (GATE_JOB, FAST_JOB, needs))
@@ -173,42 +191,23 @@ def check_structure(doc, v):
             "the verdict step must read needs.%s.result into FAST_RESULT, otherwise the fast gate is "
             "decorative" % FAST_JOB)
 
-    # The remedy the gate prints has to be reachable: labelled runs must actually be dispatched.
+    # The full layer left this file: no job may quietly keep running it per PR, and no label may
+    # re-dispatch the whole matrix here (that is what adversarial-full.yml is for).
+    v.check(ADVERSARIAL_JOB not in jobs,
+            "ci.yml must not define an %r job: the full layer lives in adversarial-full.yml, and a copy "
+            "here would run the expensive probes as part of every PR" % ADVERSARIAL_JOB)
     pr = pr_trigger(doc)
     if v.check(isinstance(pr, dict), "on.pull_request must be a mapping (got %r)" % type(pr).__name__):
         types = pr.get("types") or []
-        v.check("labeled" in types,
-                "on.pull_request.types must include 'labeled', otherwise labelling a PR dispatches "
-                "nothing and the gate's remedy is a dead end (got %r)" % (types,))
-
-    adv_if = str((jobs.get(ADVERSARIAL_JOB) or {}).get("if", ""))
-    adv_if_norm = " ".join(adv_if.replace('"', "'").split())
-    v.check(LABEL_ARRAY_EXPR in adv_if_norm,
-            "%s.if must gate on the PR label ARRAY (%s): `github.event.label.name` only exists on "
-            "`labeled` events, so a label that was added once would never run the probes again on the "
-            "following pushes (got %r)" % (ADVERSARIAL_JOB, LABEL_ARRAY_EXPR, adv_if))
-    v.check("github.event.label.name" not in adv_if_norm,
-            "%s.if must not read `github.event.label.name`: on synchronize/opened/reopened it is empty, so "
-            "the label would be consumed by the single `labeled` event (got %r)"
-            % (ADVERSARIAL_JOB, adv_if))
-    v.check("github.event_name == 'schedule'" in adv_if_norm
-            and "github.event_name == 'workflow_dispatch'" in adv_if_norm,
-            "%s.if must keep the schedule and workflow_dispatch channels (got %r)"
-            % (ADVERSARIAL_JOB, adv_if))
-    v.check("github.event_name == 'pull_request'" in adv_if_norm,
-            "%s.if must keep the PR channel scoped to pull_request events (got %r)"
-            % (ADVERSARIAL_JOB, adv_if))
+        v.check("labeled" not in types,
+                "on.pull_request.types must not include 'labeled': ci.yml has no labelled-run channel any "
+                "more, so listing it makes every label add re-run the whole test matrix (got %r)" % (types,))
 
     conc = doc.get("concurrency")
     if v.check(isinstance(conc, dict), "top-level concurrency must be a mapping"):
-        group = str(conc.get("group", ""))
-        cancel = str(conc.get("cancel-in-progress", ""))
-        v.check("github.event.label.name" in group,
-                "concurrency.group must include the label name so a labelled run gets its own group "
-                "(got %r)" % group)
-        v.check("github.event.label.name" in cancel,
-                "concurrency.cancel-in-progress must depend on the label name so a labelled run does "
-                "not cancel the regular run (got %r)" % cancel)
+        v.check("true" in str(conc.get("cancel-in-progress", "")).lower(),
+                "ci.yml concurrency.cancel-in-progress must stay true: a new push replaces the old run "
+                "(the full layer, which must not be cancelled that way, lives in its own workflow)")
 
     for name in REGULAR_JOBS:
         job = jobs.get(name)
@@ -218,6 +217,104 @@ def check_structure(doc, v):
         v.check("github.event.label.name" in job_if,
                 "%s.if must skip labelled runs (only build-native + %s should run then); got %r"
                 % (name, ADVERSARIAL_JOB, job_if))
+
+
+# --------------------------------------------------------------------------- full layer
+
+
+def check_full_workflow(full, doc, v):
+    """The full layer: expensive, non-required, and honest about which commit it validated."""
+    if not v.check(isinstance(full, dict) and "jobs" in full,
+                   "adversarial-full.yml is not a workflow mapping"):
+        return
+    jobs = full.get("jobs") or {}
+    hooks = workflow_hooks(full)
+
+    v.check("schedule" in hooks, "adversarial-full.yml must keep the nightly schedule channel")
+    dispatch = hooks.get("workflow_dispatch")
+    if v.check(isinstance(dispatch, dict), "adversarial-full.yml must keep the manual dispatch channel"):
+        inputs = dispatch.get("inputs") or {}
+        v.check("sha" in inputs,
+                "workflow_dispatch must declare a `sha` input so a specific commit can be validated "
+                "(got %r)" % (sorted(inputs),))
+    pr = hooks.get("pull_request")
+    if v.check(isinstance(pr, dict), "adversarial-full.yml must keep the PR label channel"):
+        types = pr.get("types") or []
+        v.check("labeled" in types,
+                "adversarial-full.yml on.pull_request.types must include 'labeled', otherwise the "
+                "ci:adversarial channel dispatches nothing (got %r)" % (types,))
+
+    fulljob = jobs.get(FULL_JOB)
+    if not v.check(fulljob is not None, "missing job %r in adversarial-full.yml" % FULL_JOB):
+        return
+    name = str(fulljob.get("name", ""))
+    v.check(name == FULL_CONTEXT,
+            "full layer context must be exactly %r (got %r): it is what shows up on the PR, and it has "
+            "to be visibly different from the required context %r"
+            % (FULL_CONTEXT, name, REQUIRED_CONTEXT))
+    v.check(name != REQUIRED_CONTEXT and "Core PR Adversarial Gate" not in name,
+            "full layer context must not be confusable with the required context %r (got %r)"
+            % (REQUIRED_CONTEXT, name))
+    gate_name = str(((doc.get("jobs") or {}).get(GATE_JOB) or {}).get("name", ""))
+    v.check(gate_name == REQUIRED_CONTEXT,
+            "the required context name must stay byte-identical to %r: branch protection points at it, "
+            "so a rename leaves every PR waiting on a status that will never be reported (got %r)"
+            % (REQUIRED_CONTEXT, gate_name))
+
+    needs = fulljob.get("needs") or []
+    if isinstance(needs, str):
+        needs = [needs]
+    v.check("build-native" in needs,
+            "%s.needs must include build-native: this file builds its own native libraries instead of "
+            "borrowing another run's artifact (got %r)" % (FULL_JOB, needs))
+    v.check("build-native" in jobs,
+            "adversarial-full.yml must define its own build-native job (cross-workflow needs do not exist)")
+
+    steps = job_steps(fulljob)
+    checkout = [step for step in steps if "actions/checkout@" in str(step.get("uses", ""))]
+    if v.check(len(checkout) == 1, "%s must check out exactly once" % FULL_JOB):
+        ref = str((checkout[0].get("with") or {}).get("ref", ""))
+        v.check("github.event.inputs.sha" in ref,
+                "%s must pin the commit from the dispatch input before falling back (ref=%r): without it "
+                "a manual run cannot choose what to validate" % (FULL_JOB, ref))
+        v.check("github.sha" in ref or "head.sha" in ref,
+                "%s checkout ref must resolve to a concrete commit (ref=%r)" % (FULL_JOB, ref))
+
+    joined = "\n".join(str(step.get("run", "")) for step in steps)
+    v.check("git rev-parse HEAD" in joined,
+            "%s must record the commit it validated (git rev-parse HEAD into outputs/summary), otherwise "
+            "the run only proves 'something on a branch' was tested" % FULL_JOB)
+    v.check("remold-build-stamp" in joined,
+            "%s must report the product identity (the build stamp) alongside the SHA, otherwise the "
+            "artifact cannot be tied to the bytes under test" % FULL_JOB)
+
+    for needle in FULL_COVERAGE:
+        v.check(needle in joined,
+                "%s must keep running %r: the full layer is the only place this coverage exists"
+                % (FULL_JOB, needle))
+
+    uploads = [step for step in steps if "actions/upload-artifact@" in str(step.get("uses", ""))]
+    v.check(len(uploads) >= 1,
+            "%s must upload an artifact: a full run whose report never leaves the runner cannot be audited"
+            % FULL_JOB)
+    for step in uploads:
+        v.check("always()" in str(step.get("if", "")),
+                "%s artifact upload %r must be if: always(): the failing run is the one whose report "
+                "matters most" % (FULL_JOB, step.get("name")))
+
+    conc = full.get("concurrency")
+    if v.check(isinstance(conc, dict), "adversarial-full.yml must declare concurrency"):
+        v.check("false" in str(conc.get("cancel-in-progress", "")).lower(),
+                "adversarial-full concurrency.cancel-in-progress must be false: a labelled run must not "
+                "cancel the nightly run in progress (got %r)" % (conc.get("cancel-in-progress"),))
+
+    # The required path must not depend on this file at all.
+    gate_needs = (doc.get("jobs") or {}).get(GATE_JOB, {}).get("needs") or []
+    if isinstance(gate_needs, str):
+        gate_needs = [gate_needs]
+    v.check(FULL_JOB not in gate_needs and ADVERSARIAL_JOB not in gate_needs,
+            "the required gate must not depend on the full layer (needs=%r); PRs would then wait for a "
+            "schedule-driven job" % (gate_needs,))
 
 
 # --------------------------------------------------------------------------- behaviour
@@ -306,27 +403,25 @@ def check_behaviour(doc, v, workdir):
             "scope step must fail closed when the base SHA is unresolvable (an unreadable diff "
             "must not be reported as 'no core change')")
 
-    # (title, core_changed, fast_result, adversarial_result, want_pass). The fast axis is independent of the
-    # core scope: a PR that does not touch core still has to pass the lightweight regression, so `fast` is
-    # checked before the scope case is even read.
+    # (title, core_changed, fast_result, want_pass). The full layer is not an input any more: a PR must not
+    # wait for it, so the verdict has exactly one producer to trust. `fast` is checked before the core scope
+    # is read, because a PR that does not touch core still has to pass the lightweight regression.
     scenarios = [
-        ("core changed + fast success + adversarial skipped", "true", "success", "skipped", False),
-        ("core changed + fast success + adversarial success", "true", "success", "success", True),
-        ("no core change + fast success + adversarial skipped", "false", "success", "skipped", True),
-        ("core changed + fast success + adversarial cancelled", "true", "success", "cancelled", False),
-        ("core changed + fast success + adversarial failure", "true", "success", "failure", False),
-        ("unknown scope signal + fast success + adversarial success", "unknown", "success", "success", False),
-        ("no core change + fast failure + adversarial skipped", "false", "failure", "skipped", False),
-        ("core changed + fast skipped + adversarial success", "true", "skipped", "success", False),
-        ("no core change + fast cancelled + adversarial skipped", "false", "cancelled", "skipped", False),
-        ("no core change + fast unknown + adversarial skipped", "false", "unknown", "skipped", False),
+        ("core changed + fast success", "true", "success", True),
+        ("no core change + fast success", "false", "success", True),
+        ("core changed + fast failure", "true", "failure", False),
+        ("core changed + fast skipped", "true", "skipped", False),
+        ("no core change + fast skipped", "false", "skipped", False),
+        ("core changed + fast cancelled", "true", "cancelled", False),
+        ("core changed + fast unknown", "true", "unknown", False),
+        ("no core change + fast unknown", "false", "unknown", False),
+        ("unknown scope signal + fast success", "unknown", "success", False),
     ]
-    for title, core_changed, fast_result, result, want_pass in scenarios:
-        out_path = os.path.join(workdir, "verdict_%s_%s_%s.txt" % (core_changed, fast_result, result))
+    for title, core_changed, fast_result, want_pass in scenarios:
+        out_path = os.path.join(workdir, "verdict_%s_%s.txt" % (core_changed, fast_result))
         open(out_path, "w").close()
         res = run_shell(verdict["run"], {"CORE_CHANGED": core_changed,
                                          "FAST_RESULT": fast_result,
-                                         "ADVERSARIAL_RESULT": result,
                                          "GITHUB_OUTPUT": out_path}, repo)
         got_pass = res.returncode == 0
         v.check(got_pass == want_pass,
@@ -385,18 +480,16 @@ def eval_github_if(expression, context):
 
 # Each row is (description, context, expected result for the adversarial job). The first row is the defect this
 # batch fixes: label present, event is a follow-up push.
-ADVERSARIAL_IF_TABLE = [
-    ("label present + synchronize (a follow-up push after labelling)",
-     {"event": "pull_request", "label_name": "", "labels": ["ci:adversarial"]}, True),
-    ("label present + opened", {"event": "pull_request", "label_name": "", "labels": ["ci:adversarial"]}, True),
+FULL_IF_TABLE = [
     ("labelled event with the ci label",
      {"event": "pull_request", "label_name": "ci:adversarial", "labels": ["ci:adversarial"]}, True),
-    ("no ci label + synchronize", {"event": "pull_request", "label_name": "", "labels": ["bug"]}, False),
-    ("no labels at all + synchronize", {"event": "pull_request", "label_name": "", "labels": []}, False),
+    ("labelled event with an unrelated label",
+     {"event": "pull_request", "label_name": "area:docs", "labels": ["area:docs"]}, False),
+    ("opened/synchronize (no label event in this workflow)",
+     {"event": "pull_request", "label_name": "", "labels": ["ci:adversarial"]}, False),
     ("nightly", {"event": "schedule", "label_name": "", "labels": []}, True),
     ("manual dispatch", {"event": "workflow_dispatch", "label_name": "", "labels": []}, True),
-    ("push to main (no pull_request context)",
-     {"event": "push", "label_name": "", "labels": ["ci:adversarial"]}, False),
+    ("push to main", {"event": "push", "label_name": "", "labels": ["ci:adversarial"]}, False),
 ]
 
 # The fast producer is not a "regular" job: it is the result the required gate consumes, so it must run on
@@ -422,19 +515,20 @@ REGULAR_IF_TABLE = [
 ]
 
 
-def check_label_semantics(doc, v):
+def check_label_semantics(doc, full, v):
     jobs = doc.get("jobs") or {}
-    adv_if = str((jobs.get(ADVERSARIAL_JOB) or {}).get("if", ""))
-    for description, context, expected in ADVERSARIAL_IF_TABLE:
+    full_jobs = (full or {}).get("jobs") or {}
+    full_if = str((full_jobs.get(FULL_JOB) or {}).get("if", ""))
+    for description, context, expected in FULL_IF_TABLE:
         try:
-            actual = eval_github_if(adv_if, context)
+            actual = eval_github_if(full_if, context)
         except ValueError as error:
-            v.append("behaviour: cannot evaluate %s.if for %r: %s" % (ADVERSARIAL_JOB, description, error))
+            v.append("behaviour: cannot evaluate %s.if for %r: %s" % (FULL_JOB, description, error))
             continue
         v.check(actual == expected,
-                "%s.if must be %s for %r (label semantics: a label is a persistent requirement, not a "
-                "one-shot trigger); got %r from %r"
-                % (ADVERSARIAL_JOB, expected, description, actual, adv_if))
+                "%s.if must be %s for %r (this workflow is dispatched on `labeled` only, so it keys off "
+                "the event's label name, and an unrelated label must not start an expensive full run); "
+                "got %r from %r" % (FULL_JOB, expected, description, actual, full_if))
     fast = jobs.get(FAST_JOB)
     if fast is not None:
         fast_if = str(fast.get("if", ""))
@@ -468,28 +562,20 @@ def check_label_semantics(doc, v):
 
 
 def mutate_verdict_accepts_skipped(doc):
-    """A gate that treats `skipped` as success: exactly the C7 failure mode."""
+    """A gate that treats a skipped producer as success: exactly the C7 failure mode."""
     mutant = copy.deepcopy(doc)
     verdict = step_by_id(mutant["jobs"][GATE_JOB], "verdict")
     original = verdict["run"]
-    marker = 'if [ "$adversarial_result" = "skipped" ]; then'
+    marker = 'case "$fast_result" in'
     if marker not in original:
         return None
-    verdict["run"] = original.replace(marker, 'if [ "$adversarial_result" = "skipped" ]; then\n            exit 0')
-    return mutant
-
-
-def mutate_types_without_labeled(doc):
-    mutant = copy.deepcopy(doc)
-    pr = pr_trigger(mutant)
-    pr["types"] = [t for t in (pr.get("types") or []) if t != "labeled"]
+    verdict["run"] = original.replace(marker, marker + "\n  skipped) exit 0 ;;\n  unknown) exit 0 ;;", 1)
     return mutant
 
 
 def mutate_gate_if_without_always(doc):
     mutant = copy.deepcopy(doc)
-    gate = mutant["jobs"][GATE_JOB]
-    gate["if"] = "success() && github.event_name == 'pull_request'"
+    mutant["jobs"][GATE_JOB]["if"] = "success() && github.event_name == 'pull_request'"
     return mutant
 
 
@@ -499,19 +585,24 @@ def mutate_workflow_paths_filter(doc):
     return mutant
 
 
-def mutate_adversarial_if_uses_label_name(doc):
-    """The defect PR #106 exposed: read `github.event.label.name` instead of the PR's label array."""
+def mutate_ci_relists_labeled(doc):
+    """Re-listing `labeled` in ci.yml would re-run the whole matrix + native build on every label add."""
     mutant = copy.deepcopy(doc)
-    mutant["jobs"][ADVERSARIAL_JOB]["if"] = (
-        "github.event_name == 'schedule'\n"
-        "|| github.event_name == 'workflow_dispatch'\n"
-        "|| (github.event_name == 'pull_request' && github.event.label.name == 'ci:adversarial')")
+    pr = pr_trigger(mutant)
+    types = list(pr.get("types") or [])
+    types.append("labeled")
+    pr["types"] = types
     return mutant
 
 
-def mutate_cancel_always(doc):
+def mutate_ci_keeps_a_full_job(doc):
+    """A leftover full-adversarial job in ci.yml would run the expensive probes as part of every PR."""
     mutant = copy.deepcopy(doc)
-    mutant["concurrency"]["cancel-in-progress"] = "true"
+    mutant["jobs"][ADVERSARIAL_JOB] = {
+        "if": "github.event_name == 'pull_request'",
+        "runs-on": "ubuntu-24.04",
+        "steps": [{"run": "bash tests/adversarial/soak/run.sh --strict"}],
+    }
     return mutant
 
 
@@ -529,22 +620,10 @@ def mutate_fast_with_paths_filter(doc):
 
 
 def mutate_fast_skips_on_labelled_run(doc):
-    """The gate's own remedy must not switch its producer off: a labelled run would flip the required check red."""
+    """The gate's own remedy must not switch its producer off."""
     mutant = copy.deepcopy(doc)
     mutant["jobs"][FAST_JOB]["if"] = (
         "github.event_name == 'pull_request' && github.event.label.name == ''")
-    return mutant
-
-
-def mutate_verdict_accepts_skipped_fast(doc):
-    """A fast probe that never ran counted as a pass - the layering version of the C7 failure mode."""
-    mutant = copy.deepcopy(doc)
-    verdict = step_by_id(mutant["jobs"][GATE_JOB], "verdict")
-    original = verdict["run"]
-    marker = 'case "$fast_result" in'
-    if marker not in original:
-        return None
-    verdict["run"] = original.replace(marker, marker + '\n  skipped) exit 0 ;;', 1)
     return mutant
 
 
@@ -559,51 +638,136 @@ def mutate_fast_without_freshness(doc):
     return mutant
 
 
+def mutate_gate_depends_on_full(doc):
+    """Putting the full layer in the gate's needs makes every PR wait for a schedule-driven job."""
+    mutant = copy.deepcopy(doc)
+    gate = mutant["jobs"][GATE_JOB]
+    needs = gate.get("needs") or []
+    if isinstance(needs, str):
+        needs = [needs]
+    gate["needs"] = list(needs) + [FULL_JOB]
+    return mutant
+
+
+def mutate_full_types_without_labeled(doc):
+    mutant = copy.deepcopy(doc)
+    pr = pr_trigger(mutant)
+    pr["types"] = [t for t in (pr.get("types") or []) if t != "labeled"]
+    return mutant
+
+
+def mutate_full_if_any_label(doc):
+    """Dropping the label-name check means any label add starts an expensive full run."""
+    mutant = copy.deepcopy(doc)
+    mutant["jobs"][FULL_JOB]["if"] = (
+        "github.event_name == 'schedule'\n"
+        "|| github.event_name == 'workflow_dispatch'\n"
+        "|| github.event_name == 'pull_request'")
+    return mutant
+
+
+def mutate_full_cancel_always(doc):
+    mutant = copy.deepcopy(doc)
+    mutant["concurrency"]["cancel-in-progress"] = "true"
+    return mutant
+
+
+def mutate_full_without_sha_pin(doc):
+    """Validating 'whatever main was when the runner started' is not a SHA-pinned run."""
+    mutant = copy.deepcopy(doc)
+    job = mutant["jobs"][FULL_JOB]
+    for step in job["steps"]:
+        if "actions/checkout@" in str(step.get("uses", "")):
+            step.setdefault("with", {})["ref"] = "${{ github.sha }}"
+    dispatch = workflow_hooks(mutant).get("workflow_dispatch") or {}
+    inputs = dispatch.get("inputs") or {}
+    inputs.pop("sha", None)
+    return mutant
+
+
+def mutate_full_context_confusable(doc):
+    """A full-layer context that looks like the required one would confuse every reader and the protection UI."""
+    mutant = copy.deepcopy(doc)
+    mutant["jobs"][FULL_JOB]["name"] = REQUIRED_CONTEXT
+    return mutant
+
+
+def mutate_full_without_artifact(doc):
+    """A full run whose report never leaves the runner cannot be audited after the fact."""
+    mutant = copy.deepcopy(doc)
+    steps = mutant["jobs"][FULL_JOB]["steps"]
+    kept = [step for step in steps if "actions/upload-artifact@" not in str(step.get("uses", ""))]
+    if len(kept) == len(steps):
+        return None
+    mutant["jobs"][FULL_JOB]["steps"] = kept
+    return mutant
+
+
+def mutate_full_drops_a_probe(doc):
+    """Dropping a probe is a coverage cut, not a simplification."""
+    mutant = copy.deepcopy(doc)
+    steps = mutant["jobs"][FULL_JOB]["steps"]
+    kept = [step for step in steps if "tests/adversarial/soak/run.sh" not in str(step.get("run", ""))]
+    if len(kept) == len(steps):
+        return None
+    mutant["jobs"][FULL_JOB]["steps"] = kept
+    return mutant
+
+
+# (title, which file the defect is injected into, mutator). Every mutator must be REJECTED by the audit:
+# a check whose defect nobody can construct is a check nobody has verified.
 NEGATIVE_CONTROLS = [
-    ("verdict accepts `skipped` as pass", mutate_verdict_accepts_skipped),
-    ("pull_request.types without `labeled`", mutate_types_without_labeled),
-    ("gate if: without always()", mutate_gate_if_without_always),
-    ("workflow-level paths filter on pull_request", mutate_workflow_paths_filter),
-    ("cancel-in-progress unconditionally true", mutate_cancel_always),
-    ("regular job without the label guard", mutate_regular_job_without_guard),
-    ("adversarial if reads event.label.name instead of the PR label array",
-     mutate_adversarial_if_uses_label_name),
-    ("fast producer with a job-level paths filter", mutate_fast_with_paths_filter),
-    ("fast producer skipped on the labelled run (switches off the gate's own remedy)",
+    ("verdict accepts a skipped fast probe as pass", "ci", mutate_verdict_accepts_skipped),
+    ("gate if: without always()", "ci", mutate_gate_if_without_always),
+    ("workflow-level paths filter on pull_request", "ci", mutate_workflow_paths_filter),
+    ("ci.yml re-lists `labeled` (every label add re-runs the matrix)", "ci", mutate_ci_relists_labeled),
+    ("ci.yml keeps a full adversarial job", "ci", mutate_ci_keeps_a_full_job),
+    ("regular job without the label guard", "ci", mutate_regular_job_without_guard),
+    ("fast producer with a job-level paths filter", "ci", mutate_fast_with_paths_filter),
+    ("fast producer skipped on the labelled run (switches off the gate's own remedy)", "ci",
      mutate_fast_skips_on_labelled_run),
-    ("verdict accepts a skipped fast probe as pass", mutate_verdict_accepts_skipped_fast),
-    ("fast producer without the artefact-freshness step", mutate_fast_without_freshness),
+    ("fast producer without the artefact-freshness step", "ci", mutate_fast_without_freshness),
+    ("the required gate depends on the full layer", "ci", mutate_gate_depends_on_full),
+    ("full workflow without `labeled` in pull_request.types", "full", mutate_full_types_without_labeled),
+    ("full workflow starts on any label, not just ci:adversarial", "full", mutate_full_if_any_label),
+    ("full workflow cancels the run in progress", "full", mutate_full_cancel_always),
+    ("full workflow without a pinned SHA (no sha input, github.sha only)", "full", mutate_full_without_sha_pin),
+    ("full workflow context name collides with the required context", "full", mutate_full_context_confusable),
+    ("full workflow without an artifact report", "full", mutate_full_without_artifact),
+    ("full workflow drops a probe (coverage cut)", "full", mutate_full_drops_a_probe),
 ]
 
 # --------------------------------------------------------------------------- main
 
 
-def audit(doc, workdir):
+def audit(doc, full, workdir):
     violations = Violations()
     check_structure(doc, violations)
     check_behaviour(doc, violations, workdir)
-    check_label_semantics(doc, violations)
+    check_label_semantics(doc, full, violations)
+    check_full_workflow(full, doc, violations)
     return violations
 
 
-def report_controls(doc, workdir):
+def report_controls(doc, full, workdir):
     """Per-control readings. The aggregate loop in main() only proves "all rejected"; this prints which one did
     what, so a reader can see that each defect is caught by its own assertion rather than by a shared accident."""
     worst = 0
-    print("%-72s %-14s %s" % ("negative control", "declared", "observed"))
-    for title, make_mutant in NEGATIVE_CONTROLS:
-        mutant = make_mutant(doc)
+    print("%-6s %-72s %-9s %s" % ("layer", "negative control", "declared", "observed"))
+    for title, layer, make_mutant in NEGATIVE_CONTROLS:
+        mutant = make_mutant(doc if layer == "ci" else full)
         if mutant is None:
-            print("%-72s %-14s %s" % (title, "rejected", "NOT-BUILT (anchor moved)"))
+            print("%-6s %-72s %-9s %s" % (layer, title, "rejected", "NOT-BUILT (anchor moved)"))
             worst = 1
             continue
         control_dir = tempfile.mkdtemp(dir=workdir)
-        violations = audit(mutant, control_dir)
+        violations = audit(mutant if layer == "ci" else doc,
+                           full if layer == "ci" else mutant, control_dir)
         observed = "rejected" if violations else "ACCEPTED"
         if not violations:
             worst = 1
-        print("%-72s %-14s %s%s" % (title, "rejected", observed,
-                                    "" if violations else "  <-- the checker cannot see this defect"))
+        print("%-6s %-72s %-9s %s%s" % (layer, title, "rejected", observed,
+                                        "" if violations else "  <-- the checker cannot see this defect"))
     print()
     print("CONTROLS %s (%d declared rejected)" % ("OK" if worst == 0 else "FAILED", len(NEGATIVE_CONTROLS)))
     return worst
@@ -613,17 +777,25 @@ def main(argv):
     yaml_path = DEFAULT_YAML
     if "--yaml" in argv:
         yaml_path = argv[argv.index("--yaml") + 1]
+    full_path = DEFAULT_FULL_YAML
+    if "--full-yaml" in argv:
+        full_path = argv[argv.index("--full-yaml") + 1]
     with open(yaml_path, encoding="utf-8") as handle:
         doc = yaml.safe_load(handle)
     if not isinstance(doc, dict) or "jobs" not in doc:
         print("FAIL: %s is not a workflow mapping" % yaml_path)
         return 1
+    with open(full_path, encoding="utf-8") as handle:
+        full = yaml.safe_load(handle)
+    if not isinstance(full, dict) or "jobs" not in full:
+        print("FAIL: %s is not a workflow mapping" % full_path)
+        return 1
 
     workdir = tempfile.mkdtemp(prefix="verify-ci-gate-")
     try:
         if "--controls" in argv:
-            return report_controls(doc, workdir)
-        violations = audit(doc, workdir)
+            return report_controls(doc, full, workdir)
+        violations = audit(doc, full, workdir)
         if violations:
             for item in violations:
                 print("VIOLATION %s" % item)
@@ -631,21 +803,22 @@ def main(argv):
             return 1
 
         # Negative controls: the checker itself must reject both known defects.
-        for title, make_mutant in NEGATIVE_CONTROLS:
-            mutant = make_mutant(doc)
+        for title, layer, make_mutant in NEGATIVE_CONTROLS:
+            mutant = make_mutant(doc if layer == "ci" else full)
             if mutant is None:
                 print("VIOLATION negative control %r could not be built from %s" % (title, yaml_path))
                 print("CI GATE FAILED (1 violation(s))")
                 return 1
             control_dir = tempfile.mkdtemp(dir=workdir)
-            if not audit(mutant, control_dir):
+            if not audit(mutant if layer == "ci" else doc,
+                         full if layer == "ci" else mutant, control_dir):
                 print("VIOLATION negative control %r was accepted: the checker cannot tell a broken "
                       "gate from a working one" % title)
                 print("CI GATE FAILED (1 violation(s))")
                 return 1
 
         print("CI GATE OK (structure + behaviour, %d negative controls rejected: %s)"
-              % (len(NEGATIVE_CONTROLS), "; ".join(title for title, _ in NEGATIVE_CONTROLS)))
+              % (len(NEGATIVE_CONTROLS), "; ".join(title for title, _, _ in NEGATIVE_CONTROLS)))
         return 0
     finally:
         shutil.rmtree(workdir, ignore_errors=True)

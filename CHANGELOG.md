@@ -161,6 +161,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `could not complete`）——这把漏报钉在行为上；**可证覆盖 + 无读者仍 `WAIVE_NO_READERS`**（防止把"拒绝一切"当修好）；
   `projectClassRoots` / `isProjectClass` 的首个直测。产品判定分支未改动（`git diff --stat -- core/src api/src` 为空），
   分析与读数见 `docs/adversarial/17-r42-adversarial-and-coverage.md`。
+- **`mixin-capture` 载体的新鲜度判据换成产物自带的 build-stamp（mtime 启发式的最后一处主要缺口）**：这台载体原先只比
+  `core/src` 与 agent jar 的 mtime，因此"jar 陈旧 / 被替换 / 加载了另一个产物"三种形态都判不出来——正是风险 39 的
+  形态在载体层的最后一次复现。现在判定改为**判行 JVM 实际加载的那份产物**：`AgentFreshness` 先按 `CodeSource`
+  定位、bootstrap 定义 agent 类时退到唯一的 `-javaagent:` 候选，stamp 条目从同一产物里读，三条轴
+  （`product` / `build-output` / `sources`）任一不符即 `STALE`，定位不到 / 缺 stamp / 多候选即 `INCONCLUSIVE`，
+  两者都让载体 `INV3B-INCONCLUSIVE` + `exit 3`，**不产出 PASS 或 KILLED**。新增 `gate-control.sh` 三个互不相同的
+  反向对照：陈旧指纹 → `STALE(sources)`、剥掉 stamp → `INCONCLUSIVE(stamp-missing)`、**加载副本而好 jar 仍留在
+  期望路径** → `STALE(product)`（第三条是唯一能区分"读加载产物"与"读期望路径"的实验）。
+  同时更正两处旧记账：①盘点上判"产品可信"的 mtime 载体是**三台**（`mixin-capture`、`pending-lifecycle`、
+  `r42-reader-coverage`），不是两台；②MX-INV-3 三个变异旧记的"killed = 退出码 1"在本载体上**不可归因**——
+  裸 JVM 下三行本来就是 RED、`--strict` 基线退出码就是 1，红上判红无法区分理由。改用绿行
+  (`capture-lifecycle`) 重跑后，M1/M3 仍 killed、M2 仍 survived，但 **M3 的击杀点是 `check.7`「捕获列表未排空」
+  而不是旧文档记的 `delta=2`**。另记一条边界：stamp 只描述 `api/src` + `core/src`，`plugin-mixin`
+  与 `tests` 的 class 目录不在覆盖面内，所以这三条变异的新鲜度仍由 mtime 哨兵保证，**不可表述为"已被 stamp 验证"**。
+  迁移细节与读数见 `docs/adversarial/18-mixin-capture-stamp-gate.md`。
 ### Known issues
 
 - **Stage C 失败后打的 "RESTART is required" 在本轮已恢复的情况下仍然出现（日志误导，未修）**

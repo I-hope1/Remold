@@ -49,6 +49,7 @@
 | [`BATTLE-20261129133653-1ed8-ANALYSIS.md`](BATTLE-20261129133653-1ed8-ANALYSIS.md) | 战报 · 战役 battle-20261129133653-1ed8（JVM 热更对抗测试体系：T01–T12 矩阵 + 4 套对抗探针 + 41 条畸形输入 corpus） | 阶段 integrating · `battle_audit` **PASS** · `battle_seal` 已结案 · 证据 56 条（2 条已作废）· 变异 2 击杀 · 7 挂账 |
 | [`BATTLE-20261130160944-6a7d-ANALYSIS.md`](BATTLE-20261130160944-6a7d-ANALYSIS.md) | 战报 · 战役 battle-20261130160944-6a7d（LA-X02 百级匿名类重排 + LA-X03 N 对 N 歧义） | `battle_audit` **PASS** · 已结案 · 证据 12 条 |
 | [`BATTLE-20261201032122-11a8-ANALYSIS.md`](BATTLE-20261201032122-11a8-ANALYSIS.md) | 战报 · 战役 battle-20261201032122-11a8（build-infra：清掉仓库内 `.gradle-user`，统一全局 gradle home） | `battle_audit` **PASS** · 已结案 · 证据 13 条 |
+| [`BATTLE-20261204151117-f794-ANALYSIS.md`](BATTLE-20261204151117-f794-ANALYSIS.md) | 战报 · 战役 battle-20261204151117-f794（风险 42 真机 JBR 验证；发现风险 43：不可枚举子树被静默跳过） | `battle_audit` **PASS** · 已结案 · 证据 8 条 |
 | [`BATTLE-20261204143948-7f8e-ANALYSIS.md`](BATTLE-20261204143948-7f8e-ANALYSIS.md) | 战报 · 战役 battle-20261204143948-7f8e（载体 freshness 迁移：r42-reader-coverage + pending-lifecycle 改 build-stamp 门） | `battle_audit` **PASS** · 已结案 · 证据 13 条 |
 | [`BATTLE-20261204133859-4f46-ANALYSIS.md`](BATTLE-20261204133859-4f46-ANALYSIS.md) | 战报 · 战役 battle-20261204133859-4f46（CI-X01：对抗测试分层，PR Fast Gate + 独立全量 + 五档报告） | `battle_audit` **PASS** · 已结案 · 证据 29 条 |
 | [`BATTLE-20261204130730-dd2d-ANALYSIS.md`](BATTLE-20261204130730-dd2d-ANALYSIS.md) | 战报 · 战役 battle-20261204130730-dd2d（载体 stamp 门迁移 + 风险 42 载体权限残留修复） | `battle_audit` **PASS** · 已结案 · 证据 14 条（作废 1） |

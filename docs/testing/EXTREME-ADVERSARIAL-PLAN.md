@@ -38,6 +38,13 @@
 
 ## 2. 七方向大表（74 行）
 
+**「未真机验证」标记**：`plan.tsv` 的 `env` 列另有一个显式标记 `JBR [未真机验证]`，表示该条目只在裸 JVM（自建
+Mixin 宿服务，无 Fabric/Forge 真机）上测过，不代表结论错误。当前有 **2** 条：`MX-X02`、`MX-INV-3`
+（后者另有拒绝面在裸 JVM 构造不出来的缺口，见 [`docs/status.md`](../status.md) 风险 41）。该标记不参与
+`check.sh` 的判定（它只校验 7 列与 `status` 枚举）。`不死分支`（PR #118 的重复 `else if`）在表里没有对应行，
+它是缺陷修复，记录在 `docs/battles/` 与 `CHANGELOG.md`。风险 42 的影响面清单见
+[`docs/adversarial/14-dangling0-inventory.md`](../adversarial/14-dangling0-inventory.md)。
+
 计数：`EXISTING=25`、`PARTIAL=34`、`MISSING=13`、`NEEDS_REAL_JBR=2`、`UNVERIFIED=0`（合计 74 行，与 `plan.tsv` 的 `# COUNT 74` 同口径；数字取自 `check.sh` 的实测输出，不手算）。
 
 > `env` 列：`stock`＝标准 HotSpot 即可；`JBR`＝需要增强重定义运行时；`real`＝需要真实游戏/服务端。

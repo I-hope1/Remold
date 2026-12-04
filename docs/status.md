@@ -977,7 +977,7 @@
     `NoClassDefFoundError: mxat/app/Target$Anonymous$<hash>` —— 闸永不拒绝，连基线候选都跑不起来。
   - **R3 字段形态**：删字段 / 改字段类型都被**接受**，`[MIXIN-ALIGN] retained 1 tombstone field(s) …` 把旧字段留成
     墓碑，实例布局不变，布局门无需拒绝。
-  - **R3 方法形态 + 真批次外读者**：见风险 42（门放行，随后运行期 `NoSuchMethodError`）。
+  - **R3 方法形态 + 真批次外读者**：见风险 42（门放行，随后运行期 `NoSuchMethodError`）。**该条依赖 `dangling=0`，受风险 42 影响**（根集为空时 `scanned()` 仍为 true，"没有读者"与"没扫到"不可区分），影响面清单见 [`adversarial/14-dangling0-inventory.md`](adversarial/14-dangling0-inventory.md)。
 - **性质**：**覆盖面边界，不是产品缺陷**。载体不得自己写"替平台 define"的钩子——那会让产品行为与载体替身分不开。
 - **影响**：MX-INV-3 的"拒绝后恢复"只能到"合法基线 + 恢复轮"（两者实测绿）；拒绝两行保持 `INCONCLUSIVE`，
   `--strict` 保持非零。`tests/adversarial/plan-audit/plan.tsv` 的 `MX-INV-3` 因此判 `PARTIAL`。

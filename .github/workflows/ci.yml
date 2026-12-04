@@ -436,6 +436,97 @@ jobs:
             tests/adversarial/*/results/*.log
           if-no-files-found: ignore
 
+  fast-probes:
+    name: "Fast Probes (PR: quick core regression + build-stamp freshness)"
+    # 判什么：每条 PR 上必须先存在一条"轻量但真实"的通过事实（快速核心回归 + 探针产物身份），
+    # 才允许下面的 required 门放行。完整破坏性矩阵仍在 `adversarial` 里，按 schedule/dispatch/label 跑。
+    #
+    # 为什么 `if` 只写事件类型：
+    #   • 不写 `paths:` —— 带路径过滤会让本 job 在多数 PR 上整体 skipped，而 required 门要消费它的结果；
+    #     "必需检查被整体跳过"是这个仓库明确禁止的形态（见 docs/testing/ci-merge-gate.md）。
+    #   • 不写 `github.event.label.name == ''` 的常规 job 守卫 —— 打 `ci:adversarial` 标签的那次 run 里
+    #     本 job 若 skipped，required 门会在同一个 commit 上看到 skipped 而翻红；"打标签"是补救动作，
+    #     不能变成新的红灯来源。因此本 job 在 labelled run 里也照常跑（它很轻）。
+    #   • needs: build-native —— 原生库从同一次运行的 artifact 取（不重复构建），且"native 构建失败"
+    #     就该拦 PR，而不是被藏在 fast gate 内部。
+    if: >-
+      github.event_name == 'pull_request'
+    needs: build-native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download Native Libraries
+        uses: actions/download-artifact@v7
+        with:
+          name: native-libraries
+          path: core/libs
+
+      # JBR 先装、Temurin 后装：setup-java 会把 JAVA_HOME_21_X64 覆盖成"最后装的那个 21"，
+      # 而下面的 `:tests:test` 用的 javac 21 toolchain 必须是**stock Temurin**（JBR 是增强 VM，
+      # 拿它当参考编译器会改掉"stock JVM 拒绝非法字节码"这一列）。JBR 的路径走 steps.jbr21.outputs.path。
+      - name: Set up JBR 21 (the freshness carrier needs a real enhanced-redefinition JVM)
+        id: jbr21
+        uses: actions/setup-java@v6
+        with:
+          distribution: jetbrains
+          java-version: '21'
+
+      # `:tests:test` 的 javac toolchain 缺 8/11/17/21/25 会**硬失败**（tests/build.gradle 默认
+      # hstest.requireJdks=true，不是跳过），所以快速回归也必须把这几套装齐——否则 fast gate 会在每条 PR 上红。
+      - name: Set up toolchain JDKs (8/11/17/21) for the JUnit suite
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: |
+            8
+            11
+            17
+            21
+
+      - name: Set up runner JDK (25)
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Prepare
+        run: chmod +x gradlew
+
+      # 产物身份：jar 里的 stamp 必须描述这个 jar + 当前源码（不是"源文件比 jar 新就算过"）。
+      - name: Build stamp describes this jar
+        timeout-minutes: 10
+        env:
+          JAVA_HOME: ${{ env.JAVA_HOME_25_X64 }}
+        run: ./gradlew :core:verifyAgentBuildStamp --console=plain
+
+      # 快速回归：InitFix 纯 JVM oracle + JUnit 全套（含 verifyTestCount 的"总数≥基线、0 skipped"守卫）。
+      # 不跑 `fullCheck` 的 e2eProbe 腿（那需要单 JDK 之外的东西，且属于 `test` job 的覆盖面）。
+      - name: Quick core regression
+        timeout-minutes: 20
+        env:
+          JAVA_HOME: ${{ env.JAVA_HOME_25_X64 }}
+        run: |
+          ./gradlew :tests:initFixOracle :tests:test \
+            -Dorg.gradle.jvmargs="-Xmx2g --enable-native-access=ALL-UNNAMED" \
+            -Dhstest.requireJdks=true \
+            -Dorg.gradle.java.installations.fromEnv=JAVA_HOME_8_X64,JAVA_HOME_11_X64,JAVA_HOME_17_X64,JAVA_HOME_21_X64,JAVA_HOME_25_X64 \
+            -Dorg.gradle.java.installations.auto-detect=false \
+            -Dorg.gradle.java.installations.auto-download=false \
+            --console=plain
+
+      # 新鲜度载体自己按退出码判红（fail-closed）：缺 stamp / 定位不到产物 / 指纹不符一律非零。
+      - name: Agent freshness carrier (strict)
+        timeout-minutes: 10
+        env:
+          JAVA_HOME: ${{ env.JAVA_HOME_25_X64 }}
+          JBR_HOME: ${{ steps.jbr21.outputs.path }}
+        run: bash tests/adversarial/agent-freshness/run.sh --strict
+
   core-pr-adversarial-gate:
     name: Core PR Adversarial Gate (core/** needs a real probe run)
     # 判什么：本 PR 改了 core/**，就必须存在「对抗探针真的跑过且成功」这个事实，否则拒绝合并。
@@ -450,7 +541,7 @@ jobs:
     # 为什么不用 workflow 级 `paths:`：命中不到就整个 run 不产生，必需检查会永远停在
     # "Expected — Waiting for status to be reported"（不产生 run 的静默状态），比明确失败更难排查；
     # 判定必须发生在 job 内部。同理本 job 的步骤里没有任何 `if:`,避免出现"跳过即放行"。
-    needs: [ adversarial ]
+    needs: [ fast-probes, adversarial ]
     if: >-
       always() && github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
@@ -495,12 +586,27 @@ jobs:
         id: verdict
         env:
           CORE_CHANGED: ${{ steps.scope.outputs.core_changed }}
+          FAST_RESULT: ${{ needs.fast-probes.result }}
           ADVERSARIAL_RESULT: ${{ needs.adversarial.result }}
         run: |
           set -uo pipefail
           core_changed="${CORE_CHANGED:-unknown}"
+          fast_result="${FAST_RESULT:-unknown}"
           adversarial_result="${ADVERSARIAL_RESULT:-unknown}"
-          echo "core/** changed = $core_changed ; adversarial job result = $adversarial_result"
+          echo "core/** changed = $core_changed ; fast-probes result = $fast_result ; adversarial job result = $adversarial_result"
+          # 快速门与 core 范围无关：范围只决定"要不要更强的对抗证据"，不决定"轻量回归要不要过"。
+          # 因此它 skipped / cancelled / failure 一律拒，且判在 core 范围之前。
+          case "$fast_result" in
+            success) ;;
+            skipped)
+              echo "::error::the fast-probes job did not run (result=skipped). A required gate cannot pass on a probe run that never happened: check whether the job was disabled, renamed, or filtered out, and make it run."
+              exit 1
+              ;;
+            *)
+              echo "::error::the fast-probes job did not succeed (result=$fast_result). skipped / cancelled / failure are all rejected; the PR must pass the fast regression before merge."
+              exit 1
+              ;;
+          esac
           # 只有确凿的 false 才放行：取不到判定结果（空值 / unknown）按"改了 core"处理，fail-closed。
           case "$core_changed" in
             false)

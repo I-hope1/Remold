@@ -4,13 +4,16 @@
 One command, no CI run needed:
 
     python3 .github/workflows/verify-ci-gate.py
+    python3 .github/workflows/verify-ci-gate.py --controls   # one row per negative control
 
 It answers three questions and exits 0 only when all of them hold:
 
   1. STRUCTURE — the gate job exists and is shaped so that "skipped" can never pass:
-     `needs` includes `adversarial`, its `if` uses `always()` (so the job survives the
-     adversarial job being skipped), it has no workflow-level `paths:` filter, and none of
-     its steps carries an `if:` that could turn the verdict into a silent skip.
+     `needs` includes `fast-probes` and `adversarial`, its `if` uses `always()` (so the job
+     survives either producer being skipped), it has no workflow-level `paths:` filter, and
+     none of its steps carries an `if:` that could turn the verdict into a silent skip. The
+     fast producer itself must be PR-scoped by event type only — no `paths:` filter and no
+     label guard, because either one can leave the required gate without a result.
 
   2. BEHAVIOUR — the shell text embedded in the two gate steps is extracted from the YAML and
      executed for real (the `git diff` step against a throw-away repository, the verdict step
@@ -20,6 +23,8 @@ It answers three questions and exits 0 only when all of them hold:
        c. no core change  + adversarial skipped   -> gate passes
        d. core/** change  + adversarial cancelled -> gate fails
        e. unknown core-changed signal             -> gate fails (fail-closed)
+       f. fast probe failed / skipped / cancelled / unknown -> gate fails (a lightweight
+          regression that did not really run is not evidence, whatever the core scope)
 
   3. NEGATIVE CONTROL — a copy of the YAML whose verdict accepts `skipped` must be rejected by
      this very checker. Without it, the checks above could pass by matching text that proves
@@ -46,6 +51,8 @@ except ImportError:  # pragma: no cover - PyYAML is a CI image dependency, not a
 
 GATE_JOB = "core-pr-adversarial-gate"
 ADVERSARIAL_JOB = "adversarial"
+FAST_JOB = "fast-probes"
+FAST_STEPS = (":core:verifyAgentBuildStamp", "tests/adversarial/agent-freshness/run.sh --strict")
 REGULAR_JOBS = ["test", "test-dcevm", "p05-probe", "build-jars", "verify-macos", "verify-windows"]
 # The only label expression that survives to the next push: the PR carries its labels, so the array is populated
 # on every event that has a pull_request object, while `github.event.label.name` is populated on `labeled` only.
@@ -99,6 +106,9 @@ def check_structure(doc, v):
         needs = [needs]
     v.check(ADVERSARIAL_JOB in needs,
             "%s.needs must include %r (got %r)" % (GATE_JOB, ADVERSARIAL_JOB, needs))
+    v.check(FAST_JOB in needs,
+            "%s.needs must include %r: the required gate has to consume the fast probe result, "
+            "otherwise a PR merges on a regression that never ran (got %r)" % (GATE_JOB, FAST_JOB, needs))
 
     gate_if = str(gate.get("if", ""))
     v.check("always()" in gate_if,
@@ -126,6 +136,28 @@ def check_structure(doc, v):
                 "%s step %r must not carry an if: (a skipped step could silently pass the gate)"
                 % (GATE_JOB, step.get("name")))
 
+    fast = jobs.get(FAST_JOB)
+    if v.check(fast is not None, "missing fast producer job %r" % FAST_JOB):
+        fast_if = " ".join(str(fast.get("if", "")).replace('"', "'").split())
+        v.check("github.event.label.name" not in fast_if,
+                "%s.if must not read `github.event.label.name`: that skips the job on a labelled run, and "
+                "the labelled run is exactly the remedy the gate tells people to use - the required check "
+                "would flip red on the same commit (got %r)" % (FAST_JOB, fast_if))
+        v.check("contains(github.event.pull_request.labels" not in fast_if,
+                "%s.if must not depend on the label at all: the fast probes are PR-scoped by event type, "
+                "not by intent (got %r)" % (FAST_JOB, fast_if))
+        fast_needs = fast.get("needs") or []
+        if isinstance(fast_needs, str):
+            fast_needs = [fast_needs]
+        v.check("build-native" in fast_needs,
+                "%s.needs must include build-native so it consumes the same native artifact and a native "
+                "build failure is not hidden inside the fast gate (got %r)" % (FAST_JOB, fast_needs))
+        joined = "\n".join(str(step.get("run", "")) for step in job_steps(fast))
+        for needle in FAST_STEPS:
+            v.check(needle in joined,
+                    "%s must really run %r; a fast gate that skips the identity check or the quick "
+                    "regression is not evidence" % (FAST_JOB, needle))
+
     scope = step_by_id(gate, "scope")
     verdict = step_by_id(gate, "verdict")
     if not v.check(scope is not None, "%s is missing the step id 'scope'" % GATE_JOB):
@@ -137,6 +169,9 @@ def check_structure(doc, v):
     verdict_run = verdict.get("run", "")
     v.check("success" in verdict_run, "the verdict step must compare against 'success'")
     v.check("skipped" in verdict_run, "the verdict step must name 'skipped' in its rejection path")
+    v.check("FAST_RESULT" in str(verdict.get("env") or {}),
+            "the verdict step must read needs.%s.result into FAST_RESULT, otherwise the fast gate is "
+            "decorative" % FAST_JOB)
 
     # The remedy the gate prints has to be reachable: labelled runs must actually be dispatched.
     pr = pr_trigger(doc)
@@ -271,18 +306,26 @@ def check_behaviour(doc, v, workdir):
             "scope step must fail closed when the base SHA is unresolvable (an unreadable diff "
             "must not be reported as 'no core change')")
 
+    # (title, core_changed, fast_result, adversarial_result, want_pass). The fast axis is independent of the
+    # core scope: a PR that does not touch core still has to pass the lightweight regression, so `fast` is
+    # checked before the scope case is even read.
     scenarios = [
-        ("core changed + adversarial skipped", "true", "skipped", False),
-        ("core changed + adversarial success", "true", "success", True),
-        ("no core change + adversarial skipped", "false", "skipped", True),
-        ("core changed + adversarial cancelled", "true", "cancelled", False),
-        ("core changed + adversarial failure", "true", "failure", False),
-        ("unknown scope signal + adversarial success", "unknown", "success", False),
+        ("core changed + fast success + adversarial skipped", "true", "success", "skipped", False),
+        ("core changed + fast success + adversarial success", "true", "success", "success", True),
+        ("no core change + fast success + adversarial skipped", "false", "success", "skipped", True),
+        ("core changed + fast success + adversarial cancelled", "true", "success", "cancelled", False),
+        ("core changed + fast success + adversarial failure", "true", "success", "failure", False),
+        ("unknown scope signal + fast success + adversarial success", "unknown", "success", "success", False),
+        ("no core change + fast failure + adversarial skipped", "false", "failure", "skipped", False),
+        ("core changed + fast skipped + adversarial success", "true", "skipped", "success", False),
+        ("no core change + fast cancelled + adversarial skipped", "false", "cancelled", "skipped", False),
+        ("no core change + fast unknown + adversarial skipped", "false", "unknown", "skipped", False),
     ]
-    for title, core_changed, result, want_pass in scenarios:
-        out_path = os.path.join(workdir, "verdict_%s_%s.txt" % (core_changed, result))
+    for title, core_changed, fast_result, result, want_pass in scenarios:
+        out_path = os.path.join(workdir, "verdict_%s_%s_%s.txt" % (core_changed, fast_result, result))
         open(out_path, "w").close()
         res = run_shell(verdict["run"], {"CORE_CHANGED": core_changed,
+                                         "FAST_RESULT": fast_result,
                                          "ADVERSARIAL_RESULT": result,
                                          "GITHUB_OUTPUT": out_path}, repo)
         got_pass = res.returncode == 0
@@ -356,6 +399,18 @@ ADVERSARIAL_IF_TABLE = [
      {"event": "push", "label_name": "", "labels": ["ci:adversarial"]}, False),
 ]
 
+# The fast producer is not a "regular" job: it is the result the required gate consumes, so it must run on
+# every PR event (including the labelled run that the gate's own remedy triggers) and on nothing else.
+FAST_IF_TABLE = [
+    ("fast producer + opened", {"event": "pull_request", "label_name": "", "labels": []}, True),
+    ("fast producer + synchronize", {"event": "pull_request", "label_name": "", "labels": ["ci:adversarial"]}, True),
+    ("fast producer + labelled run (the gate's remedy)",
+     {"event": "pull_request", "label_name": "ci:adversarial", "labels": ["ci:adversarial"]}, True),
+    ("fast producer + nightly", {"event": "schedule", "label_name": "", "labels": []}, False),
+    ("fast producer + manual dispatch", {"event": "workflow_dispatch", "label_name": "", "labels": []}, False),
+    ("fast producer + push", {"event": "push", "label_name": "", "labels": []}, False),
+]
+
 # The regular jobs must stay on the *pure label event* semantics: on synchronize they run (label_name is empty),
 # on a labelled run they skip. Switching them to the label array would skip the matrix on ordinary pushes.
 REGULAR_IF_TABLE = [
@@ -380,6 +435,19 @@ def check_label_semantics(doc, v):
                 "%s.if must be %s for %r (label semantics: a label is a persistent requirement, not a "
                 "one-shot trigger); got %r from %r"
                 % (ADVERSARIAL_JOB, expected, description, actual, adv_if))
+    fast = jobs.get(FAST_JOB)
+    if fast is not None:
+        fast_if = str(fast.get("if", ""))
+        for description, context, expected in FAST_IF_TABLE:
+            try:
+                actual = eval_github_if(fast_if, context)
+            except ValueError as error:
+                v.append("behaviour: cannot evaluate %s.if for %r: %s" % (FAST_JOB, description, error))
+                continue
+            v.check(actual == expected,
+                    "%s.if must be %s for %r (the required gate consumes this job, so it runs on every "
+                    "PR event - including the labelled remedy - and nowhere else); got %r from %r"
+                    % (FAST_JOB, expected, description, actual, fast_if))
     for name in REGULAR_JOBS:
         job = jobs.get(name)
         if job is None:
@@ -453,6 +521,44 @@ def mutate_regular_job_without_guard(doc):
     return mutant
 
 
+def mutate_fast_with_paths_filter(doc):
+    """A path-filtered fast producer is skipped on most PRs, so the required gate has no result to consume."""
+    mutant = copy.deepcopy(doc)
+    mutant["jobs"][FAST_JOB]["paths"] = ["core/**"]
+    return mutant
+
+
+def mutate_fast_skips_on_labelled_run(doc):
+    """The gate's own remedy must not switch its producer off: a labelled run would flip the required check red."""
+    mutant = copy.deepcopy(doc)
+    mutant["jobs"][FAST_JOB]["if"] = (
+        "github.event_name == 'pull_request' && github.event.label.name == ''")
+    return mutant
+
+
+def mutate_verdict_accepts_skipped_fast(doc):
+    """A fast probe that never ran counted as a pass - the layering version of the C7 failure mode."""
+    mutant = copy.deepcopy(doc)
+    verdict = step_by_id(mutant["jobs"][GATE_JOB], "verdict")
+    original = verdict["run"]
+    marker = 'case "$fast_result" in'
+    if marker not in original:
+        return None
+    verdict["run"] = original.replace(marker, marker + '\n  skipped) exit 0 ;;', 1)
+    return mutant
+
+
+def mutate_fast_without_freshness(doc):
+    """Keep the regression, drop the artefact-identity check: the fast gate would pass on unnameable bytes."""
+    mutant = copy.deepcopy(doc)
+    steps = mutant["jobs"][FAST_JOB]["steps"]
+    kept = [step for step in steps if "agent-freshness" not in str(step.get("run", ""))]
+    if len(kept) == len(steps):
+        return None
+    mutant["jobs"][FAST_JOB]["steps"] = kept
+    return mutant
+
+
 NEGATIVE_CONTROLS = [
     ("verdict accepts `skipped` as pass", mutate_verdict_accepts_skipped),
     ("pull_request.types without `labeled`", mutate_types_without_labeled),
@@ -462,6 +568,11 @@ NEGATIVE_CONTROLS = [
     ("regular job without the label guard", mutate_regular_job_without_guard),
     ("adversarial if reads event.label.name instead of the PR label array",
      mutate_adversarial_if_uses_label_name),
+    ("fast producer with a job-level paths filter", mutate_fast_with_paths_filter),
+    ("fast producer skipped on the labelled run (switches off the gate's own remedy)",
+     mutate_fast_skips_on_labelled_run),
+    ("verdict accepts a skipped fast probe as pass", mutate_verdict_accepts_skipped_fast),
+    ("fast producer without the artefact-freshness step", mutate_fast_without_freshness),
 ]
 
 # --------------------------------------------------------------------------- main
@@ -473,6 +584,29 @@ def audit(doc, workdir):
     check_behaviour(doc, violations, workdir)
     check_label_semantics(doc, violations)
     return violations
+
+
+def report_controls(doc, workdir):
+    """Per-control readings. The aggregate loop in main() only proves "all rejected"; this prints which one did
+    what, so a reader can see that each defect is caught by its own assertion rather than by a shared accident."""
+    worst = 0
+    print("%-72s %-14s %s" % ("negative control", "declared", "observed"))
+    for title, make_mutant in NEGATIVE_CONTROLS:
+        mutant = make_mutant(doc)
+        if mutant is None:
+            print("%-72s %-14s %s" % (title, "rejected", "NOT-BUILT (anchor moved)"))
+            worst = 1
+            continue
+        control_dir = tempfile.mkdtemp(dir=workdir)
+        violations = audit(mutant, control_dir)
+        observed = "rejected" if violations else "ACCEPTED"
+        if not violations:
+            worst = 1
+        print("%-72s %-14s %s%s" % (title, "rejected", observed,
+                                    "" if violations else "  <-- the checker cannot see this defect"))
+    print()
+    print("CONTROLS %s (%d declared rejected)" % ("OK" if worst == 0 else "FAILED", len(NEGATIVE_CONTROLS)))
+    return worst
 
 
 def main(argv):
@@ -487,6 +621,8 @@ def main(argv):
 
     workdir = tempfile.mkdtemp(prefix="verify-ci-gate-")
     try:
+        if "--controls" in argv:
+            return report_controls(doc, workdir)
         violations = audit(doc, workdir)
         if violations:
             for item in violations:

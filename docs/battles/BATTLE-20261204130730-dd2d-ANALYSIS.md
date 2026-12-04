@@ -1,5 +1,7 @@
 # 战报 · 战役 battle-20261204130730-dd2d
 
+> **文档类型**：审计记录（战役实证战报；全局实现状态以 [docs/status.md](../status.md) 为准）
+
 > 生成时间 2026-12-04T13:19:53.238Z · 阶段 reported · 基线 feat/carrier-stamp-gate@826e4ff35fe9 · 证据 14 条（已作废 1）
 
 ## 1. 目标

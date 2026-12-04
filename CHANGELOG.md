@@ -54,6 +54,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   回归：`tests/adversarial/pending-lifecycle` 的 `re-registration` 由声明 red 转绿 + 5 条 `supersede-*`；
   变异（revert 实现）使 `run.sh --strict` 变红。详见 `docs/status.md` 风险 38。
 
+### Fixed
+
+- **风险 42：读者扫描把"没看全"报成"没有读者"**。读者宇宙由 `classToPath` 反推的构建输出根决定，
+  根集为空时宇宙里只剩批次类自己，而 `isConclusiveFor` 在这种情况下必然成立，`scanned` 于是永远为 true——
+  "扫描未完成就拒绝"的分支从未真正可达，删除成员被判为安全。现在覆盖是否**可证完整**由集合差决定
+  （根集非空；带被删成员的批次类有磁盘落点；这些类都在读者宇宙里），不可证时只记录命中的读者、不置
+  `scanned`，调用方的既有拒绝分支首次生效。`RemovedMemberScan` 增加三态 `Coverage`，`NOT_SCANNED` 明确
+  不得折叠为"无读者"；三个失败理由（未扫描 / 扫描失败 / 范围不可证完整）共用该状态，因为处置相同。
+  数量比较（`post.size()` 与批次大小）**不**作为完整性判据：重复、遗漏、额外、同数异集都算不出来。
+  回归 `tests/src/remold/R42CoverageFailClosedTest.java`，变异 M-A/M-B 均击杀。
+
 ### Added
 
 - **MX-INV-3 载体：同会话捕获列表与恢复能力**：`tests/adversarial/mixin-capture` 在**同一 JVM、同一 Mixin 会话**里

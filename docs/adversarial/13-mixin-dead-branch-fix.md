@@ -75,3 +75,12 @@
   仍需一次真机/agent 环境的复现才能算闭环，本批不宣称"已观察到文案改变"。
 - 修复不改变任何拒绝判据，只改归因文案的可达性：`isEnhancedHotswapEnabled` 分支的触发条件集合缩小了一项
   （原本被误吞的 JVM 级失败不再落入其中）。
+
+## 7. 附记：`BuildTriggerTest` 的间歇性红
+
+DB 批次验收中该用例红过一次，测的是 marker/fallback 时序，与本次一行删除无关；隔离复跑全绿，故不改动它，只登记读数以便将来判定。
+
+- **红的一次**：全量 `:tests:test` 中 `BuildTriggerTest.markerIsIndependentOfTheFallbackWindowValue` FAILED（`BuildTriggerTest.java:163`），同批另有一例 `secondMarkerDoesNotResweepFilesAcceptedByTheFirst`；其余 1533 例通过。
+- **隔离复跑**：`./gradlew :tests:test --tests "*BuildTriggerTest" --rerun-tasks`，两次，均 0 失败；再加一次不带 `--rerun-tasks` 的单类跑，亦绿。
+- **隔离方式**：单类 + `--rerun-tasks` 强制重跑，排除"UP-TO-DATE 假绿"；对照是全量重跑一次即绿（`ev-20261202061648-695e`）。
+- **触发条件**：若该用例**再红一次**，即按"不再偶发"单独立项排查——届时先查它与其他用例共享的静态/时序状态（本批新增的 `DeadBranchDynamicTest` 已还原 `logger`/`inst`/`PENDING`/`bytecodeCache`/VM 失败标志，仍不能排除其残留）。

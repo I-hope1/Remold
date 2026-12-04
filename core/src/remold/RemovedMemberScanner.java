@@ -12,6 +12,8 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.stream.Collectors;
+
+import remold.util.Names;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -140,6 +142,7 @@ final class RemovedMemberScanner {
 		}
 
 		Set<Path> roots = projectClassRoots(classToPath);
+		emitCoverage("roots-derived", newBatchBytes, classToPath, roots, post, null);
 		List<Class<?>> missing = new ArrayList<>();
 		for (Map.Entry<String, Class<?>> e : loadedClassesMap.entrySet()) {
 			String name = e.getKey();
@@ -150,7 +153,9 @@ final class RemovedMemberScanner {
 			// 它们引用的成员由宿主类的常量池覆盖。不滤掉这两类，uncached 会永远大于 0，
 			// 判据等于永久失效（JBR 25 下 [Lp.Foo; 与 p.Foo$$Lambda/0x… 都会继承宿主的 CodeSource）。
 			if (clazz.isArray() || clazz.isHidden()) continue;
-			if (!inst.isModifiableClass(clazz)) continue;
+			// Without instrumentation we can neither tell which classes are modifiable nor read their runtime
+			// bytes: that is "coverage not provable", reported below as NOT_SCANNED, never as "no readers".
+			if (inst == null || !inst.isModifiableClass(clazz)) continue;
 			if (!isProjectClass(clazz, roots)) continue;
 			byte[] bytes = getRuntimeBytecode(name);
 			if (bytes == null) {
@@ -178,9 +183,41 @@ final class RemovedMemberScanner {
 			     + " reader scan is inconclusive this round, falling back to the liveness check."
 			     + " (Reading them from the build output would be wrong: after a torn batch the file"
 			     + " may already be the new version while the JVM still runs the old one.)");
+			emitCoverage("abort-uncached", newBatchBytes, classToPath, roots, post, null);
 			return Map.of();
 		}
 		for (Path root : roots) collectClassFiles(root, post);
+		emitCoverage("post-built", newBatchBytes, classToPath, roots, post, null);
+
+		// ---- 2b. 覆盖是否**可证完整** ----
+		// 三个理由互相独立，但结论一致：不能把"没看全"当成"没有读者"。
+		//   (a) 根集为空：批次外读者一个都枚举不到，宇宙里只剩批次类自己；
+		//   (b) 带被删成员的批次类没有磁盘落点：读者的输出根未知，那条根下的读者看不到；
+		//   (c) 带被删成员的批次类没能进 post：它连自己的新字节都没参与判定。
+		// 全部是**集合差**，不看数量——数量相等不代表集合身份（重复 / 遗漏 / 额外 / 同数异集都算不出来）。
+		Set<String> postDotted = new LinkedHashSet<>();
+		for (String internal : post.keySet()) postDotted.add(Names.external(internal));
+		Set<String> missingFromUniverse = new LinkedHashSet<>(removedByClass.keySet());
+		missingFromUniverse.removeAll(postDotted);
+		Set<String> unmappedWithRemovals = new LinkedHashSet<>(removedByClass.keySet());
+		if (classToPath != null) unmappedWithRemovals.removeIf(c -> classToPath.get(c) != null);
+		String why = null;
+		if (inst == null) {
+			why = "instrumentation is not installed, so the loaded classes that may carry readers cannot be enumerated";
+		} else if (roots.isEmpty()) {
+			why = "no project class root was derived, so out-of-batch readers could not be enumerated";
+		} else if (!unmappedWithRemovals.isEmpty()) {
+			why = "batch classes with removed members have no file on disk (" + unmappedWithRemovals
+				+ "), so the roots their readers live in are unknown";
+		} else if (!missingFromUniverse.isEmpty()) {
+			why = "batch classes with removed members are missing from the reader universe ("
+				+ missingFromUniverse + ")";
+		}
+		boolean coverageProvable = why == null;
+		info("[LAYOUT-READERS] coverage provable=" + coverageProvable + " roots=" + roots.size()
+		     + " removedClasses=" + removedByClass.size() + " unmappedWithRemovals=" + unmappedWithRemovals
+		     + " missingFromUniverse=" + missingFromUniverse
+		     + (coverageProvable ? "" : " reason=" + why));
 
 		// ---- 3. 判定 ----
 		Map<String, byte[]> pre = new LinkedHashMap<>(post);
@@ -208,6 +245,7 @@ final class RemovedMemberScanner {
 			                                   extraReaderRefs, allRemoved);
 		} catch (Throwable t) {
 			warn("[LAYOUT-READERS] reader scan failed (" + t + "); falling back to the liveness check.");
+			emitCoverage("abort-exception", newBatchBytes, classToPath, roots, post, out);
 			return out;
 		}
 		if (!result.inconclusive().isEmpty()) {
@@ -218,14 +256,62 @@ final class RemovedMemberScanner {
 			     + "; falling back to the liveness check for the affected owner(s) only.");
 		}
 
-		applyScanResult(removedByClass, result, out);
+		applyScanResult(removedByClass, result, out, coverageProvable);
 
+		emitCoverage("completed", newBatchBytes, classToPath, roots, post, out);
 		long ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
 		info("[LAYOUT-READERS] scanned " + post.size() + " class(es) for removed members of "
 		     + removedByClass.size() + " class(es) in " + ms + "ms; dangling=" + result.hits().size()
 		     + ", abstract-gaps=" + result.abstractMissing().size()
 		     + ", dispatch-shifts=" + result.dispatchShifted().size());
 		return out;
+	}
+
+	/**
+	 * Reports what one reader scan actually covered, from the live collections of that call.
+	 *
+	 * <p>Every number is read from the objects the scan itself uses - the derived root set, the {@code post} map it
+	 * just built, and the batch-to-file mapping - so the line reports the state rather than restating the code.
+	 * The class-name lists are the point: {@code roots=0} next to a non-empty {@code unmappedClasses} is the shape
+	 * that prints {@code dangling=0} without having looked at any reader.</p>
+	 *
+	 * <p>Neither the returned value nor any branch depends on this: it only reads and logs.</p>
+	 */
+	private static void emitCoverage(String stage,
+	                                 Map<String, byte[]> newBatchBytes,
+	                                 Map<String, Path> classToPath,
+	                                 Set<Path> roots,
+	                                 Map<String, byte[]> post,
+	                                 Map<String, RemovedMemberScan> out) {
+		// Set differences, not arithmetic on sizes: "how many" can agree while the sets differ, and the whole point
+		// of this line is which classes were looked at. mapped = batch ∩ keys-with-a-file, unmapped = batch − mapped,
+		// neverScanned = batch − post (classes the reader universe does not contain at all).
+		Set<String> mappedSet = new LinkedHashSet<>();
+		Set<String> unmappedSet = new LinkedHashSet<>();
+		for (String className : newBatchBytes.keySet()) {
+			Path p = classToPath == null ? null : classToPath.get(className);
+			if (p == null) unmappedSet.add(className);
+			else mappedSet.add(className);
+		}
+		Set<String> postNames = new LinkedHashSet<>();
+		for (String internal : post.keySet()) postNames.add(Names.external(internal));
+		Set<String> neverScanned = new LinkedHashSet<>(newBatchBytes.keySet());
+		neverScanned.removeAll(postNames);
+		List<String> rootsText = new ArrayList<>();
+		for (Path r : roots) rootsText.add(String.valueOf(r));
+		StringBuilder sb = new StringBuilder("[LAYOUT-READERS] coverage stage=").append(stage)
+			.append(" roots=").append(roots.size())
+			.append(" post=").append(post.size())
+			.append(" mapped=").append(mappedSet.size())
+			.append(" unmapped=").append(unmappedSet.size())
+			.append(" scanned=").append(post.size())
+			.append(" batch=").append(newBatchBytes.size())
+			.append(" rootsSet=").append(rootsText)
+			.append(" mappedClasses=").append(new ArrayList<>(mappedSet))
+			.append(" unmappedClasses=").append(new ArrayList<>(unmappedSet))
+			.append(" neverScanned=").append(new ArrayList<>(neverScanned));
+		if (out != null) sb.append(" targets=").append(new ArrayList<>(out.keySet()));
+		info(sb.toString());
 	}
 
 	/**
@@ -275,6 +361,19 @@ final class RemovedMemberScanner {
 	static void applyScanResult(Map<String, List<RemovedMemberReaders.RemovedMember>> removedByClass,
 	                            RemovedMemberReaders.Result result,
 	                            Map<String, RemovedMemberScan> out) {
+		// 调用方直接给出结果表时视为"覆盖由调用方保证"（纯函数用法）。
+		applyScanResult(removedByClass, result, out, true);
+	}
+
+	/**
+	 * 把判定写回结果表。{@code coverageProvable == false} 时**只记录命中的读者、不置 {@code scanned}**：
+	 * 没看全的一轮里"没有命中读者"说明不了任何事；置 true 会让调用方"扫描未完成就拒绝"的守卫永久失效
+	 * （{@code docs/status.md} 风险 42：根集为空时宇宙只剩批次类，{@code isConclusiveFor} 必然成立）。
+	 */
+	static void applyScanResult(Map<String, List<RemovedMemberReaders.RemovedMember>> removedByClass,
+	                            RemovedMemberReaders.Result result,
+	                            Map<String, RemovedMemberScan> out,
+	                            boolean coverageProvable) {
 		Map<String, List<String>> readersByClass = new LinkedHashMap<>();
 		Map<String, List<String>> shiftedByClass = new LinkedHashMap<>();
 		for (String className : removedByClass.keySet()) {
@@ -294,7 +393,7 @@ final class RemovedMemberScanner {
 			// RemovedMember.owner() 是内部名；批次键是点分名，比较前必须同口径。
 			if (!result.isConclusiveFor(internalName(className))) continue;
 			RemovedMemberScan before = e.getValue();
-			e.setValue(new RemovedMemberScan(true, readersByClass.get(className),
+			e.setValue(new RemovedMemberScan(coverageProvable, readersByClass.get(className),
 			                                 shiftedByClass.get(className), before.removedMethods(),
 			                                 before.removedStaticFields(), before.constantFields()));
 		}

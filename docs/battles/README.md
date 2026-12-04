@@ -49,6 +49,7 @@
 | [`BATTLE-20261129133653-1ed8-ANALYSIS.md`](BATTLE-20261129133653-1ed8-ANALYSIS.md) | 战报 · 战役 battle-20261129133653-1ed8（JVM 热更对抗测试体系：T01–T12 矩阵 + 4 套对抗探针 + 41 条畸形输入 corpus） | 阶段 integrating · `battle_audit` **PASS** · `battle_seal` 已结案 · 证据 56 条（2 条已作废）· 变异 2 击杀 · 7 挂账 |
 | [`BATTLE-20261130160944-6a7d-ANALYSIS.md`](BATTLE-20261130160944-6a7d-ANALYSIS.md) | 战报 · 战役 battle-20261130160944-6a7d（LA-X02 百级匿名类重排 + LA-X03 N 对 N 歧义） | `battle_audit` **PASS** · 已结案 · 证据 12 条 |
 | [`BATTLE-20261201032122-11a8-ANALYSIS.md`](BATTLE-20261201032122-11a8-ANALYSIS.md) | 战报 · 战役 battle-20261201032122-11a8（build-infra：清掉仓库内 `.gradle-user`，统一全局 gradle home） | `battle_audit` **PASS** · 已结案 · 证据 13 条 |
+| [`BATTLE-20261204114251-02da-ANALYSIS.md`](BATTLE-20261204114251-02da-ANALYSIS.md) | 战报 · 战役 battle-20261204114251-02da（风险 42 修复：读者扫描三态 fail-closed + 覆盖读数 + 对抗变异） | `battle_audit` **PASS** · 已结案 · 证据 40 条（作废 3） |
 | [`BATTLE-20261202073238-116f-ANALYSIS.md`](BATTLE-20261202073238-116f-ANALYSIS.md) | 战报 · 战役 battle-20261202073238-116f（AF-X01 收口：build-stamp 新鲜度门 + 反向对照 + 回扫） | `battle_audit` **PASS** · 已结案 · 证据 15 条 |
 | [`BATTLE-20261202073303-baf1-ANALYSIS.md`](BATTLE-20261202073303-baf1-ANALYSIS.md) | 战报 · 战役 battle-20261202073303-baf1（风险 42 影响面盘点：调用点/依赖 dangling=0 的结论/未真机验证标记） | `battle_audit` **PASS** · 已结案 · 证据 6 条 |
 | [`BATTLE-20261202055741-9d60-ANALYSIS.md`](BATTLE-20261202055741-9d60-ANALYSIS.md) | 战报 · 战役 battle-20261202055741-9d60（死分支最小修复：JVM 级失败归因恢复） | `battle_audit` **PASS** · 已结案 · 证据 7 条 |

@@ -102,3 +102,64 @@ R1 的 `dangling=0` 事件之所以能发生，是因为下面四件事在日志
 - `MX3` 的存活不是覆盖漏洞，而是一条不可达判据的性质；它不会让"漏报"复现（漏报由 MX1/MX2/MX5 三条判据拦）。
 - 载体不覆盖"读者在 JDK / 第三方 jar 里"（按设计不在扫描范围内，见 `docs/status.md` 风险 12）。
 - `plan.tsv` 的 `MX-X02` / `MX-INV-3` 仍是 `[未真机验证]`：本批没有真机读数，不改判。
+
+## 8. 载体自身的退出清理：`chmod 200` 残留让 worktree 删不掉（同批并入的缺陷）
+
+本载体的两个场景**故意**把权限拿走（`unreadable-root` 拿走目录的读+执行，`unreadable-reader-file` 拿走类文件的读），
+否则构造不出"扫描枚举不到 / 读不出字节"的终局。旧实现只在一处"下一次运行之前"做恢复，于是**跑完就留着残留**：合流时
+集成分支删不掉，最后只能自底向上手工 `chmod` 才清干净。
+
+### 8.1 残留形态（基线复现）
+
+用基线提交 `826e4ff` 的探针直接跑 `unreadable-root`（一个独立 JVM、一个临时 work 目录）：
+
+```
+probe exit                            = 0            # 载体自己是绿的
+ls -ld work/broken-root/r42cov        = d-w-------    # mode 200，且目录里有 Victim.class
+ls work/broken-root/r42cov            = Permission denied
+rm -rf work                           = exit 1        # rm: cannot remove '.../r42cov': Permission denied
+                                       survived=yes
+chmod -R u+rwX + find -type d -exec chmod u+rwx  -> rm -rf exit 0, removed
+```
+
+两点读数值得记下来：①**空目录删得掉**（`rmdir` 只需要父目录可写），残留只在"目录里已经有文件"时才咬人——而这个场景恰好会写
+`Victim.class`；②`chmod -R u+rwX` 单独不够：它遍历到那个目录时就 `EACCES`，所以还需要一遍"对每个目录显式 `u+rwx`"
+（脚本里的 `find … -type d -exec chmod u+rwx`）。这就是"调用了 chmod"与"真的可删"之间的差别。
+
+### 8.2 三条退出路径各自怎么清
+
+| 退出路径 | 清理机制 | 位置 |
+|:--|:--|:--|
+| 正常结束 / 场景判定失败 / 未捕获异常 | `runScenarios()` 返回后显式 `teardown.run()`；异常分支先 `teardown.run()` 再抛 | `CoverageProbe.main` |
+| `System.exit`（含"扫描抛错"的提前返回） | JVM shutdown hook（显式 teardown 用 `AtomicBoolean` 置位，hook 只跑一次） | `CoverageProbe.main`（`r42cov-cleanup`） |
+| `SIGINT` / `SIGTERM` | 同上 shutdown hook | 同上 |
+| `SIGKILL` / 脚本被外部杀掉 | `run.sh` 在**每个场景之前与之后**都 `restore_all`（`chmod -R u+rwX` + 目录 `u+rwx`） | `run.sh` |
+| 脚本自身退出/被中断 | `trap 'restore_all' EXIT`、`trap 'restore_all; exit 130' INT TERM` | `run.sh` |
+
+还原顺序是有讲究的：**先直接还原被登记的路径本身，再遍历**。一个自身不可读的目录无法被 `walk` 枚举，所以"只遍历还原"永远
+拿不回它的权限位——旧实现正是这样静默失败的。`cleanup()` 只动 work 目录、它的直接父目录与被登记的路径，**绝不向上 chmod**
+（还原 `/tmp` 或 checkout 不是本载体的职责）。
+
+### 8.3 自检：必须有一次真的删除成功
+
+| 层级 | 断言形式 | 失败读数 |
+|:--|:--|:--|
+| 探针 | `deleteTree`：`Files.walk` 逆序 `deleteIfExists`，两轮；仍未消失则 `chmod -R` 兜底再删；输出 `cleanup=ok removal=absent|already-absent` | `cleanup=failed removal=still-there problems=[…]` |
+| `run.sh`（每场景） | 日志里必须有 `cleanup=ok …`，且 `[ ! -e "$work" ]` | `RESIDUE-CHECK: … survived / printed no cleanup reading` |
+| `run.sh`（收尾） | 把整个 `results` **复制**一份再 `rm -rf` 删掉：拷贝保留 mode，所以残留会让 `cp -a` 或 `rm -rf` 失败 | `DELETABLE: FAIL - cannot copy … / survived rm -rf` |
+
+### 8.4 三条退出路径的实测读数
+
+| 路径 | 怎么造 | 读数 |
+|:--|:--|:--|
+| ① 正常 | `bash run.sh --strict` | exit **0**；7 场景全 GREEN，每行 `cleanup=ok removal=absent`；`DELETABLE: ok - a copy of results was removed with rm -rf` |
+| ② 断言/异常 | 临时在 `unreadable-root` 硬化之后注入一次 `IllegalStateException`（跑完按 sha256 还原源码） | 该行 **RED**；载体 exit **1**；日志仍有 `cleanup=ok removal=absent`；`results/work/unreadable-root` 不存在；`DELETABLE: ok` |
+| ③ 中断 | A：给探针 JVM 发 `SIGINT`（先轮询确认"不可读目录已存在"再打断；临时注入 6s 窗口以便观测，跑完还原）；B：`run.sh` 正在残留窗口内时发 `SIGINT`；C：`timeout -s INT 6 bash run.sh --strict` | A：`probe exit=130`，hook 打印 `cleanup=ok removal=absent`，work 目录消失；B：`run.sh exit=130`，无残留，`DELETABLE: ok`；C：`exit=124`（timeout 触发），`DELETABLE: ok` |
+
+方法学备注：中断证据必须 `set -m`（作业控制）后再把 JVM/脚本放到后台，否则非交互 shell 的后台子进程继承 `SIG_IGN`，
+`kill -INT` 是空操作——第一版证据脚本就因此得到 `probe exit=0`（"看起来通过"，其实什么都没测）。
+
+### 8.5 同类问题的登记
+
+`grep -rn 'setReadable(false\|setExecutable(false\|setWritable(false' tests/adversarial/*/src` 只命中本载体
+（`CoverageProbe` 的两处硬化）；其余载体不触碰权限位，**未发现同类残留**。本条只登记，不改其它载体。

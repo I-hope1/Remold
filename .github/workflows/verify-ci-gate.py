@@ -170,6 +170,9 @@ def check_structure(doc, v):
         v.check("build-native" in fast_needs,
                 "%s.needs must include build-native so it consumes the same native artifact and a native "
                 "build failure is not hidden inside the fast gate (got %r)" % (FAST_JOB, fast_needs))
+        v.check(not fast.get("continue-on-error"),
+                "%s must not carry continue-on-error: a soft-failing producer would let the required gate "
+                "read a green result from a fast probe that did not really pass" % FAST_JOB)
         joined = "\n".join(str(step.get("run", "")) for step in job_steps(fast))
         for needle in FAST_STEPS:
             v.check(needle in joined,
@@ -260,6 +263,62 @@ def check_full_workflow(full, doc, v):
             "the required context name must stay byte-identical to %r: branch protection points at it, "
             "so a rename leaves every PR waiting on a status that will never be reported (got %r)"
             % (REQUIRED_CONTEXT, gate_name))
+
+    steps = job_steps(fulljob)
+
+    # ---- failure alert: one issue, found before it is written to ----
+    alert = [step for step in steps if "gh issue" in str(step.get("run", ""))]
+    if v.check(len(alert) == 1, "%s must have exactly one failure-alert step (got %d)" % (FULL_JOB, len(alert))):
+        step = alert[0]
+        alert_if = str(step.get("if", ""))
+        v.check("always()" in alert_if,
+                "the alert step must run on every failing path (got if: %r)" % alert_if)
+        run = str(step.get("run", ""))
+        search_at = run.find("gh issue list")
+        write_at = min(x for x in (run.find("gh issue comment"), run.find("gh issue create")) if x >= 0) \
+            if ("gh issue comment" in run or "gh issue create" in run) else -1
+        v.check(search_at >= 0,
+                "the alert must search for an existing issue first: a bare create makes one issue per run")
+        v.check(search_at >= 0 and write_at > search_at,
+                "the search must come BEFORE the write, otherwise it cannot suppress a duplicate")
+        v.check("ADVERSARIAL_FULL_FAILURE_TITLE" in run or "Adversarial Full failure" in run,
+                "the alert needs a fixed title: the title is the idempotency key")
+
+    perms = fulljob.get("permissions")
+    if v.check(isinstance(perms, dict), "%s must declare permissions explicitly" % FULL_JOB):
+        v.check(str(perms.get("issues")) == "write",
+                "the alert needs issues: write (got %r)" % (perms.get("issues"),))
+        v.check(str(perms.get("contents")) != "write",
+                "the full layer only reads the repository; contents: write is not needed (got %r)"
+                % (perms.get("contents"),))
+
+    # ---- five-state reporting ----
+    report = [step for step in steps if step.get("id") == "report"]
+    if v.check(len(report) == 1, "%s must keep the report step with id 'report'" % FULL_JOB):
+        run = str(report[0].get("run", ""))
+        for word in ("PASS", "FAIL", "INCONCLUSIVE", "ENV_SKIPPED", "PROBE_UNREACHABLE"):
+            v.check(word in run, "the report must name the %r state" % word)
+        v.check("stamp_absent" in run,
+                "the report must let an unknown product identity block a PASS: stamp.absent=true is not a pass")
+        v.check("rated=$((pass + fail))" in run.replace(" ", "").replace("$((pass+fail))", "$((pass + fail))")
+                or "rate_denominator" in run,
+                "the pass rate must exclude INCONCLUSIVE / ENV_SKIPPED / PROBE_UNREACHABLE")
+        # An undeclared skip is infrastructure, not an environment limitation.
+        v.check("PROBE_UNREACHABLE" in run and "ENV_SKIPPED" in run and "ENV_UNCOVERED" in run,
+                "an undeclared skip must be PROBE_UNREACHABLE (judged FAIL); only an explicit environment "
+                "declaration may yield ENV_SKIPPED")
+        v.check("exit 1" in run and "PROBE_UNREACHABLE" in run,
+                "a PROBE_UNREACHABLE probe must fail the run, not be filed as an environment note")
+        v.check("GITHUB_STEP_SUMMARY" in run, "the report must also reach the run summary")
+
+    upload = [step for step in steps if "actions/upload-artifact@" in str(step.get("uses", ""))
+              and "adversarial-full-report" in str(step.get("with", {}).get("name", ""))]
+    if v.check(len(upload) == 1, "%s must upload the run report" % FULL_JOB):
+        path = str(upload[0].get("with", {}).get("path", ""))
+        v.check("probe-states.tsv" in path,
+                "the artifact must carry the five-state table, not only the raw outcomes (got %r)" % path)
+        v.check(str(upload[0].get("if", "")) == "always()",
+                "the report must be uploaded whether the run passed or not")
 
     needs = fulljob.get("needs") or []
     if isinstance(needs, str):
@@ -714,6 +773,58 @@ def mutate_full_drops_a_probe(doc):
     return mutant
 
 
+
+def mutate_gate_needs_only_full_alias(doc):
+    """The required gate must consume the fast producer; pointing it at nothing leaves it green by accident."""
+    mutant = copy.deepcopy(doc)
+    gate = mutant["jobs"][GATE_JOB]
+    gate["needs"] = []
+    return mutant
+
+
+def mutate_scope_pattern_weakened(doc):
+    """If the core-scope detector stops looking for core/, every PR looks out of scope."""
+    mutant = copy.deepcopy(doc)
+    scope = step_by_id(mutant["jobs"][GATE_JOB], "scope")
+    if scope is None:
+        return None
+    scope["run"] = scope["run"].replace("'^core/'", "'^vendor/'")
+    return mutant
+
+
+def mutate_fast_continue_on_error(doc):
+    """A producer that is allowed to fail cannot produce evidence."""
+    mutant = copy.deepcopy(doc)
+    mutant["jobs"][FAST_JOB]["continue-on-error"] = True
+    return mutant
+
+
+def mutate_full_context_prefix(doc):
+    """A context that shares the required context's prefix is confusable in the checks list."""
+    mutant = copy.deepcopy(doc)
+    mutant["jobs"][FULL_JOB]["name"] = REQUIRED_CONTEXT + " - full layer"
+    return mutant
+
+
+def mutate_alert_step_removed(doc):
+    """Without the alert a failing full run is silent: the red context is easy to ignore, an issue is not."""
+    mutant = copy.deepcopy(doc)
+    steps = mutant["jobs"][FULL_JOB]["steps"]
+    kept = [step for step in steps if "gh issue" not in str(step.get("run", ""))]
+    if len(kept) == len(steps):
+        return None
+    mutant["jobs"][FULL_JOB]["steps"] = kept
+    return mutant
+
+
+def mutate_full_schedule_removed(doc):
+    """Dropping the schedule means nobody validates main unless a human remembers to."""
+    mutant = copy.deepcopy(doc)
+    hooks = dict(mutant.get("on") or mutant.get(True) or {})
+    hooks.pop("schedule", None)
+    mutant["on"] = hooks
+    return mutant
+
 # (title, which file the defect is injected into, mutator). Every mutator must be REJECTED by the audit:
 # a check whose defect nobody can construct is a check nobody has verified.
 NEGATIVE_CONTROLS = [
@@ -735,6 +846,12 @@ NEGATIVE_CONTROLS = [
     ("full workflow context name collides with the required context", "full", mutate_full_context_confusable),
     ("full workflow without an artifact report", "full", mutate_full_without_artifact),
     ("full workflow drops a probe (coverage cut)", "full", mutate_full_drops_a_probe),
+    ("required gate's needs no longer consume the fast producer", "ci", mutate_gate_needs_only_full_alias),
+    ("core-scope detection weakened (no longer matches core/)", "ci", mutate_scope_pattern_weakened),
+    ("fast producer allowed to fail softly (continue-on-error)", "ci", mutate_fast_continue_on_error),
+    ("full layer context shares the required context's prefix", "full", mutate_full_context_prefix),
+    ("full workflow without the failure alert", "full", mutate_alert_step_removed),
+    ("full workflow without the nightly schedule", "full", mutate_full_schedule_removed),
 ]
 
 # --------------------------------------------------------------------------- main

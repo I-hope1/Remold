@@ -702,6 +702,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **CI-X01 Full 层不再静默失败**：`adversarial-full.yml` 增加失败告警步骤——固定标题
+  `[ci] Adversarial Full failure`，**先按标题 search 再 comment/create**，因此整层只维护一条 Issue；
+  正文带被验证 SHA、失败探针、step outcome、run 链接与五档计数，权限只加 `issues: write`。
+  探针结果改为五档（PASS / FAIL / INCONCLUSIVE / ENV_SKIPPED / PROBE_UNREACHABLE），通过率分母只含 PASS+FAIL；
+  **未声明环境未覆盖的 skipped 一律判 `PROBE_UNREACHABLE` 并让该次运行判 FAIL**，不与 `ENV_SKIPPED` 合并；
+  产物身份不明（`stamp.absent=true`）时 PASS 降级为 `INCONCLUSIVE`。`verify-ci-gate.py` 新增 6 条负对照
+  （共 23 条）守住这些性质。对账与未真机验证清单见 `docs/ci/ci-x01-verification.md`。
+
+### Changed
+
 - **`docs/status.md` §5 拆成"活跃待修债务 / 已接受物理边界"两栏，并登记 V3 S41 的已接受边界**：
   原 §5 是一长串混排的"风险 N"小节，读不出哪些还在还债、哪些是上游/平台限制。现按判据
   **"能不能通过改 Remold 代码修掉"**分栏：能修且已有明确动作的进 `5.1 活跃待修债务`，成因在上游行为、

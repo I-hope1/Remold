@@ -933,6 +933,16 @@
   `STALE(product)`；`raw-byte-control`），另加 `reverse-control.sh`（进程级三例：本轮 jar→FRESH/0、只改方法体的 jar→
   `STALE(product)`/1 而 canonical 仍 FRESH、剥掉 stamp 的 jar→`INCONCLUSIVE(stamp-missing)`/2）与
   `mutation-check.sh`（删源码轴 → `source-newer-than-jar` 红；删产物轴 → `stale-stamp` 红，killed=2）。
+- **覆盖面推进（`mixin-capture` 已接入）**：`tests/adversarial/mixin-capture` 的产物新鲜度门已从 mtime 启发式改为
+  **判行 JVM 实际加载产物自带的 stamp**（复用本风险条的 `AgentFreshness`，没有第二套判据）：pre-flight 一次 +
+  每行 JVM 各判一次，`STALE`／`INCONCLUSIVE` 一律 `INV3B-INCONCLUSIVE` + `exit 3`，绝不报 PASS/KILLED。
+  三个互不相同的反向对照（陈旧指纹 → `STALE(sources)`；剥掉 stamp → `INCONCLUSIVE(stamp-missing)`；
+  **加载副本而好 jar 仍在期望路径** → `STALE(product)`）在 `gate-control.sh` 里各有一条读数，第三条是唯一能区分
+  "读加载产物"与"读期望路径"的实验。**残余面（未覆盖）**：stamp 只描述 `api/src` + `core/src`，
+  `plugin-mixin` 与 `tests` 的 class 目录仍在覆盖面外（其新鲜度仍由 mtime 哨兵保证），因此
+  `plugin-mixin` 上的三个 MX-INV-3 变异**不能**表述为"已被 stamp 验证"；`pending-lifecycle` 与
+  `r42-reader-coverage` 两台载体仍用 mtime。读数与逐条清单见
+  [`adversarial/18-mixin-capture-stamp-gate.md`](adversarial/18-mixin-capture-stamp-gate.md)。
 - **残余面**：①stamp 只覆盖 core（含 `api` 源码指纹）；`plugin-*` / `gradle-plugin` 的产物没有 stamp，"变异落在插件
   模块"仍只能靠"重编产物 sha 变化"作证明。②核心比拟清单固定为 `RemoldAgent` / `InitFix` 两个类（`build-output` 轴
   逐类比对），其余 core 类只有源码指纹兜底。③判定只看内容不看时间戳："源码改了又改回原文"不会被标记；`stamp.git.sha`

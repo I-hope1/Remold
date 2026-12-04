@@ -72,6 +72,13 @@ public final class MixinCaptureProbe {
 			diagWeave(true);
 			return;
 		}
+		if (args.length >= 1 && "--gate-only".equals(args[0])) {
+			// Standalone freshness gate: judge the product this JVM really loaded and nothing else. Used by
+			// gate-control.sh and by run.sh's pre-flight; not a row, so it is deliberately absent from MODES.
+			MODE = args.length >= 2 ? args[1] : "gate";
+			System.exit(gate());
+			return;
+		}
 		if (args.length >= 1 && "--list-modes".equals(args[0])) {
 			MODES.forEach((k, v) -> System.out.println("MODE " + k + " " + v));
 			return;
@@ -82,6 +89,11 @@ public final class MixinCaptureProbe {
 			System.exit(2);
 		}
 		out("declared", MODES.get(MODE));
+		if (gate() != 0) {
+			// The row would judge bytes nobody can name. Never run it, never report a verdict for it.
+			out("VERDICT", "INCONCLUSIVE");
+			System.exit(2);
+		}
 		String outcome;
 		try {
 			outcome = runRow();
@@ -95,6 +107,45 @@ public final class MixinCaptureProbe {
 		boolean agrees = outcome.equalsIgnoreCase(MODES.get(MODE));
 		out("verdictMatchesDeclaration", agrees);
 		System.exit("INCONCLUSIVE".equals(outcome) ? 2 : (agrees ? 0 : 1));
+	}
+
+	/**
+	 * AF-X01 freshness gate: the row must judge the product <b>this JVM actually loaded</b>, identified by the product
+	 * itself (its {@code META-INF/remold-build-stamp}) - never by a source directory or an expected build path.
+	 *
+	 * <p>The judgement is {@link AgentFreshness}, the same library the AF-X01 carrier uses; this carrier only reuses it.
+	 * Three states, and only the first one may produce a row verdict:</p>
+	 * <ul>
+	 *   <li>{@code FRESH} - the loaded product names itself and its stamp agrees with this workspace;</li>
+	 *   <li>{@code STALE} - the stamp disagrees: the product is not the output of these sources;</li>
+	 *   <li>{@code INCONCLUSIVE} - no stamp, no locatable product, or several candidate products (ambiguous).</li>
+	 * </ul>
+	 *
+	 * @return 0 fresh, 2 otherwise. There is deliberately no 1: a judgement about the artefacts is never a row verdict.
+	 */
+	static int gate() {
+		AgentFreshness.Located located = AgentFreshness.locateProduct();
+		out("gate.via", located.via);
+		out("gate.product", located.product == null ? "unknown" : located.product.toString());
+		if (located.product == null) {
+			out("gate.verdict", "INCONCLUSIVE");
+			out("gate.reason", "no single loaded product could be located (via=" + located.via + ")");
+			return 2;
+		}
+		AgentFreshness.StampVerdict verdict;
+		try {
+			verdict = AgentFreshness.inspect(located.product, AgentFreshness.detectWorkspaceRoot());
+		} catch (Throwable t) {
+			out("gate.verdict", "INCONCLUSIVE");
+			out("gate.reason", "the stamp could not be read: " + describe(t));
+			return 2;
+		}
+		out("gate.verdict", verdict.verdict);
+		out("gate.reason", verdict.reason);
+		if (verdict.readings != null) {
+			verdict.readings.forEach((k, v) -> out("gate.reading." + k, v));
+		}
+		return verdict.verdict.isFresh() ? 0 : 2;
 	}
 
 	/** Diagnostic: does the production re-weaver inject at all in this JVM (independent of the capture entry)? */

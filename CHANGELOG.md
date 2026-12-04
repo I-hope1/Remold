@@ -193,6 +193,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   全量层缺 artifact 上报、全量层丢弃探针），每条都被拒绝；拓扑与迁移前后差异见
   `docs/ci/ci-x01-layered-topology.md`。**两个 workflow 均未在真实 runner 上验证**（本轮读数来自 YAML 解析、
   自检工具与本地 Gradle 命令）。
+- **R42 载体改用产物自带的 build-stamp 判新鲜度，mtime 降为诊断**：`tests/adversarial/r42-reader-coverage` 原先用
+  "`core/src` 里有文件比 jar 新就拒判"作为前置条件。这条判据两个方向都会错：把"由这些源码构建、之后被复制或
+  `touch` 过"的产物判成 `INCONCLUSIVE`（假阴性），又对"别的构建的产物放在期望路径而 mtime 很新"放行（假阳性）——
+  后者意味着表格里每一行读的都是没人能命名的字节。现在前置条件问产物自己：`CodeSource` 定位实际加载的 jar
+  （唯一 `-javaagent` 候选兜底），从**同一产物**读 `META-INF/remold-build-stamp`，比对 `product` / `build-output`
+  / `sources` 三轴；`STALE` 与 `INCONCLUSIVE` 都是 exit 3 拒判，绝不是行结论。判定在 pre-flight 与**每一行的 JVM
+  内**各跑一次，所以某行若解析到别的 jar，它连扫描都不会跑。mtime 仍打印在 `diagnostic:` 行里，但**不参与判定**
+  （`gate-control.sh` §A 用"stamp 匹配但 mtime 为 2001 年"的产物实测：判定行与新建产物逐字一致，而旧门对同一文件
+  会说 STALE）。`gate-control.sh` 另按「stamp 对不对」×「加载产物是不是期望路径那份」交叉四格：①`FRESH/match`
+  ②`STALE/sources` ③`STALE/product`（好 jar 仍在期望路径，加载的是被改动的副本——门若信任路径此处必假绿）
+  ④`STALE/product,sources`。`AgentFreshness` 在默认包而探针必须在 `remold` 包，故载体加了默认包两行助手
+  `StampGate` 与一个按类名的反射跳点，判定逻辑仍是单一实现。mutation 重跑 6 条全部与旧记录一致（MX1/2/4/5/6
+  KILLED，MX3 仍 `SURVIVED-UNREACHABLE`），无旧结论需要撤销；产品代码零 diff。读数与边界见
+  `docs/adversarial/19-r42-carrier-stamp-gate.md`。
 ### Known issues
 
 - **Stage C 失败后打的 "RESTART is required" 在本轮已恢复的情况下仍然出现（日志误导，未修）**

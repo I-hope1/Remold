@@ -42,6 +42,15 @@ public final class CoverageProbe {
             return;
         }
         String mode = args[0];
+        // AF-X01 freshness gate, inside this JVM, over the product this JVM really loaded. The judgement lives in
+        // the default package (`AgentFreshness`) while this probe must live in `remold` (it drives the package-private
+        // scanner), so Java's access rules forbid a direct call: the one reflective hop in this carrier reaches the
+        // two-line helper `StampGate` next to it. Not FRESH means this row would judge bytes nobody can name.
+        if (!gate(mode)) {
+            out("verdict", "INCONCLUSIVE");
+            System.exit(2);
+            return;
+        }
         Path work = Paths.get(args[1]).toAbsolutePath();
         // Two independent ways out, because they cover different exit paths:
         //   - the explicit teardown below covers success and an uncaught exception with a deterministic ordering
@@ -67,6 +76,21 @@ public final class CoverageProbe {
         }
         teardown.run();
         System.exit(exitCode);
+    }
+
+    /**
+     * @return true when the loaded product carries a build stamp that agrees with this workspace.
+     * @see StampGate
+     */
+    static boolean gate(String mode) {
+        try {
+            Class<?> helper = Class.forName("StampGate");
+            Object code = helper.getMethod("run", String.class).invoke(null, mode);
+            return Integer.valueOf(0).equals(code);
+        } catch (Throwable t) {
+            out("gate.error", t.toString());
+            return false;
+        }
     }
 
     /** Drives one scenario and returns the exit code; every filesystem side effect is undone by the caller. */

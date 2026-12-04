@@ -44,23 +44,82 @@ if [ ! -x "$JBR/bin/java" ]; then
   exit 3
 fi
 
-# A stale agent jar would let a mutation run against the *old* bytecode and silently survive, so rebuild whenever
-# any core source is newer than the jar (REBUILD=1 forces it, REBUILD=0 does not opt out of the freshness check).
-STALE=0
+# Freshness, in two deliberately separate parts.
+#
+# 1. REBUILD TRIGGER (a convenience): if a core source looks newer than the jar, rebuild once. This is mtime, and it
+#    is allowed to influence *whether we build*, never *whether the product counts*. It is printed as `diagnostic:`
+#    so nobody can mistake it for the judgement.
+#
+# 2. JUDGEMENT (the only thing that decides): ask the JVM that will actually load the agent which product it loaded
+#    (CodeSource first, a unique -javaagent candidate second) and read the stamp from *that* file. mtime takes no
+#    part. Before this migration the same `find ... -newer` line decided the verdict, which is exactly the heuristic
+#    AF-X01 replaced: a jar copied from elsewhere with a fresh mtime passed, and a correctly built jar with an old
+#    mtime was refused.
+# gate-control.sh quotes this run's rebuild reading, so this file is created (and truncated) before the first
+# diagnostic line - truncating later would wipe exactly the lines it needs.
+mkdir -p "$OUT/logs"
+: > "$OUT/logs/last-run.log"
+
+MTIME_HINT=""
 if [ -f "$AGENT" ] && [ -n "$(find "$ROOT/core/src" -name '*.java' -newer "$AGENT" -print -quit 2>/dev/null)" ]; then
-  STALE=1
+  MTIME_HINT="a core source is newer than the jar"
 fi
-if [ "${REBUILD:-0}" = "1" ] || [ ! -f "$AGENT" ] || [ "$STALE" = "1" ]; then
-  echo "== building :core:shadowJar (REBUILD=${REBUILD:-0} stale=$STALE) =="
+REBUILD_TRIGGERED=0
+if [ "${REBUILD:-0}" = "1" ] || [ ! -f "$AGENT" ] || [ -n "$MTIME_HINT" ]; then
+  echo "diagnostic: rebuild trigger = ${MTIME_HINT:-${REBUILD:+REBUILD=$REBUILD}}${REBUILD:+}${MTIME_HINT:+}" | tee -a "$OUT/logs/last-run.log"
+  [ -n "$MTIME_HINT" ] || [ "${REBUILD:-0}" = "1" ] || echo "diagnostic: the jar is missing"
+  echo "== building :core:shadowJar (this is a convenience, not the judgement) =="
   ( cd "$ROOT" && ./gradlew :core:shadowJar --console=plain -q ) || {
     echo "PENDING-INCONCLUSIVE: cannot build $AGENT" >&2; exit 3; }
+  REBUILD_TRIGGERED=1
+else
+  echo "diagnostic: mtime says fresh (${MTIME_HINT:-no core source is newer than the jar}) - not a judgement" | tee -a "$OUT/logs/last-run.log"
 fi
+echo "diagnostic: rebuild.triggered=$REBUILD_TRIGGERED (0 means this run judged a product it did not build, which is the only way to prove mtime was not what decided)" | tee -a "$OUT/logs/last-run.log"
 
 mkdir -p "$B/probe" "$OUT/logs"
 JAVAC="$JBR/bin/javac"
 [ -x "$JAVAC" ] || JAVAC="javac"
 "$JAVAC" -nowarn -d "$B/probe" -cp "$AGENT" src/pending/*.java 2> "$OUT/logs/probe-javac.log" || {
   echo "PENDING-FAIL: probe does not compile (see $OUT/logs/probe-javac.log)" >&2; exit 3; }
+
+# ---- judgement: the product the JVM really loads, by its stamp ----
+TESTS_CLASSES="$ROOT/tests/build/classes/java/main"
+[ -f "$TESTS_CLASSES/AgentFreshness.class" ] || {
+  echo "== building :tests:compileJava (the judgement itself lives in tests/src) =="
+  ( cd "$ROOT" && ./gradlew :tests:compileJava --console=plain -q ) || {
+    echo "PENDING-INCONCLUSIVE: cannot compile the judgement" >&2; exit 3; }
+}
+"$JAVAC" -nowarn -d "$B/probe" -cp "$TESTS_CLASSES:$AGENT" src/StampGate.java \
+  2> "$OUT/logs/stampgate-javac.log" || {
+  echo "PENDING-INCONCLUSIVE: the stamp gate helper does not compile (see $OUT/logs/stampgate-javac.log)" >&2; exit 3; }
+# AgentFreshness reads attribute tables, so the judgement needs ASM on its own classpath.
+ASM="$(find "${GRADLE_USER_HOME:-$HOME/.gradle}/caches" -name 'asm-9*.jar' 2>/dev/null | grep -v sources | head -1)"
+[ -n "$ASM" ] || { echo "PENDING-INCONCLUSIVE: no asm-9*.jar in the Gradle cache" >&2; exit 3; }
+STAMP_LOG="$OUT/logs/stamp-gate.log"
+"$JBR/bin/java" -javaagent:"$AGENT" -cp "$B/probe:$TESTS_CLASSES:$AGENT:$ASM" StampGate preflight > "$STAMP_LOG" 2>&1
+STAMP_RC=$?
+read_gate() { sed -n "s/^OBS preflight\.gate\.$1 = //p" "$STAMP_LOG" | tail -1; }
+STAMP_VERDICT="$(read_gate verdict)"
+STAMP_VIA="$(read_gate via)"
+echo "checkout.head=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+echo "stamp.git.sha=$(read_gate 'reading.stamp\.git\.sha')"
+echo "stamp.sources.fingerprint=$(read_gate 'reading.stamp\.sources\.fingerprint')"
+echo "stamp.via=${STAMP_VIA:-none} product=$(read_gate product)"
+echo "stamp.verdict=${STAMP_VERDICT:-unknown} reason=$(read_gate reason)"
+# Only FRESH may proceed. STALE and INCONCLUSIVE both refuse, and they refuse for different reasons on purpose:
+# "the product is not these sources" is a rebuild; "I cannot tell which product was loaded" is not.
+case "${STAMP_VERDICT:-}" in
+  FRESH) ;;
+  STALE)
+    echo "PENDING-STALE: the loaded product is not the output of this workspace: $(read_gate reason)" >&2
+    echo "VERDICT INCONCLUSIVE"
+    exit 3 ;;
+  *)
+    echo "PENDING-INCONCLUSIVE: the loaded product could not be identified: $(read_gate reason)" >&2
+    echo "VERDICT INCONCLUSIVE"
+    exit 3 ;;
+esac
 
 MODE_LINES="$(sed -n 's/^MODE //p' <<< "$("$JBR/bin/java" -cp "$B/probe:$AGENT" pending.PendingLifecycleProbe --list-modes)")"
 if [ -z "$MODE_LINES" ]; then

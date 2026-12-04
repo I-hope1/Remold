@@ -12,6 +12,8 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.stream.Collectors;
+
+import remold.util.Names;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -140,6 +142,7 @@ final class RemovedMemberScanner {
 		}
 
 		Set<Path> roots = projectClassRoots(classToPath);
+		emitCoverage("roots-derived", newBatchBytes, classToPath, roots, post, null);
 		List<Class<?>> missing = new ArrayList<>();
 		for (Map.Entry<String, Class<?>> e : loadedClassesMap.entrySet()) {
 			String name = e.getKey();
@@ -178,9 +181,11 @@ final class RemovedMemberScanner {
 			     + " reader scan is inconclusive this round, falling back to the liveness check."
 			     + " (Reading them from the build output would be wrong: after a torn batch the file"
 			     + " may already be the new version while the JVM still runs the old one.)");
+			emitCoverage("abort-uncached", newBatchBytes, classToPath, roots, post, null);
 			return Map.of();
 		}
 		for (Path root : roots) collectClassFiles(root, post);
+		emitCoverage("post-built", newBatchBytes, classToPath, roots, post, null);
 
 		// ---- 3. 判定 ----
 		Map<String, byte[]> pre = new LinkedHashMap<>(post);
@@ -208,6 +213,7 @@ final class RemovedMemberScanner {
 			                                   extraReaderRefs, allRemoved);
 		} catch (Throwable t) {
 			warn("[LAYOUT-READERS] reader scan failed (" + t + "); falling back to the liveness check.");
+			emitCoverage("abort-exception", newBatchBytes, classToPath, roots, post, out);
 			return out;
 		}
 		if (!result.inconclusive().isEmpty()) {
@@ -220,12 +226,60 @@ final class RemovedMemberScanner {
 
 		applyScanResult(removedByClass, result, out);
 
+		emitCoverage("completed", newBatchBytes, classToPath, roots, post, out);
 		long ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
 		info("[LAYOUT-READERS] scanned " + post.size() + " class(es) for removed members of "
 		     + removedByClass.size() + " class(es) in " + ms + "ms; dangling=" + result.hits().size()
 		     + ", abstract-gaps=" + result.abstractMissing().size()
 		     + ", dispatch-shifts=" + result.dispatchShifted().size());
 		return out;
+	}
+
+	/**
+	 * Reports what one reader scan actually covered, from the live collections of that call.
+	 *
+	 * <p>Every number is read from the objects the scan itself uses - the derived root set, the {@code post} map it
+	 * just built, and the batch-to-file mapping - so the line reports the state rather than restating the code.
+	 * The class-name lists are the point: {@code roots=0} next to a non-empty {@code unmappedClasses} is the shape
+	 * that prints {@code dangling=0} without having looked at any reader.</p>
+	 *
+	 * <p>Neither the returned value nor any branch depends on this: it only reads and logs.</p>
+	 */
+	private static void emitCoverage(String stage,
+	                                 Map<String, byte[]> newBatchBytes,
+	                                 Map<String, Path> classToPath,
+	                                 Set<Path> roots,
+	                                 Map<String, byte[]> post,
+	                                 Map<String, RemovedMemberScan> out) {
+		// Set differences, not arithmetic on sizes: "how many" can agree while the sets differ, and the whole point
+		// of this line is which classes were looked at. mapped = batch ∩ keys-with-a-file, unmapped = batch − mapped,
+		// neverScanned = batch − post (classes the reader universe does not contain at all).
+		Set<String> mappedSet = new LinkedHashSet<>();
+		Set<String> unmappedSet = new LinkedHashSet<>();
+		for (String className : newBatchBytes.keySet()) {
+			Path p = classToPath == null ? null : classToPath.get(className);
+			if (p == null) unmappedSet.add(className);
+			else mappedSet.add(className);
+		}
+		Set<String> postNames = new LinkedHashSet<>();
+		for (String internal : post.keySet()) postNames.add(Names.external(internal));
+		Set<String> neverScanned = new LinkedHashSet<>(newBatchBytes.keySet());
+		neverScanned.removeAll(postNames);
+		List<String> rootsText = new ArrayList<>();
+		for (Path r : roots) rootsText.add(String.valueOf(r));
+		StringBuilder sb = new StringBuilder("[LAYOUT-READERS] coverage stage=").append(stage)
+			.append(" roots=").append(roots.size())
+			.append(" post=").append(post.size())
+			.append(" mapped=").append(mappedSet.size())
+			.append(" unmapped=").append(unmappedSet.size())
+			.append(" scanned=").append(post.size())
+			.append(" batch=").append(newBatchBytes.size())
+			.append(" rootsSet=").append(rootsText)
+			.append(" mappedClasses=").append(new ArrayList<>(mappedSet))
+			.append(" unmappedClasses=").append(new ArrayList<>(unmappedSet))
+			.append(" neverScanned=").append(new ArrayList<>(neverScanned));
+		if (out != null) sb.append(" targets=").append(new ArrayList<>(out.keySet()));
+		info(sb.toString());
 	}
 
 	/**

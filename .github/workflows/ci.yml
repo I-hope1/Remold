@@ -6,13 +6,11 @@ on:
     paths-ignore:
       - 'docs/**'
       - '**/*.md'
-  # 显式列类型：`labeled` **必须列出**。job 级 `if: github.event.label.name == 'ci:adversarial'`
-  # 只有在 workflow 级 types 含 `labeled` 时才有事件可判——此前这个列表没有 `labeled`，
-  # 于是「给 PR 打 ci:adversarial 标签解锁对抗探针」这条通道从未触发过（见
-  # docs/testing/ci-merge-gate.md §4 的复盘）。加 label 只多跑 build-native + adversarial：
-  # 常规矩阵 job 的 `if` 都带 "label 名为空" 的前置判定，concurrency 也把 labeled run 单独分组。
+  # `labeled` **不再**列在这里：`ci:adversarial` 标签在新拓扑下由 .github/workflows/adversarial-full.yml
+  # 接管（它自己的 `pull_request.types` 含 labeled）。这里若也列 labeled，给 PR 打一次标签就会把整套
+  # 五腿矩阵 + 原生构建重跑一遍——那只是"额外跑全量"，不该变成一次完整 CI 重启。
   pull_request:
-    types: [ opened, synchronize, reopened, labeled ]
+    types: [ opened, synchronize, reopened ]
   # nightly：对抗探针（含 1000 轮 soak + 3 运行时矩阵）。常规 CI 在 schedule 上被 if 门控掉。
   schedule:
     - cron: '0 18 * * *'
@@ -24,13 +22,9 @@ on:
         default: false
 
 concurrency:
-  # 两类 run 分组，避免"打个标签就把在跑的常规矩阵取消重跑"：
-  #   • 常规 run（opened/synchronize/reopened/push/dispatch/schedule）：组名带事件名，新 run 取消旧 run
-  #     ——保留"新提交取消旧 run"的既有语义；
-  #   • labeled run（打 ci:adversarial 标签）：组名带 label 名、且 **不** cancel-in-progress，
-  #     因为它的目的只是补跑对抗探针，不该影响别人的常规 run（见 docs/testing/ci-merge-gate.md §4）。
-  group: ci-${{ github.ref }}-${{ github.event.label.name || github.event_name }}
-  cancel-in-progress: ${{ github.event.label.name == '' }}
+  # 本 workflow 只有一类 run（labeled 已迁走），沿用"新提交取消旧 run"的既有语义。
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -297,24 +291,24 @@ jobs:
             core/libs/*.dll
           if-no-files-found: error
 
-  adversarial:
-    name: Adversarial Probes (nightly / manual / ci:adversarial label)
-    # 对抗探针很贵（45 条目 reject + 100/1000 轮 soak + 并发/GC/序列化 + 3 运行时矩阵），只走三条通道：
-    #   • schedule（nightly，含 1000 轮 soak 档）
-    #   • workflow_dispatch（手动；full_soak 输入控制 1000 轮档）
-    #   • pull_request labeled 且 label 名恰为 ci:adversarial
-    # 日常 PR（opened/synchronize/reopened）与 push 不进本 job：只有 label 名恰为 ci:adversarial
-    # 的 `labeled` 事件才满足下面的 if（workflow 级 types 已含 labeled，这条通道才真的会派发）。
-    # needs: build-native 必须留在同一文件内：探针会 :core:shadowJar，原生库从同一次运行的 artifact 取，
-    # 否则就会测到仓库里上次提交的旧二进制（跨文件 needs 不成立，所以本 job 放在 ci.yml）。
-    needs: build-native
+  fast-probes:
+    name: "Fast Probes (PR: quick core regression + build-stamp freshness)"
+    # 判什么：每条 PR 上必须先存在一条"轻量但真实"的通过事实（快速核心回归 + 探针产物身份），
+    # 才允许下面的 required 门放行。完整破坏性矩阵仍在 `adversarial` 里，按 schedule/dispatch/label 跑。
+    #
+    # 为什么 `if` 只写事件类型：
+    #   • 不写 `paths:` —— 带路径过滤会让本 job 在多数 PR 上整体 skipped，而 required 门要消费它的结果；
+    #     "必需检查被整体跳过"是这个仓库明确禁止的形态（见 docs/testing/ci-merge-gate.md）。
+    #   • 不写 `github.event.label.name == ''` 的常规 job 守卫 —— 打 `ci:adversarial` 标签的那次 run 里
+    #     本 job 若 skipped，required 门会在同一个 commit 上看到 skipped 而翻红；"打标签"是补救动作，
+    #     不能变成新的红灯来源。因此本 job 在 labelled run 里也照常跑（它很轻）。
+    #   • needs: build-native —— 原生库从同一次运行的 artifact 取（不重复构建），且"native 构建失败"
+    #     就该拦 PR，而不是被藏在 fast gate 内部。
     if: >-
-      github.event_name == 'schedule'
-      || github.event_name == 'workflow_dispatch'
-      || (github.event_name == 'pull_request'
-          && contains(github.event.pull_request.labels.*.name, 'ci:adversarial'))
+      github.event_name == 'pull_request'
+    needs: build-native
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 
@@ -324,13 +318,27 @@ jobs:
           name: native-libraries
           path: core/libs
 
-      - name: Set up toolchain JDKs (11/17) for the runtime matrix
+      # JBR 先装、Temurin 后装：setup-java 会把 JAVA_HOME_21_X64 覆盖成"最后装的那个 21"，
+      # 而下面的 `:tests:test` 用的 javac 21 toolchain 必须是**stock Temurin**（JBR 是增强 VM，
+      # 拿它当参考编译器会改掉"stock JVM 拒绝非法字节码"这一列）。JBR 的路径走 steps.jbr21.outputs.path。
+      - name: Set up JBR 21 (the freshness carrier needs a real enhanced-redefinition JVM)
+        id: jbr21
+        uses: actions/setup-java@v6
+        with:
+          distribution: jetbrains
+          java-version: '21'
+
+      # `:tests:test` 的 javac toolchain 缺 8/11/17/21/25 会**硬失败**（tests/build.gradle 默认
+      # hstest.requireJdks=true，不是跳过），所以快速回归也必须把这几套装齐——否则 fast gate 会在每条 PR 上红。
+      - name: Set up toolchain JDKs (8/11/17/21) for the JUnit suite
         uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: |
+            8
             11
             17
+            21
 
       - name: Set up runner JDK (25)
         uses: actions/setup-java@v6
@@ -338,119 +346,61 @@ jobs:
           distribution: temurin
           java-version: '25'
 
-      - name: Set up JBR 21 (enhanced redefinition reference)
-        id: jbr21
-        uses: actions/setup-java@v6
-        with:
-          distribution: jetbrains
-          java-version: '21'
-
-      - name: Set up JBR 25
-        id: jbr25
-        uses: actions/setup-java@v6
-        with:
-          distribution: jetbrains
-          java-version: '25'
-
-      - name: Set up JBR 17
-        id: jbr17
-        uses: actions/setup-java@v6
-        with:
-          distribution: jetbrains
-          java-version: '17'
-
-      # The corpus children must run on a *stock* JDK: setup-java overwrites JAVA_HOME_21_X64 with whatever
-      # distribution it installs last, and judging the corpus on JBR would silently switch the reference
-      # "stock JVM rejects malformed class" column to an enhanced VM. Install Temurin 21 last and feed it to
-      # the corpus explicitly (REJECT_JDK), so the runtime the corpus judges on is named and stock.
-      - name: Set up stock Temurin 21 (corpus runtime)
-        id: temurin21
-        uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: '21'
-
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
 
       - name: Prepare
         run: chmod +x gradlew
 
-      # 每条探针自己按退出码判红（fail-closed）；CI 不 grep 日志当判据（C1）。
-      - name: Reject corpus + crash regression (strict)
-        timeout-minutes: 45
+      # 产物身份：jar 里的 stamp 必须描述这个 jar + 当前源码（不是"源文件比 jar 新就算过"）。
+      - name: Build stamp describes this jar
+        timeout-minutes: 10
         env:
           JAVA_HOME: ${{ env.JAVA_HOME_25_X64 }}
-          REJECT_JDK: ${{ steps.temurin21.outputs.path }}
-          JBR_HOME: ${{ steps.jbr21.outputs.path }}
-          JBR25_HOME: ${{ steps.jbr25.outputs.path }}
-        run: bash tests/adversarial/reject/run.sh --strict
+        run: ./gradlew :core:verifyAgentBuildStamp --console=plain
 
-      - name: Soak (strict; 1000 rounds on nightly or full_soak)
-        timeout-minutes: 240
+      # 快速回归：InitFix 纯 JVM oracle + JUnit 全套（含 verifyTestCount 的"总数≥基线、0 skipped"守卫）。
+      # 不跑 `fullCheck` 的 e2eProbe 腿（那需要单 JDK 之外的东西，且属于 `test` job 的覆盖面）。
+      - name: Quick core regression
+        timeout-minutes: 20
         env:
           JAVA_HOME: ${{ env.JAVA_HOME_25_X64 }}
-          JBR_HOME: ${{ steps.jbr21.outputs.path }}
-          # 用 github.event.inputs（dispatch 时是字符串 'true'/'false'）而不是 inputs 上下文：
-          # 后者只在 dispatch/reusable workflow 里可用，且布尔输入若按真值判断会把字符串 'false' 当成真。
-          FULL: ${{ github.event_name == 'schedule' && '1' || (github.event.inputs.full_soak == 'true' && '1' || '0') }}
-        run: bash tests/adversarial/soak/run.sh --strict
+        run: |
+          ./gradlew :tests:initFixOracle :tests:test \
+            -Dorg.gradle.jvmargs="-Xmx2g --enable-native-access=ALL-UNNAMED" \
+            -Dhstest.requireJdks=true \
+            -Dorg.gradle.java.installations.fromEnv=JAVA_HOME_8_X64,JAVA_HOME_11_X64,JAVA_HOME_17_X64,JAVA_HOME_21_X64,JAVA_HOME_25_X64 \
+            -Dorg.gradle.java.installations.auto-detect=false \
+            -Dorg.gradle.java.installations.auto-download=false \
+            --console=plain
 
-      - name: Concurrency / GC / serialization probe
-        timeout-minutes: 30
-        env:
-          JAVA_HOME: ${{ env.JAVA_HOME_25_X64 }}
-          JBR_HOME: ${{ steps.jbr21.outputs.path }}
-        run: bash tests/adversarial/concurrency/run.sh
-
-      # 三段 JBR（21/25/17）由脚本一次调用内逐腿跑；缺失的腿它自己打 ABSENT 行，不会被静默跳过。
-      - name: Runtime matrix (JBR 21 / 25 / 17, plus template 11/17 rows)
-        timeout-minutes: 60
+      # 新鲜度载体自己按退出码判红（fail-closed）：缺 stamp / 定位不到产物 / 指纹不符一律非零。
+      - name: Agent freshness carrier (strict)
+        timeout-minutes: 10
         env:
           JAVA_HOME: ${{ env.JAVA_HOME_25_X64 }}
           JBR_HOME: ${{ steps.jbr21.outputs.path }}
-          JBR25_HOME: ${{ steps.jbr25.outputs.path }}
-          JBR17_HOME: ${{ steps.jbr17.outputs.path }}
-          JDK17_HOME: ${{ env.JAVA_HOME_17_X64 }}
-          JDK11_HOME: ${{ env.JAVA_HOME_11_X64 }}
-          MATRIX_JDK: ${{ env.JAVA_HOME_17_X64 }}
-        run: bash tests/adversarial/runtime-matrix/run.sh
-
-      - name: Upload probe logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: adversarial-logs
-          # Every probe keeps its evidence somewhere different: most write `build/logs`, the concurrency probe
-          # writes `b/logs` + `b/runs`, and the newer ones (txcrit, initfix-heap, mutation-redmap) write
-          # `results/`. Uploading only the first shape is how a red gc-storm run ended up with no logs at all -
-          # an uploaded artifact that silently contains nothing is worse than no artifact, because it looks like
-          # evidence. Keep this list in sync with `tests/adversarial/*/README.md` when a probe adds a directory.
-          path: |
-            tests/adversarial/*/build/logs
-            tests/adversarial/*/b/logs
-            tests/adversarial/*/b/runs
-            tests/adversarial/*/results/logs
-            tests/adversarial/*/results/criteria
-            tests/adversarial/*/results/*.tsv
-            tests/adversarial/*/results/*.log
-          if-no-files-found: ignore
+        run: bash tests/adversarial/agent-freshness/run.sh --strict
 
   core-pr-adversarial-gate:
     name: Core PR Adversarial Gate (core/** needs a real probe run)
-    # 判什么：本 PR 改了 core/**，就必须存在「对抗探针真的跑过且成功」这个事实，否则拒绝合并。
-    # 判定伪代码（三步，全部落在退出码上）：
+    # 判什么：每条 PR 都必须有「真实跑过的快速探针」这个事实；改了 core/** 时这条要求不放松，靠的就是
+    # fast-probes（含 :core:verifyAgentBuildStamp + 核心快速回归），而不是靠人去打标签。
+    # 判定伪代码（全部落在退出码上）：
+    #   if needs.fast-probes.result != success:  fail  (skipped / cancelled / failure / unknown 一律拒)
     #   core_changed = git diff --name-only base...head | grep -q '^core/'
-    #   if core_changed is false:                 pass  ("no core/** change; adversarial gate not required")
-    #   if needs.adversarial.result != success:   fail  (skipped / cancelled / failure 一律拒)
+    #   core_changed 真/假都放行（fast 已经成功），差别只在输出文案里点名"core 改动由 fast 覆盖"。
     #
-    # 为什么必须 `if: always()`：`adversarial` 的默认条件是 schedule / dispatch / ci:adversarial label，
-    # 日常 PR 上它是 skipped。本 job 要在那种情况下**仍然运行**并把 skipped 判成 fail；若写成
-    # `if: success()`，本 job 自己也会 skipped，而 GitHub 上"必需检查 skipped"不等于失败，与 C7 相反。
+    # 为什么必须 `if: always()`：本 job 要消费兄弟 job 的结果；若写成 `if: success()`，一旦 fast-probes
+    # 失败本 job 自己也 skipped，而 GitHub 上"必需检查 skipped"不等于失败，与 C7 相反。因此它永远运行，
+    # 由内部逻辑把 skipped/failure 判成红。
     # 为什么不用 workflow 级 `paths:`：命中不到就整个 run 不产生，必需检查会永远停在
-    # "Expected — Waiting for status to be reported"（不产生 run 的静默状态），比明确失败更难排查；
-    # 判定必须发生在 job 内部。同理本 job 的步骤里没有任何 `if:`,避免出现"跳过即放行"。
-    needs: [ adversarial ]
+    # "Expected — Waiting for status to be reported"，比明确失败更难排查；判定必须发生在 job 内部。
+    # 同理本 job 的步骤里没有任何 `if:`，避免出现"跳过即放行"。
+    #
+    # 全量对抗（reject/soak/并发/JBR 矩阵）已迁到 .github/workflows/adversarial-full.yml：
+    # 它是 `Adversarial Full (label, not required)`，**不是** required check，也永不进 branch protection。
+    needs: [ fast-probes ]
     if: >-
       always() && github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
@@ -495,34 +445,40 @@ jobs:
         id: verdict
         env:
           CORE_CHANGED: ${{ steps.scope.outputs.core_changed }}
-          ADVERSARIAL_RESULT: ${{ needs.adversarial.result }}
+          FAST_RESULT: ${{ needs.fast-probes.result }}
         run: |
           set -uo pipefail
           core_changed="${CORE_CHANGED:-unknown}"
-          adversarial_result="${ADVERSARIAL_RESULT:-unknown}"
-          echo "core/** changed = $core_changed ; adversarial job result = $adversarial_result"
+          fast_result="${FAST_RESULT:-unknown}"
+          echo "core/** changed = $core_changed ; fast-probes result = $fast_result"
+          # 快速门与 core 范围无关：范围只决定"要不要更强的对抗证据"，不决定"轻量回归要不要过"。
+          # 因此它 skipped / cancelled / failure / unknown 一律拒，且判在 core 范围之前。
+          case "$fast_result" in
+            success) ;;
+            skipped)
+              echo "::error::the fast-probes job did not run (result=skipped). A required gate cannot pass on a probe run that never happened: check whether the job was disabled, renamed, or filtered out, and make it run."
+              exit 1
+              ;;
+            *)
+              echo "::error::the fast-probes job did not succeed (result=$fast_result). skipped / cancelled / failure are all rejected; the PR must pass the fast regression before merge."
+              exit 1
+              ;;
+          esac
           # 只有确凿的 false 才放行：取不到判定结果（空值 / unknown）按"改了 core"处理，fail-closed。
           case "$core_changed" in
             false)
-              echo "no core/** change; adversarial gate not required"
+              echo "PASS: no core/** change; the fast probes really ran and succeeded"
               exit 0
               ;;
-            true) ;;
+            true)
+              echo "PASS: core/** changed and the fast probes (quick core regression + :core:verifyAgentBuildStamp) really ran and succeeded"
+              exit 0
+              ;;
             *)
               echo "::error::could not determine whether this PR changes core/** (got '$core_changed'); failing closed"
               exit 1
               ;;
           esac
-          if [ "$adversarial_result" = "success" ]; then
-            echo "PASS: core/** changed and the adversarial probes really ran and succeeded"
-            exit 0
-          fi
-          if [ "$adversarial_result" = "skipped" ]; then
-            echo "::error::core/** changed but the adversarial job did not run (result=skipped). A skipped probe run is not evidence: add the 'ci:adversarial' label to this PR so the probes really execute (that run only re-runs build-native + adversarial). If build-native or an upstream dependency failed, fix that first."
-            exit 1
-          fi
-          echo "::error::core/** changed and the adversarial job did not succeed (result=$adversarial_result). skipped / cancelled / failure are all rejected; make the probes run and pass."
-          exit 1
 
   build-jars:
     # 常规 job 只在「非 schedule、且本次 run 不是打标签触发的」时跑：给 PR 打 ci:adversarial 的

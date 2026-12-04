@@ -176,6 +176,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   而不是旧文档记的 `delta=2`**。另记一条边界：stamp 只描述 `api/src` + `core/src`，`plugin-mixin`
   与 `tests` 的 class 目录不在覆盖面内，所以这三条变异的新鲜度仍由 mtime 哨兵保证，**不可表述为"已被 stamp 验证"**。
   迁移细节与读数见 `docs/adversarial/18-mixin-capture-stamp-gate.md`。
+- **对抗测试改为分层执行：PR 只跑 Fast Gate，全量交给独立的每日/手动/标签 workflow**：此前 required 检查
+  `Core PR Adversarial Gate (core/** needs a real probe run)` 只消费 `adversarial` 的结果，而后者日常是 skipped，
+  于是**改动 core/** 的 PR 必须先由人打 `ci:adversarial` 标签才可能合入**——标签从"请求额外深度检查"变成了
+  "合并的前置条件"。现在 `ci.yml` 新增 `fast-probes`（每个 PR 都跑：`:core:verifyAgentBuildStamp` +
+  `:tests:initFixOracle` + `:tests:test` + `agent-freshness/run.sh --strict`，`needs: build-native`，不带
+  `paths:` 也不带 label 守卫，否则 required 门会拿不到结果），required 门只消费它：`core/**` 改动的 PR 只需
+  fast-probes 成功即可合并。完整破坏性覆盖（reject 语料 / soak 100–1000 轮 / GC·并发·序列化 / 真实 JBR 21/25/17
+  运行时矩阵）整体搬到 `.github/workflows/adversarial-full.yml`，context 为
+  `Adversarial Full (label, not required)`——与 required 明显不同名，**永不进 branch protection**，并自带
+  native 构建（跨 workflow 的 needs 不存在），把**被验证的具体 SHA**（dispatch 可用 `sha` 输入指定，给定则
+  checkout 的 HEAD 必须等于它）、产物身份（jar 内 build-stamp）、每个探针的 step outcome 与 runner 环境写进
+  artifact（`if: always()`）。`ci:adversarial` 标签的语义因此从"解锁 required 门"变成"额外跑一次全量"。
+  自检工具 `verify-ci-gate.py` 同步覆盖两个文件，负对照从 11 条扩到 17 条（新增：required 门依赖全量层、
+  ci.yml 重新列 `labeled`、ci.yml 残留全量 job、全量层缺 SHA 固定、全量层 context 与 required 同名、
+  全量层缺 artifact 上报、全量层丢弃探针），每条都被拒绝；拓扑与迁移前后差异见
+  `docs/ci/ci-x01-layered-topology.md`。**两个 workflow 均未在真实 runner 上验证**（本轮读数来自 YAML 解析、
+  自检工具与本地 Gradle 命令）。
 ### Known issues
 
 - **Stage C 失败后打的 "RESTART is required" 在本轮已恢复的情况下仍然出现（日志误导，未修）**
@@ -682,6 +699,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `static final` 引用字段"在单阶段（redefine → Unsafe patch）下，patch 后已编译热读者仍读到旧值；
   在模拟两阶段（Stage A → patch → Stage C）下，阶段 C 的第二次 redefine 把读者退优化，采样立即
   读到新值。用于支撑两阶段触发判据的扩展与回归。
+
+### Changed
+
+- **CI-X01 Full 层不再静默失败**：`adversarial-full.yml` 增加失败告警步骤——固定标题
+  `[ci] Adversarial Full failure`，**先按标题 search 再 comment/create**，因此整层只维护一条 Issue；
+  正文带被验证 SHA、失败探针、step outcome、run 链接与五档计数，权限只加 `issues: write`。
+  探针结果改为五档（PASS / FAIL / INCONCLUSIVE / ENV_SKIPPED / PROBE_UNREACHABLE），通过率分母只含 PASS+FAIL；
+  **未声明环境未覆盖的 skipped 一律判 `PROBE_UNREACHABLE` 并让该次运行判 FAIL**，不与 `ENV_SKIPPED` 合并；
+  产物身份不明（`stamp.absent=true`）时 PASS 降级为 `INCONCLUSIVE`。`verify-ci-gate.py` 新增 6 条负对照
+  （共 23 条）守住这些性质。对账与未真机验证清单见 `docs/ci/ci-x01-verification.md`。
 
 ### Changed
 

@@ -1034,6 +1034,28 @@
   [`adversarial/17-r42-adversarial-and-coverage.md`](adversarial/17-r42-adversarial-and-coverage.md)。
   **剩余边界**：变异与补洞断言都在裸 JVM（无 agent）跑，需要"可证"的用例装了最小 `Instrumentation` 桩，
   真机（JBR + 真 agent）上的同一判据未在本批复测；`plan.tsv` 的 `MX-X02`/`MX-INV-3` 仍为未真机验证。
+### 风险 43：不可枚举的类根子树被静默跳过，扫描仍宣布"可证无读者"（已观测，未修）
+
+- **形状**（真机 JBR 21.0.8 实测）：把类根下某个子目录置成不可枚举（或遍历中途失败）后，
+  `RemovedMemberScanner.collectClassFiles`（`core/src`，实测范围 `:513-535` 一带）**静默跳过**该子树——
+  单个文件读失败被显式吞掉，遍历未完成也没有计入 coverage。结果是 `post` 只剩批次类、
+  `coverage provable=true`、读者集合为空，于是 `WAIVE_NO_READERS` **放行**。
+- **为什么是风险 42 的同类**：这不是"没读者"，是"**没看完就宣布没读者**"。三态判定的可证性判据（根集非空 /
+  带被删成员有磁盘落点 / 这些类在读者宇宙里，三者皆集合差）没有把"遍历未完成"当成一个理由，
+  于是同一个形状在**文件系统枚举层**复现了一次：单文件读失败的处置（跳过并继续）被扩大到了整棵子树。
+- **证据**：`tests/adversarial/r42-reader-coverage/real-jbr.sh` 的 `unreadable-subtree` 行
+  （真 agent + 真 `Instrumentation`，独立子进程），读数 `post=1`、`coverage provable=true`、`readers=[]`、
+  终局 `WAIVE_NO_READERS`；该行在脚本里标为 `FINDING`，**不计通过**。详见
+  [`adversarial/21-r42-real-jbr.md`](adversarial/21-r42-real-jbr.md) §2 场景⑤与 §4 的 FINDING 段。
+- **修复方向（方向，不是状态）**：把"枚举未完成 / 子树不可读"计入三轴判据并落到 `NOT_SCANNED`
+  （与单文件读失败同处置即可，甚至可与之一并收紧），而不是静默跳过；判据应落在产出 coverage 的地方，
+  不在调用方加分支。
+- **边界**：真机只在 JBR 21.0.8 上验过；本用户下 `chmod 000` 构造不出该失败（同一用户仍可被 `Files.walk` 放过），
+  实测用的是真实枚举失败；DCEVM/TravaJDK 11 与 JBR 17/25 未回归。
+- **关联实测**：[`adversarial/21-r42-real-jbr.md`](adversarial/21-r42-real-jbr.md)（真机六态与成对对照）、
+  [`adversarial/19-r42-carrier-stamp-gate.md`](adversarial/19-r42-carrier-stamp-gate.md)（载体新鲜度门）。
+- **关联架构决策**：无。
+
 ## 6. 框架集成插件与资源热更新 (Framework Plugins & Asset Hot-Reload)
 
 插件 SPI 契约：[`api/src/remold/HotswapPlugin.java`](../api/src/remold/HotswapPlugin.java)

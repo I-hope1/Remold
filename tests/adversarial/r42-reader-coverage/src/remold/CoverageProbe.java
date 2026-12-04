@@ -10,6 +10,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 /**
@@ -42,6 +43,34 @@ public final class CoverageProbe {
         }
         String mode = args[0];
         Path work = Paths.get(args[1]).toAbsolutePath();
+        // Two independent ways out, because they cover different exit paths:
+        //   - the explicit teardown below covers success and an uncaught exception with a deterministic ordering
+        //     (the cleanup reading is printed while the process is still ours);
+        //   - the shutdown hook covers everything that skips a finally block: System.exit, a signal (SIGINT/SIGTERM),
+        //     and the early return of the "scan threw" scenario.
+        // Only SIGKILL escapes both, which is why run.sh repairs the tree before starting and after every scenario.
+        // The residue this prevents is a directory left unreadable, which makes the whole worktree impossible to
+        // delete long after this process is gone.
+        AtomicBoolean cleaned = new AtomicBoolean();
+        Runnable teardown = () -> {
+            if (!cleaned.compareAndSet(false, true)) return;
+            System.out.println(cleanup(work));
+            System.out.flush();
+        };
+        Runtime.getRuntime().addShutdownHook(new Thread(teardown, "r42cov-cleanup"));
+        int exitCode;
+        try {
+            exitCode = runScenarios(mode, work);
+        } catch (Throwable t) {
+            teardown.run();
+            throw t;
+        }
+        teardown.run();
+        System.exit(exitCode);
+    }
+
+    /** Drives one scenario and returns the exit code; every filesystem side effect is undone by the caller. */
+    static int runScenarios(String mode, Path work) throws Throwable {
         Path classes = work.resolve("classes");
         Path src = work.resolve("src");
         Files.createDirectories(classes);
@@ -83,7 +112,7 @@ public final class CoverageProbe {
                 Files.createDirectories(root);
                 Files.write(root.resolve("Victim.class"), victimV1);
                 Files.write(root.resolve("Reader.class"), readerBytes);
-                Path unreadable = root.resolve("Reader.class");
+                Path unreadable = harden(root.resolve("Reader.class"));
                 unreadable.toFile().setReadable(false, false);
                 classToPath = Map.of("r42cov.Victim", root.resolve("Victim.class"));
             }
@@ -93,6 +122,7 @@ public final class CoverageProbe {
                 forceWritable(work.resolve("broken-root"));
                 Files.createDirectories(broken);
                 Files.write(broken.resolve("Victim.class"), victimV1);
+                harden(broken);
                 broken.toFile().setReadable(false, false);
                 broken.toFile().setExecutable(false, false);
                 classToPath = Map.of("r42cov.Victim", broken.resolve("Victim.class"));
@@ -116,8 +146,7 @@ public final class CoverageProbe {
             out("scan.threw", t.getClass().getName() + ": " + t.getMessage());
             out("scan.returned", "none");
             out("checks", "ok");
-            System.exit(0);
-            return;
+            return 0;
         }
         for (Map.Entry<String, RemoldAgent.RemovedMemberScan> e : result.entrySet()) {
             out("scan." + e.getKey() + ".scanned", e.getValue().scanned());
@@ -144,10 +173,121 @@ public final class CoverageProbe {
         out("batchSize", newBatchBytes.size());
 
         System.out.println("checks=" + (failures == 0 ? "ok" : "failed") + " failures=" + failures);
-        System.exit(failures == 0 ? 0 : 1);
+        return failures == 0 ? 0 : 1;
     }
 
-    /** Restores permissions so a previous run's unreadable root cannot block this one. */
+    /**
+     * Every path this probe made unreadable, in the order it did so.
+     *
+     * <p>The probe must leave the filesystem exactly as it found it: a directory left at {@code 200} makes the whole
+     * worktree undeletable, and the damage outlives the run (it bit this carrier once already). The restore therefore
+     * runs from a shutdown hook as well, so an exception, an {@code exit}, or a signal all end the same way.</p>
+     */
+    static final List<Path> HARDENED = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    /** Remembers a path before its permissions are taken away, so the restore can put them back. */
+    static Path harden(Path p) {
+        HARDENED.add(p.toAbsolutePath().normalize());
+        return p;
+    }
+
+    /**
+     * Restores read/write/execute on everything this run touched, then verifies the work directory can be removed.
+     * Returns a description of the outcome - the caller prints it and the runner greps for {@code cleanup=ok}.
+     */
+    static synchronized String cleanup(Path work) {
+        java.util.List<String> problems = new java.util.ArrayList<>();
+        // Restore the hardened paths directly first: a directory that is itself unreadable cannot be walked, so a
+        // walk-only restore can never get its permissions back.
+        for (int i = HARDENED.size() - 1; i >= 0; i--) {
+            Path p = HARDENED.get(i);
+            restoreSelf(p, problems);
+            HARDENED.remove(i);
+        }
+        if (work != null) {
+            // Only the work tree itself: the probe never changes the permissions of its parent, and reaching further
+            // up would start chmod-ing directories that are not ours (the checkout, /tmp, the home directory).
+            restoreSelf(work, problems);
+            restoreTree(work, problems);
+        }
+        String removal = deleteTree(work, problems);
+        // The invariant is "nothing left behind": once the tree is gone there is no residue to leave readable, so
+        // bookkeeping complaints (a path that vanished mid-walk on interrupt) are notes, not failures.
+        boolean gone = "absent".equals(removal) || "already-absent".equals(removal);
+        if (gone) {
+            return "cleanup=ok removal=" + removal + (problems.isEmpty() ? "" : " notes=" + problems);
+        }
+        return "cleanup=failed removal=" + removal + " problems=" + problems;
+    }
+
+    /** Restores permissions on one path without walking anything. */
+    static void restoreSelf(Path p, java.util.List<String> problems) {
+        if (p == null || !Files.exists(p)) return;
+        java.io.File f = p.toFile();
+        boolean ok = f.setReadable(true, true) & f.setWritable(true, true);
+        if (Files.isDirectory(p)) ok &= f.setExecutable(true, true);
+        if (!ok) problems.add("cannot restore " + p);
+    }
+
+    static void restoreTree(Path root, java.util.List<String> problems) {
+        if (root == null || !Files.exists(root)) return;
+        try (var walk = Files.walk(root)) {
+            for (Path q : walk.collect(Collectors.toList())) restoreSelf(q, problems);
+        } catch (Exception e) {
+            // On interrupt the main thread may still be writing, so a path can vanish mid-walk. That is not a
+            // permission residue; anything else is repaired by the physical fallback and must be reported.
+            if (!behindInterruptRace(root, e)) {
+                problems.add("cannot walk " + root + ": " + e.getClass().getSimpleName());
+            }
+        }
+    }
+
+    /**
+     * Deletes the work tree and says whether it is really gone - a permission residue shows up here rather than
+     * later, when somebody tries to delete the worktree. Java's own attempt runs first; if the tree is still there
+     * (an unreadable directory blocks the walk), one {@code chmod -R} through the system tool clears it.
+     */
+    static String deleteTree(Path work, java.util.List<String> problems) {
+        if (work == null || !Files.exists(work)) return "already-absent";
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try (var walk = Files.walk(work)) {
+                for (Path q : walk.sorted(java.util.Comparator.reverseOrder()).collect(Collectors.toList())) {
+                    restoreSelf(q, problems);
+                    Files.deleteIfExists(q);
+                }
+            } catch (Exception e) {
+                if (!behindInterruptRace(work, e)) {
+                    problems.add("cannot delete through " + work + ": " + e.getClass().getSimpleName());
+                }
+            }
+            if (!Files.exists(work)) return "absent";
+            chmodRecursive(work, problems);
+        }
+        return Files.exists(work) ? "still-there" : "absent";
+    }
+
+    /**
+     * True when a walk/delete failure is just a path that disappeared under us, which is what an interrupted run
+     * looks like. A permission problem is never this: the path is still there and still protected.
+     */
+    static boolean behindInterruptRace(Path p, Throwable t) {
+        return t instanceof java.nio.file.NoSuchFileException
+            || (!Files.exists(p) && t instanceof java.io.IOException);
+    }
+
+    /** Physical fallback: the carrier already assumes a POSIX shell, and chmod is the only way past an unreadable dir. */
+    static void chmodRecursive(Path path, java.util.List<String> problems) {
+        try {
+            Process p = new ProcessBuilder("chmod", "-R", "u+rwX", path.toString())
+                .redirectErrorStream(true).start();
+            p.getInputStream().readAllBytes();
+            p.waitFor();
+        } catch (Exception e) {
+            problems.add("chmod fallback failed for " + path + ": " + e.getClass().getSimpleName());
+        }
+    }
+
+    /** Best-effort restore at the start of a run, so a previous run's residue cannot block this one. */
     static void forceWritable(Path p) throws Exception {
         if (!Files.exists(p)) return;
         try (var walk = Files.walk(p)) {

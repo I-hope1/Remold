@@ -28,6 +28,21 @@ public class DynamicGateWiringTest {
 
 	@Test
 	void targetInBatchIsNotTreatedAsItsOwnReader() throws Exception {
+		// A plain JVM has no agent, and without instrumentation the reader scan cannot enumerate the loaded classes
+		// that may carry readers - it then reports "coverage not provable" and refuses. Production always has an
+		// agent, so install the minimum here to keep this test about the in-batch rule rather than about the agent.
+		java.lang.instrument.Instrumentation previous = RemoldAgent.swapInstrumentationForTest(
+			(java.lang.instrument.Instrumentation) java.lang.reflect.Proxy.newProxyInstance(
+				DynamicGateWiringTest.class.getClassLoader(),
+				new Class<?>[] { java.lang.instrument.Instrumentation.class },
+				(proxy, method, args) -> {
+					if ("isModifiableClass".equals(method.getName())) return Boolean.TRUE;
+					Class<?> rt = method.getReturnType();
+					if (rt == boolean.class) return false;
+					if (rt == int.class) return 0;
+					if (rt == long.class) return 0L;
+					return null;
+				}));
 		Path root = Files.createTempDirectory("remold-gate-");
 		URLClassLoader loader = new URLClassLoader(new URL[] {root.toUri().toURL()}, null);
 		String internal = "probe/GateTarget";
@@ -53,6 +68,7 @@ public class DynamicGateWiringTest {
 			loader.close();
 			RemoldAgent.bytecodeCache.remove(dotted);
 			deleteRecursively(root);
+			RemoldAgent.swapInstrumentationForTest(previous);
 		}
 	}
 

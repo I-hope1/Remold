@@ -2574,6 +2574,29 @@ public class RemoldAgent {
 			return !readers.isEmpty();
 		}
 
+		/**
+		 * 三态覆盖结论。**第三态不是一个"待定"标记，而是一组失败理由的共用出口**：
+		 * 未开始（本批没有删除）、扫描失败（判定器抛错 / 缓存缺字节）、范围不可证完整（根集为空、
+		 * 带被删成员的类没有磁盘落点、或该类没进读者宇宙）。
+		 *
+		 * <p>三个理由落到同一个状态是有意的：调用方对它们的处置相同——**拒绝本次热更或明确要求重启**，
+		 * 绝不能读成"没有读者"。理由本身打在 {@code [LAYOUT-READERS]} 日志里，供排查区分。</p>
+		 */
+		public enum Coverage {
+			/** 扫过，且至少一条被删成员命中读者（{@link #hasFindings()}）。 */
+			SCANNED_WITH_READERS,
+			/** 扫过，读者宇宙可证覆盖，且没有命中任何读者。只有这一态才能支撑"无读者"的结论。 */
+			SCANNED_NO_READERS,
+			/** 没扫成或扫了但覆盖不可证完整——不得折叠为"无读者"。 */
+			NOT_SCANNED
+		}
+
+		/** 三态视图。{@code scanned} 只是 {@code != NOT_SCANNED} 的旧口径别名，保留给既有调用方。 */
+		public Coverage coverage() {
+			if (!scanned) return Coverage.NOT_SCANNED;
+			return hasFindings() ? Coverage.SCANNED_WITH_READERS : Coverage.SCANNED_NO_READERS;
+		}
+
 		/** 是否有<b>编译期常量</b>被删——这类读者在常量池里没有 Fieldref，扫描看不到。 */
 		public boolean hasConstantFields() {
 			return !constantFields.isEmpty();

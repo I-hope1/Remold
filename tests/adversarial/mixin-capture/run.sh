@@ -30,7 +30,10 @@ done
 
 mkdir -p "$B/probe" "$B/fx" "$B/res-base" "$OUT/logs"
 
-# ---- build the classes under test when they are older than their sources (a stale tree must never produce a verdict)
+# ---- build the classes under test when they are older than their sources.
+# This is a BUILD TRIGGER, not a verdict: mtime only decides when to rebuild and concludes nothing.
+# Whether the bytes this JVM really loaded are this tree's output is decided by the product's own
+# build stamp inside the row JVM (the gate below) and re-checked per row in the probe.
 need_build=0
 for pair in "core/src:core/build/classes/java/main" "plugin-mixin/src:plugin-mixin/build/classes/java/main" \
             "tests/src:tests/build/classes/java/main"; do
@@ -48,11 +51,11 @@ fi
 
 # ---- the row must run this round's artefacts; otherwise the verdict is INCONCLUSIVE, never PASS (AF-X01's lesson)
 AGENT_JAR="$ROOT/core/build/libs/remold-agent.jar"
-# The jar only carries core; plugin-mixin and tests are consumed as class directories, so each output is compared
-# with its own sources. A mutation that was never rebuilt must never be reported as a kill (AF-X01), so the build
-# above runs whenever a source is newer, and these checks only confirm the result.
-newer_src="$(find "$ROOT/core/src" -name '*.java' -newer "$AGENT_JAR" -print -quit 2>/dev/null)"
-[ -z "$newer_src" ] || { echo "INV3B-INCONCLUSIVE: $newer_src is newer than the agent jar ($AGENT_JAR)" >&2; exit 3; }
+# The agent jar is judged by its own build stamp, read from the product the row JVM actually loaded - not from a
+# source directory and not from the expected build path (see `gate()` in the probe, and gate-control.sh, which proves
+# the difference with three reverse controls). The gate runs twice: once here as a pre-flight, once inside each row
+# JVM, so a row whose own classpath resolved a different product cannot produce a verdict either.
+[ -f "$AGENT_JAR" ] || { echo "INV3B-INCONCLUSIVE: missing agent jar $AGENT_JAR" >&2; exit 3; }
 JAR_SHA="$(sha256sum "$AGENT_JAR" | cut -d' ' -f1)"
 # plugin-mixin and tests are compiled separately from the agent jar, so each is checked against its own sources;
 # comparing them to the jar would fail on a tree that is perfectly fresh.
@@ -64,8 +67,6 @@ for pair in "plugin-mixin/src:plugin-mixin/build/classes/java/main/remold/mixin/
   stale="$(find "$src" -name '*.java' -newer "$out" -print -quit 2>/dev/null)"
   [ -z "$stale" ] || { echo "INV3B-INCONCLUSIVE: $stale is newer than $out" >&2; exit 3; }
 done
-echo "artefacts: agent.jar sha256=${JAR_SHA:0:16} mtime=$(date -r "$AGENT_JAR" +%H:%M:%S)"
-
 # ---- classpath: classes under test + Mixin + its dependencies
 CP="$ROOT/tests/build/classes/java/main:$ROOT/plugin-mixin/build/classes/java/main:$ROOT/core/build/classes/java/main:$ROOT/api/build/classes/java/main"
 C="${GRADLE_USER_HOME:-$HOME/.gradle}/caches"
@@ -108,6 +109,22 @@ JSON
 mkdir -p "$B/probe/META-INF/services"
 printf 'mxat.TestMixinService\n' > "$B/probe/META-INF/services/org.spongepowered.asm.service.IMixinService"
 printf 'mxat.TestGlobalPropertyService\n' > "$B/probe/META-INF/services/org.spongepowered.asm.service.IGlobalPropertyService"
+
+# Pre-flight stamp gate: judge the loaded product once and refuse the round when it cannot be named.
+gate_log="$OUT/logs/gate.log"
+timeout 120 "$JBR/bin/java" -javaagent:"$AGENT_JAR" -cp "$B/probe:$CP" \
+  MixinCaptureProbe --gate-only preflight > "$gate_log" 2>&1
+gate_rc=$?
+gate_verdict="$(sed -n 's/^OBS preflight\.gate\.verdict = //p' "$gate_log" | tail -1)"
+gate_reason="$(sed -n 's/^OBS preflight\.gate\.reason = //p' "$gate_log" | tail -1)"
+gate_via="$(sed -n 's/^OBS preflight\.gate\.via = //p' "$gate_log" | tail -1)"
+case "$gate_rc" in
+  0) ;;
+  124) echo "INV3B-INCONCLUSIVE: the freshness gate timed out (see results/logs/gate.log)" >&2; exit 3;;
+  126|127) echo "INV3B-INCONCLUSIVE: the freshness gate could not start (exit $gate_rc)" >&2; exit 3;;
+  *) echo "INV3B-INCONCLUSIVE: loaded product is ${gate_verdict:-unknown} via ${gate_via:-unknown} (${gate_reason:-no reason}); refusing to judge bytes nobody can name" >&2; exit 3;;
+esac
+echo "artefacts: agent.jar sha256=${JAR_SHA:0:16} stamp=${gate_verdict} via=${gate_via}"
 
 MODES="legal-baseline reject-only reject-then-legal capture-lifecycle"
 PROBE="$("$JBR/bin/java" -cp "$B/probe:$CP" MixinCaptureProbe --list-modes | awk '{print $2}' | tr '\n' ' ')"

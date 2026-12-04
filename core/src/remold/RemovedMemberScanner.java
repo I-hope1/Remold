@@ -12,6 +12,8 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.stream.Collectors;
+
+import remold.util.Names;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -260,7 +262,7 @@ final class RemovedMemberScanner {
 			else mappedSet.add(className);
 		}
 		Set<String> postNames = new LinkedHashSet<>();
-		for (String internal : post.keySet()) postNames.add(internal.replace('/', '.'));
+		for (String internal : post.keySet()) postNames.add(Names.external(internal));
 		Set<String> neverScanned = new LinkedHashSet<>(newBatchBytes.keySet());
 		neverScanned.removeAll(postNames);
 		List<String> rootsText = new ArrayList<>();

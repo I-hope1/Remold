@@ -2,6 +2,14 @@
 # Runs the R42 reader-coverage probe once per scenario, in its own JVM, and prints the readings the batch records.
 set -uo pipefail
 cd "$(dirname "$0")"
+# The carrier is fail-closed on its own: it refuses to judge when the artefacts are stale (exit 3) and exits non-zero
+# when any scenario is red. --strict is accepted so the merge gate can call the same command as the other carriers.
+for arg in "$@"; do
+  case "$arg" in
+    --strict) : ;;
+    *) echo "usage: $0 [--strict]" >&2; exit 2 ;;
+  esac
+done
 ROOT="$(cd ../../.. && pwd)"
 JBR="${JBR_HOME:-/opt/idea/jbr}"
 JAR="$ROOT/core/build/libs/remold-agent.jar"

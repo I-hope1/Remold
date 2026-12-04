@@ -95,7 +95,11 @@
 
 ## 5. 本批没有改判定（自我声明）
 
-- `git diff -U0 -- core/src` 只有**新增行**，删除行为 0 行：改动全部是 `emitCoverage(...)` 的调用与它的定义。
+- 相对批次基线 `3cdcd10`，`core/src` 的改动全部是 `emitCoverage(...)` 的调用与它的定义；**唯一一处替换行**
+  是把手写类名转换 `internal.replace('/', '.')` 改成 `Names.external(internal)`——集成分支的
+  `NameConversionGuardTest.newConversionsMustGoThroughNames` 要求所有类名转换走 `remold.util.Names`，
+  这属于等价纯字符串转换改走正规路径，**不是判定改动**（守卫本身拦下过一次，过程见战报）。
+  除这一行外没有删除行。
 - `emitCoverage` 只读它收到的集合、只调 `info(...)`，**返回值、分支、`scanned()` 语义一律未动**；
   三条中止路径的 `return` 值（`Map.of()` / `out`）保持原样。
 - 加观测前后同一序列的判定输出逐字相同：判定相关行（`scanned`/`readers`/`dangling`）在 7 个场景日志里

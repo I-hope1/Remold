@@ -86,3 +86,34 @@
 其余载体目前只在本地跑（`tests/adversarial/mixin-capture`、`mixin-at`、`initfix-heap`、`mutation-redmap` 等），
 接入 Full 需要先满足各自前提（例如 `mixin-capture` 在裸 JVM 下是**已知红**，必须经 `expect.sh` 断言其已知态才能进 CI），
 属后续批次。本批不做"看起来覆盖更多"的假接线。
+
+## 失败告警（Full 层）
+
+Full 层失败**不得静默**：`adversarial-full.yml` 的 `adversarial-full` job 里有一个
+`Raise or update the failure issue` 步骤，`if: always() && (failure() || cancelled() || steps.report.outputs.verdict == 'FAIL')`。
+
+- **幂等键 = 固定标题** `[ci] Adversarial Full failure`。步骤**先** `gh issue list --search` 找到同标题的 open issue，
+  再 `gh issue comment`；只有找不到时才 `gh issue create`。**没有裸 POST 路径**——否则每天一条，"告警"退化成噪音。
+- 正文固定包含：被验证的 SHA、失败探针名与 state、每个探针的 step outcome、run 链接、五档计数表。
+- 权限只加 `issues: write`（`contents: read`）；这个 job 不写仓库内容。
+- 告警只在**失败**时出现；PASS 的 run 不建 issue、也不评论。
+
+## 五档报告
+
+每个探针归入恰好一档，摘要**分别计数**：
+
+| 档 | 判据 | 进通过率分母 |
+|:--|:--|:--|
+| `PASS` | step outcome = success **且**产物身份已知 | 是 |
+| `FAIL` | outcome = failure / cancelled / timed_out | 是 |
+| `INCONCLUSIVE` | 结果无法判定，或产物身份不明（`stamp.absent=true`、jar 缺失） | 否 |
+| `ENV_SKIPPED` | skipped **且**环境显式声明该探针未覆盖（`vars.ADVERSARIAL_ENV_UNCOVERED` 列出其名） | 否 |
+| `PROBE_UNREACHABLE` | skipped **但环境没有声明** ⇒ 基础设施问题 | 否 |
+
+**`ENV_SKIPPED` 与 `PROBE_UNREACHABLE` 绝不合并**：两者都表现为"没跑成"，但前者是"这批环境本来没有"，
+后者是"该跑没跑起来"。合并之后基础设施故障会长期沉进"环境限制"栏，而且看起来完全合规。
+因此 `PROBE_UNREACHABLE > 0` 时该次运行**判 FAIL**（`exit 1`），不只是记一笔。
+
+通过率 = `PASS / (PASS + FAIL)`；三档非 PASS 全部排除。`stamp.absent=true` 时所有 PASS 降级为 `INCONCLUSIVE`，
+产物身份不明不得计为通过。计数写进 `$GITHUB_STEP_SUMMARY`，五档表随 artifact（`probe-states.tsv`，
+`if: always()`）一起上传。

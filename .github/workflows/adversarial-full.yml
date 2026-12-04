@@ -107,6 +107,10 @@ jobs:
 
   adversarial-full:
     name: Adversarial Full (label, not required)
+    # 告警需要写 Issue，仅此一项。不要 contents: write ——这个 job 只读仓库。
+    permissions:
+      contents: read
+      issues: write
     # 判什么：在一个具体提交上，真实跑完破坏性覆盖。它不参与合并判定，所以失败只会让这一条 context 变红，
     # 不会阻塞 PR（PR 的 required context 只有 ci.yml 的 Core PR Adversarial Gate）。
     # needs 留在同一文件内：探针会 :core:shadowJar，原生库必须来自同一次运行的 artifact。
@@ -245,8 +249,12 @@ jobs:
       # 每个探针的结果都来自 GitHub 记录的 step outcome，不从日志里 grep（C1）：
       # 日志是证据，退出码才是判据。
       - name: Write the run report (sha, product identity, per-probe results)
+        id: report
         if: always()
         env:
+          # An explicit "this environment cannot run this probe" declaration. Only a probe listed here may be
+          # counted as ENV_SKIPPED; every other skip is PROBE_UNREACHABLE (infrastructure, judged FAIL).
+          ENV_UNCOVERED: ${{ vars.ADVERSARIAL_ENV_UNCOVERED }}
           VALIDATED_SHA: ${{ steps.sha.outputs.validated_sha }}
           REJECT_OUTCOME: ${{ steps.reject.outcome }}
           SOAK_OUTCOME: ${{ steps.soak.outcome }}
@@ -287,8 +295,124 @@ jobs:
             echo "concurrency\t${CONCURRENCY_OUTCOME:-skipped}"
             echo "runtime-matrix\t${MATRIX_OUTCOME:-skipped}"
           } > results/probe-results.tsv
+          # ---- five states ----
+          # PASS / FAIL / INCONCLUSIVE / ENV_SKIPPED / PROBE_UNREACHABLE, counted separately. The rate excludes
+          # the last three: an unrun or unjudgeable probe says nothing about the product.
+          # A skipped step is PROBE_UNREACHABLE unless the environment explicitly declared that probe uncovered;
+          # merging the two would let a broken runner look like an environment limitation for months.
+          # Nothing counts as PASS while the product identity is unknown (stamp.absent=true or no jar).
+          stamp_absent=false
+          grep -q '^stamp.absent=true' "$report" && stamp_absent=true
+
+          classify() {
+            probe="$1"; outcome="$2"
+            case "$outcome" in
+              success)
+                if [ "$stamp_absent" = "true" ]; then echo "INCONCLUSIVE"; else echo "PASS"; fi ;;
+              failure|cancelled|timed_out) echo "FAIL" ;;
+              skipped)
+                case ",${ENV_UNCOVERED:-}," in
+                  *",$probe,"*) echo "ENV_SKIPPED" ;;
+                  *) echo "PROBE_UNREACHABLE" ;;
+                esac ;;
+              *) echo "INCONCLUSIVE" ;;
+            esac
+          }
+
+          {
+            printf 'probe\tstate\toutcome\n'
+            printf 'reject\t%s\t%s\n' "$(classify reject "${REJECT_OUTCOME:-skipped}")" "${REJECT_OUTCOME:-skipped}"
+            printf 'soak\t%s\t%s\n' "$(classify soak "${SOAK_OUTCOME:-skipped}")" "${SOAK_OUTCOME:-skipped}"
+            printf 'concurrency\t%s\t%s\n' "$(classify concurrency "${CONCURRENCY_OUTCOME:-skipped}")" "${CONCURRENCY_OUTCOME:-skipped}"
+            printf 'runtime-matrix\t%s\t%s\n' "$(classify runtime-matrix "${MATRIX_OUTCOME:-skipped}")" "${MATRIX_OUTCOME:-skipped}"
+          } > results/probe-states.tsv
+
+          pass=$(awk -F'\t' 'NR>1 && $2=="PASS"' results/probe-states.tsv | wc -l | tr -d ' ')
+          fail=$(awk -F'\t' 'NR>1 && $2=="FAIL"' results/probe-states.tsv | wc -l | tr -d ' ')
+          inconclusive=$(awk -F'\t' 'NR>1 && $2=="INCONCLUSIVE"' results/probe-states.tsv | wc -l | tr -d ' ')
+          env_skipped=$(awk -F'\t' 'NR>1 && $2=="ENV_SKIPPED"' results/probe-states.tsv | wc -l | tr -d ' ')
+          unreachable=$(awk -F'\t' 'NR>1 && $2=="PROBE_UNREACHABLE"' results/probe-states.tsv | wc -l | tr -d ' ')
+          rated=$((pass + fail))
+          if [ "$rated" -gt 0 ]; then rate="$((pass * 100 / rated))%"; else rate="n/a (no rated probe)"; fi
+
+          {
+            echo "counts.pass=$pass"
+            echo "counts.fail=$fail"
+            echo "counts.inconclusive=$inconclusive"
+            echo "counts.env_skipped=$env_skipped"
+            echo "counts.probe_unreachable=$unreachable"
+            echo "counts.rate_denominator=$rated"
+            echo "counts.rate=$rate"
+            # The alert step and the summary both read this, so the verdict cannot drift between them.
+            if [ "$fail" -gt 0 ] || [ "$unreachable" -gt 0 ]; then
+              echo "verdict=FAIL"
+            elif [ "$inconclusive" -gt 0 ]; then
+              echo "verdict=INCONCLUSIVE"
+            else
+              echo "verdict=PASS"
+            fi
+          } >> "$report"
+          grep -E '^(counts\.|verdict=)' "$report" >> "$GITHUB_STEP_SUMMARY" || true
+          {
+            echo "| probe | state | step outcome |"
+            echo "|:--|:--|:--|"
+            awk -F'\t' 'NR>1 { printf "| %s | %s | %s |\n", $1, $2, $3 }' results/probe-states.tsv
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          verdict="$(grep '^verdict=' "$report" | cut -d= -f2)"
+          echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
           cat "$report"
-          cat results/probe-results.tsv
+          cat results/probe-states.tsv
+          # PROBE_UNREACHABLE means the runner/infra is at fault: that is a failure, not an environment note.
+          if [ "$unreachable" -gt 0 ]; then
+            echo "::error::$unreachable probe(s) never ran and the environment did not declare them uncovered; treating the run as FAIL"
+            exit 1
+          fi
+
+      # 失败告警：只在这一层失败时出现，且永远只维护同一条 Issue（幂等键 = 固定标题）。
+      # 先 search、再决定 create 还是 comment/PATCH —— 绝不用裸 POST，否则每天新建一条，"告警"就变成了噪音。
+      - name: Raise or update the failure issue
+        if: always() && (failure() || cancelled() || steps.report.outputs.verdict == 'FAIL')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VALIDATED_SHA: ${{ steps.sha.outputs.validated_sha }}
+          VERDICT: ${{ steps.report.outputs.verdict }}
+          REJECT_OUTCOME: ${{ steps.reject.outcome }}
+          SOAK_OUTCOME: ${{ steps.soak.outcome }}
+          CONCURRENCY_OUTCOME: ${{ steps.concurrency.outcome }}
+          MATRIX_OUTCOME: ${{ steps.matrix.outcome }}
+        run: |
+          set -uo pipefail
+          title='[ci] Adversarial Full failure'
+          failing="$(awk -F'\t' 'NR>1 && $2!="PASS" { printf "%s(%s) ", $1, $2 }' results/probe-states.tsv 2>/dev/null || true)"
+          body_file=results/alert-body.md
+          {
+            echo "## Adversarial Full did not pass"
+            echo
+            echo "- validated sha: \`${VALIDATED_SHA:-unknown}\`"
+            echo "- verdict: \`${VERDICT:-unknown}\`"
+            echo "- run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}#${GITHUB_RUN_ATTEMPT}"
+            echo "- event: ${GITHUB_EVENT_NAME} ref: ${GITHUB_REF}"
+            echo "- probes not passing: ${failing:-none recorded}"
+            echo
+            echo "| probe | state | step outcome |"
+            echo "|:--|:--|:--|"
+            awk -F'\t' 'NR>1 { printf "| %s | %s | %s |\n", $1, $2, $3 }' results/probe-states.tsv 2>/dev/null || echo "| (report missing) | INCONCLUSIVE | - |"
+            echo
+            echo "counts: $(grep -E '^counts\.' results/run-report.txt 2>/dev/null | tr '\n' ' ' || echo 'absent')"
+            echo
+            echo "This issue is reused for every failing run; the fixed title is the idempotency key."
+          } > "$body_file"
+
+          existing="$(gh issue list --state open --search "in:title \"$title\"" --json number,title \
+            --jq "[.[] | select(.title == \"$title\")][0].number" 2>/dev/null || true)"
+          if [ -n "${existing:-}" ] && [ "${existing:-null}" != "null" ]; then
+            gh issue comment "$existing" --body-file "$body_file"
+            echo "updated existing issue #$existing"
+          else
+            gh issue create --title "$title" --body-file "$body_file" --label "ci" \
+              || gh issue create --title "$title" --body-file "$body_file"
+          fi
 
       # 无论成败都上报：被验证的 SHA、产物身份、每个探针结果、环境，以及探针自己的日志目录。
       - name: Upload run report and probe logs
@@ -299,6 +423,7 @@ jobs:
           path: |
             results/run-report.txt
             results/probe-results.tsv
+            results/probe-states.tsv
             tests/adversarial/*/build/logs
             tests/adversarial/*/b/logs
             tests/adversarial/*/b/runs

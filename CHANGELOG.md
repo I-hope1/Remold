@@ -149,6 +149,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   没有武装实现只降低"无意启用"的概率，不构成对同加载器代码的防护；③ 威胁模型判定与消解路径（生产构建里把
   Stage C 调用点换成无条件调用、只在测试构建里放槽位）见 `docs/testing/02-stage-c-seam-threat-model.md`。
   禁止把它写成"发行 JAR 完全不存在注入槽位"。
+- **读者扫描的"没扫全"曾被读成"没有读者"：补上对抗变异与行为断言（R42 第三批）**：R2 已把
+  `RemovedMemberScan` 的三态与 `coverageProvable` 判据落在 `RemovedMemberScanner.applyScanResult` 上，但那条守卫
+  没有任何"反向移除后必红"的证据，R1 留下的三个断言缺口也还在。现在：六个针对性变异（空根集被当成可证、带被删成员却无
+  磁盘落点、目标类不在宇宙、扫描失败折叠成无读者、用数量比较替代集合差、第三态在决策层被当成安全态）中**五个被击杀**，
+  每个都记录了变红用例；第三个（`missingFromUniverse`）**存活并声明为 `SURVIVED-UNREACHABLE`**——读者宇宙由同一批
+  key 播种、`Names` 互逆，该判据没有任何可构造输入能触发，属防御分支，本批不删也不改。变异结果必须同时通过 **AF-X01
+  build-stamp 门**（jar 内的 `stamp.sources.fingerprint` 与从 `api/src`+`core/src` 重算的值一致）才算击杀，否则判
+  `INCONCLUSIVE`；该门在本次跑的其中一轮真实拦下了一次"读到上一轮重建产物"的情形。
+  新增断言：同一份"读者在批次外、已编译"夹具在**有读者根**与**空根**下都必须拒绝、但理由不同（前者点名读者，后者是
+  `could not complete`）——这把漏报钉在行为上；**可证覆盖 + 无读者仍 `WAIVE_NO_READERS`**（防止把"拒绝一切"当修好）；
+  `projectClassRoots` / `isProjectClass` 的首个直测。产品判定分支未改动（`git diff --stat -- core/src api/src` 为空），
+  分析与读数见 `docs/adversarial/17-r42-adversarial-and-coverage.md`。
 ### Known issues
 
 - **Stage C 失败后打的 "RESTART is required" 在本轮已恢复的情况下仍然出现（日志误导，未修）**

@@ -716,6 +716,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`pending-lifecycle` 载体的新鲜度判定改用 build-stamp**：原先由 `find core/src -newer` 的 mtime 决定
+  要不要重建、并隐含地决定结果；现在从**运行中实际加载的产物**（`CodeSource` 优先、唯一 `-javaagent` 兜底）
+  读 `META-INF/remold-build-stamp` 并与 workspace 比对，`FRESH` 才继续，`STALE` / 定位不到一律拒判。
+  mtime 降为诊断（`diagnostic:` 行），只保留"看起来陈旧就重建一次"的兜底，且**重建后重新读 stamp 再判**。
+  四类交叉对照（stamp 对错 × 加载产物是否为磁盘上那份）实测通过，其中"stamp 对但加载了别的产物"判
+  `STALE(product)`——只信任期望路径的门在这一格会假绿。原有两条 mutation 在新门下重跑仍双双 KILLED，
+  旧结论不追认为 stamp 已验证。读数见 `docs/adversarial/20-pending-lifecycle-stamp-gate.md`。
+
+### Changed
+
 - **CI-X01 Full 层不再静默失败**：`adversarial-full.yml` 增加失败告警步骤——固定标题
   `[ci] Adversarial Full failure`，**先按标题 search 再 comment/create**，因此整层只维护一条 Issue；
   正文带被验证 SHA、失败探针、step outcome、run 链接与五档计数，权限只加 `issues: write`。

@@ -207,6 +207,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `StampGate` 与一个按类名的反射跳点，判定逻辑仍是单一实现。mutation 重跑 6 条全部与旧记录一致（MX1/2/4/5/6
   KILLED，MX3 仍 `SURVIVED-UNREACHABLE`），无旧结论需要撤销；产品代码零 diff。读数与边界见
   `docs/adversarial/19-r42-carrier-stamp-gate.md`。
+- **风险 42 补上真机 JBR 验证：真 agent + 真 `Instrumentation` 下的六态与成败成对读数**：此前的
+  `r42-reader-coverage` 载体用最小 `Instrumentation` 桩驱动扫描，能变"批次到文件的映射"，但答不了"真实 JVM 的
+  读者宇宙里三态是否真的出现"。新增 `real-jbr.sh` + `RealJbrProbe`：`-javaagent:remold-agent.jar` 载真 agent
+  （`premain` 装真 `Instrumentation`，`getAllLoadedClasses` 真枚举），探针经 `-Xbootclasspath/a:` 与 `remold.*`
+  同 loader 以获得同运行时包（扫描入口是包私有），且**每场景独立子进程**（扫描读已加载类，同 JVM 会串宇宙）。
+  六态读数：有读者→`REJECT` 并点名 `[r42real.ReaderA]`；无读者→`WAIVE_NO_READERS` 且 `scanned=true`+
+  `coverage provable=true`（放行必须有这两项支撑，否则等于"没看就说没读者"）；空根集/无落点/abort 占位→
+  `REJECT`，reason 均含 `could not complete`。判别性对照成对给出：同一 `decideLayout` 入口下"无成员删除的热更 →
+  `PASS`"与"删成员且有读者 → `REJECT`"同时出现，并各自打印产出它的判决分支，拒绝才可归因到扫描结论。
+  **本轮另发现一个未修的产品问题**：把子目录置成不可枚举后，`RemovedMemberScanner.collectClassFiles` 静默跳过该子树
+  （单文件读失败被显式吞掉），`post` 只剩批次类、`coverage provable=true`、读者为空，于是 `WAIVE_NO_READERS`
+  放行——即风险 42 的形状在文件系统枚举层复现。按批次纪律未改产品代码、未放宽断言，该行记为 `FINDING` 不计通过，
+  修复另起批次（把"枚举未完成"计入三轴判定）。读数与边界见 `docs/adversarial/21-r42-real-jbr.md`。
 ### Known issues
 
 - **Stage C 失败后打的 "RESTART is required" 在本轮已恢复的情况下仍然出现（日志误导，未修）**

@@ -92,3 +92,4 @@
 | [`BATTLE-20261205044616-3e4d-ANALYSIS.md`](BATTLE-20261205044616-3e4d-ANALYSIS.md) | 战报 · 战役 battle-20261205044616-3e4d（PLUGIN-X01 方案评审：插件产物身份验证链设计） | `battle_audit` **PASS** · 已结案 · 证据 5 条 |
 | [`BATTLE-20261205050210-abe2-ANALYSIS.md`](BATTLE-20261205050210-abe2-ANALYSIS.md) | 战报 · 战役 battle-20261205050210-abe2（PLUGIN-X01-R1：A1 归档生成 / A4 产物清点 / A5+A3 加载来源 / A6 向后兼容） | `battle_audit` **PASS** · 已结案 · 证据 20 条 |
 | [`BATTLE-20261205051049-5fc3-ANALYSIS.md`](BATTLE-20261205051049-5fc3-ANALYSIS.md) | 战报 · 战役 battle-20261205051049-5fc3（PLUGIN-X01-R2：设计修订，归档方案 B / 24 类 + entries digest / loader 语义 / 三种入口） | `battle_audit` **PASS** · 已结案 · 证据 5 条 |
+| [`BATTLE-20261205053108-af17-ANALYSIS.md`](BATTLE-20261205053108-af17-ANALYSIS.md) | 战报 · 战役 battle-20261205053108-af17（PLUGIN-X01 实施 I1/I2：构建接线方案 B + 判定器参数化三轴） | `battle_audit` **PASS** · 已结案 · 证据 15 条 |

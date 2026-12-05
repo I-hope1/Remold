@@ -134,26 +134,34 @@ public final class AgentFreshness {
 		}
 	}
 
+	/**
+	 * The product ids written into the stamps by the build scripts. They must match
+	 * {@code rootProject.ext.remoldProductIds} in {@code core/build.gradle} exactly: a mismatch would make the
+	 * judge call a product of this very build "stale", which looks exactly like an out-of-date artifact.
+	 */
+	public static final String AGENT_PRODUCT_ID = "agent";
+	public static final String PLUGIN_PRODUCT_ID = "plugin-mixin";
+
 	/** The agent jar: same class list and source roots this file has always used. */
 	public static final ProductProfile AGENT_PROFILE = new ProductProfile(
-		"remold-agent",
+		AGENT_PRODUCT_ID,
 		STAMP_ENTRY,
 		STAMP_CLASSES,
 		new String[] { "api/src", "core/src" },
 		new String[] { "core/build.gradle" },
-		new String[] { "remold-agent" });
+		new String[] { AGENT_PRODUCT_ID });
 
 	/**
 	 * The Mixin plugin jar (and its classes directory form). Its class list is passed in by the carrier because the
 	 * product is enumerated there; the anchor class is the one a carrier actually loads.
 	 */
 	public static final ProductProfile PLUGIN_MIXIN_PROFILE = new ProductProfile(
-		"plugin-mixin",
+		PLUGIN_PRODUCT_ID,
 		STAMP_ENTRY,
 		new String[] { "remold/mixin/MixinHotSwap.class" },
 		new String[] { "plugin-mixin/src" },
 		new String[] { "plugin-mixin/build.gradle" },
-		new String[] { "remold-agent", "plugin-mixin" });
+		new String[] { AGENT_PRODUCT_ID, PLUGIN_PRODUCT_ID });
 
 	/** 判定读数：哪条轴命中了、每条轴各自看到什么。 */
 	public static final class StampVerdict {

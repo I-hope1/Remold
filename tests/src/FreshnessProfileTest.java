@@ -41,7 +41,7 @@ public final class FreshnessProfileTest {
 
 	@Test
 	void wrongProductIdIsStaleOnTheProductAxisWhileTheRightOneIsFresh() {
-		AgentFreshness.StampVerdict wrong = judge(stamp("stamp.product.id=remold-agent\n", FINGERPRINT, null, null),
+		AgentFreshness.StampVerdict wrong = judge(stamp("stamp.product.id=agent\n", FINGERPRINT, null, null),
 			null, null);
 		assertEquals(AgentFreshness.Verdict.STALE, wrong.verdict,
 			"a stamp that names another product is a definite finding, not an absence: expected STALE, got "

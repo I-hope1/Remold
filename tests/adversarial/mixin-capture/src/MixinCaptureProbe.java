@@ -202,6 +202,7 @@ public final class MixinCaptureProbe {
 
 	static String runRow() throws Throwable {
 		if (!boot()) return "INCONCLUSIVE";
+		out("pid", ProcessHandle.current().pid());
 		String sessionBefore = sessionId();
 		if ("capture-lifecycle".equals(MODE)) return captureLifecycle();
 		Class<?> target = Class.forName(TARGET, true, MixinCaptureProbe.class.getClassLoader());

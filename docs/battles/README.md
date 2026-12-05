@@ -95,3 +95,4 @@
 | [`BATTLE-20261205053108-af17-ANALYSIS.md`](BATTLE-20261205053108-af17-ANALYSIS.md) | 战报 · 战役 battle-20261205053108-af17（PLUGIN-X01 实施 I1/I2：构建接线方案 B + 判定器参数化三轴） | `battle_audit` **PASS** · 已结案 · 证据 15 条 |
 | [`BATTLE-20261205054752-d929-ANALYSIS.md`](BATTLE-20261205054752-d929-ANALYSIS.md) | 战报 · 战役 battle-20261205054752-d929（PLUGIN-X01 实施 I3：插件定位 + REQUIRED_PRODUCTS） | `battle_audit` **PASS** · 已结案 · 证据 5 条 |
 | [`BATTLE-20261205055910-a138-ANALYSIS.md`](BATTLE-20261205055910-a138-ANALYSIS.md) | 战报 · 战役 battle-20261205055910-a138（PLUGIN-X01 实施 I4：验收矩阵 14 行 + 载体接线 + mixin-capture 重跑） | `battle_audit` **PASS** · 已结案 · 证据 7 条 |
+| [`BATTLE-20261205063921-e595-ANALYSIS.md`](BATTLE-20261205063921-e595-ANALYSIS.md) | 战报 · 战役 battle-20261205063921-e595（PLUGIN-X01-J17：六场景加载矩阵 + 九行判定；JBR 17 环境阻塞 INCONCLUSIVE） | `battle_audit` **PASS** · 已结案 · 证据 18 条（作废 1） |

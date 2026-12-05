@@ -1,0 +1,8 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "mxat.r41.mixin",
+  "compatibilityLevel": "JAVA_8",
+  "mixins": ["AnonTargetMixin"],
+  "injectors": { "defaultRequire": 1 }
+}

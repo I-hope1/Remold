@@ -117,3 +117,5 @@ Full 层失败**不得静默**：`adversarial-full.yml` 的 `adversarial-full` j
 通过率 = `PASS / (PASS + FAIL)`；三档非 PASS 全部排除。`stamp.absent=true` 时所有 PASS 降级为 `INCONCLUSIVE`，
 产物身份不明不得计为通过。计数写进 `$GITHUB_STEP_SUMMARY`，五档表随 artifact（`probe-states.tsv`，
 `if: always()`）一起上传。
+
+<!-- ci-x01 label verification touch: docs-only, no behaviour change -->

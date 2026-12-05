@@ -1,0 +1,21 @@
+# plan.tsv — N3 行状态（机器可读；与 30-mxin3-r2-contracts.md 同目录，§2/§5 的行号与之一致）
+# 列：id\titem\tstatus\tevidence\tnote
+M1a\tflushPendingTargets 去掉 PENDING.clear()\tKILLED\tcapture-lifecycle exit 1\tN1 在 ebcb3ab 重跑，结论未变
+M1b\t同上变异 / session-recovery 作 Oracle\tSURVIVED-OBSERVABLE\tsession-recovery exit 0\t两层可观测性差异
+M3\tMixinHotSwap:773-774 短路 clearBlocked\tSURVIVED-STRUCTURAL-UNREACHABLE\tisBlocked=false gateRejected=0 (reject-only)\tBLOCKED 从未写入
+DUP\t同一捕获点 PENDING.addAll 两遍\tEQUIVALENT\tcapture-lifecycle: new.redefinitions 1->2, pending.after []/{}\t内容+执行次数两栏都实测
+BATCH\tbatch 翻倍处的旧变异\tKILLED\t25 旧证据\t不同位置：drain 之后
+M2\t多目标混合批\tNOT_CONSTRUCTED\tmx-inv3-r2 run.sh exit 3\t合成类闸门 live!=null（风险 41）
+M5\t伪造恢复\tNOT_CONSTRUCTED\tmx-inv3-r2 run.sh exit 3\t同上
+M6\t多目标一拒一合\tNOT_CONSTRUCTED\tmx-inv3-r2 run.sh exit 3\t同上
+M7\t进程分裂负对照\tNOT_CONSTRUCTED\tmx-inv3-r2 run.sh exit 3\t同上
+C1\t被拒轮队列排空\tHELD\treject-only pending.after 空\t当前实现 821d0352
+C2\tBLOCKED 置位/延后清除\tINCONCLUSIVE\tisBlocked=false\t缺合成类闸门拒绝路径；reject-then-legal 只证行为层
+C3\t同签名不重复评估\tINCONCLUSIVE\tgateRejected=0\t同 C2 前提
+C4\t换候选后同会话自愈\tHELD(layout-gate layer)\treject-then-legal GREEN\tBLOCKED 清除分支未执行
+C5\t被拒轮零部分应用\tHELD\tredefinitions 1/1 + trace 未变\t
+C6\t列表去重保序\tHELD(structural)\tLinkedHashSet :74 + DUP 变异\t无独立顺序读数
+C7\t捕获在 reload 成功后\tPARTIAL\treject-only pending.after 空\t快照推进无 Oracle -> INCONCLUSIVE 半句
+C8\t无基线条目要求重启\tINCONCLUSIVE\t:645-646 仅代码\t同风险 41
+DIRSTAMP\twritePluginDirStamp 无 output 且只被 jar 依赖\tFIXED\treject-only exit 3 -> 0\tclasses.dependsOn（不声明 output，理由见 §6）
+STRICT\trun.sh --strict 由 exit 1 变 0\tINCONCLUSIVE\t历史 24 记录 3 RED\t成因未取到

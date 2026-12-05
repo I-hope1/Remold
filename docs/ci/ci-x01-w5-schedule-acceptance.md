@@ -91,3 +91,46 @@ verdict=PASS
 `inconclusive`/`env_skipped`/`probe_unreachable` 三者单独计数且不进分母，`rate_denominator=4`。
 **注意这不等于"失败时也分类正确"** —— 那一条由 W4 的失败 run 证明（当时 `fail=1`、
 `probe_unreachable=3`、`env_skipped=0`）。两者合起来才是完整的一对证据。
+
+## 7. run 清单：把 schedule 与 dispatch / pull_request 分开
+
+`adversarial-full.yml` 到本报告写作时共 **5 次**运行，全部列出（`gh run list --workflow=adversarial-full.yml`）：
+
+| run id | event | conclusion | headSha | 起于 | 用途 |
+|:--|:--|:--|:--|:--|:--|
+| `47455928429` | **`schedule`** | success | `b40c5f21` | 2026-12-05T00:39:17Z | **本报告验收对象** |
+| `47469923281` | `pull_request` | success | `ddae9215` | 2026-12-05T02:51:02Z | 标签触发正向（W2） |
+| `47470980094` | `workflow_dispatch` | success | `ff6348c4` | 2026-12-05T03:02:21Z | 指定旧 SHA 正向（W3） |
+| `47471001631` | `workflow_dispatch` | failure | `ff6348c4` | 2026-12-05T03:02:35Z | 不存在 SHA 负对照（W3，间隔 14s） |
+| `47475034693` | `pull_request` | failure | `14538b52` | 2026-12-05T03:45:54Z | Full 失败隔离负对照（W4） |
+
+**只有第一行是 `schedule`。** 本次验收不使用其余四次中的任何一次，也不存在"用 dispatch 冒充 schedule"
+的可能——两者的 `event` 字段在不同 run 上直接可读。
+
+## 8. 时间线对账（`validated_sha` 是否真的是当时 main）
+
+- `b40c5f2` 提交时间 `2026-12-04T15:37:27Z`（PR #126 合并）；
+- `git log b40c5f2..main` 中**没有任何提交早于** `2026-12-05T00:39:17Z`（schedule 触发时刻）；
+- 之后第一条 main 提交是 `c3f2349`（风险 43 修复），`2026-12-05T01:16:52Z`；
+- 产物内 `stamp.stamp.built.at=2026-12-05T00:42:20Z`，落在 `00:39:17Z → 00:52:22Z` 这次运行的窗口内。
+
+⇒ `validated_sha == 调度触发那一刻的 main 头`，成立。
+
+## 9. 剩余边界（逐条）
+
+1. **runner 范围**：只在 `Linux X64 ubuntu24` 上跑过；其他 runner 标签的行为未观察；
+2. **`started_at=unknown`**：报告脚本没有取到该字段，如实保留为 `unknown`（job 级时间与 run 级
+   `createdAt` 可用，见 §7/§8）；
+3. **只验证当次 main**：`c3f2349`（及之后）的提交**没有再经过 Full 层**，本次结论不外推到那些提交；
+4. **`stamp.stamp.git.dirty=true`**：说明该产物不是干净树构建；`dirty` 的**具体文件清单未观察**
+   （报告里没有 `git status` 明细），所以只能说"不影响 SHA 归属"，不能说"脏改动无害"；
+5. **下一次 schedule**：`cron` 为每日 **18:00 UTC**，即 `2026-12-05T18:00Z`。**本次验收不依赖下一次**
+   —— 若下一次失败，那是新的证据，不会推翻本报告的读数。
+
+## 10. required 无关性的第二份证据
+
+除 §3 的保护规则对照外，另有一次实测：`gh pr checks 135` 列出 **11 条** context，
+**`Adversarial Full` 出现 0 次**；其中 required 那条是
+`Core PR Adversarial Gate (core/** needs a real probe run)  pass  10s`。
+并且该 schedule run 的 `headBranch=main`、gate job 的条件含 `github.event_name == 'pull_request'`、
+全量 job 不在任何 `needs` 里——三条独立事实指向同一结论：**定时层不可能改变任何 PR 的 required 状态。**

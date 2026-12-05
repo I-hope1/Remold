@@ -62,6 +62,9 @@ public final class PlatformProbe {
 		Path decoy = args.length > 2 ? Paths.get(args[2]) : null;
 		try {
 			switch (mode) {
+				case "path":
+					runPath(fixtures);
+					break;
 				case "main":
 					runMain(fixtures, decoy);
 					break;
@@ -157,6 +160,16 @@ public final class PlatformProbe {
 		out.say("platform.proxies.activated", String.valueOf(activated));
 	}
 
+	static Map<?, ?> privateMap(Object target, String field) {
+		try {
+			java.lang.reflect.Field f = target.getClass().getDeclaredField(field);
+			f.setAccessible(true);
+			return (Map<?, ?>) f.get(target);
+		} catch (Throwable t) {
+			return java.util.Collections.emptyMap();
+		}
+	}
+
 	static Object privateSet(Object target, String field) {
 		try {
 			java.lang.reflect.Field f = target.getClass().getDeclaredField(field);
@@ -181,7 +194,155 @@ public final class PlatformProbe {
 		return (IMixinTransformer) MixinEnvironment.getDefaultEnvironment().getActiveTransformer();
 	}
 
+
+	// ------------------------------------------------------------------ R41C: the bytecode path, observed
+
+	/**
+	 * Observes the loader's byte path without changing it: a no-op transformer is appended to the chain, so every
+	 * call it receives proves the chain was entered, and the sha256 it sees tells which bytes reached the end of the
+	 * chain. Three byte sources are reported separately because they can differ:
+	 *   source.raw   - the class file as it sits in the fixture jar (never touched by any transformer);
+	 *   source.cache - what {@code LaunchClassLoader.getClassBytes} hands to the chain (its own cache, populated by
+	 *                  reading the jar - a cache that a chain can pollute, so it is named, not assumed);
+	 *   jvm.held     - the bytes the production baseline ledger recorded for the loaded class.
+	 */
+	static void runPath(Path fixtureJar) throws Throwable {
+		LaunchClassLoader loader = boot(fixtureJar);
+		String internal = TARGET.replace('.', '/') + ".class";
+		out.say("source.raw.sha256", sha256(zipBytes(fixtureJar, internal)));
+
+		byte[] cached = getClassBytes(loader, TARGET);
+		out.say("source.cache.sha256", cached == null ? "null" : sha256(cached));
+		out.say("source.cache.null", String.valueOf(cached == null));
+
+		// Appended last, so its input is what the chain produced from Mixin's proxies.
+		installObserver(loader);
+		out.say("chain.transformers.before", String.valueOf(loader.getTransformers().size()));
+
+		byte[] raw = zipBytes(fixtureJar, internal);
+		out.say("source.raw.sha256.recheck", sha256(raw));
+
+		out.say("host.loadedBeforeRequest", String.valueOf(findLoadedViaLoader(loader, TARGET)));
+		out.say("host.cachedClasses", String.valueOf(privateMap(loader, "cachedClasses").keySet()));
+		out.say("host.request", TARGET);
+		Class<?> target = loader.loadClass(TARGET);
+		out.say("host.definedBy.sha", Integer.toHexString(System.identityHashCode(target.getClassLoader())));
+		Object instance = target.getDeclaredConstructor().newInstance();
+		out.say("host.behaviour", String.valueOf(target.getMethod("poke").invoke(instance)));
+
+		byte[] cachedAfter = getClassBytes(loader, TARGET);
+		out.say("source.cache.sha256.after", cachedAfter == null ? "null" : sha256(cachedAfter));
+		out.say("jvm.held.sha256", appliedSha(target.getClassLoader(), TARGET));
+
+		// Which of the three byte sources did the chain end up with?
+		String chainInput = Observer.lastInput;
+		out.say("chain.entered", String.valueOf(Observer.calls > 0));
+		out.say("chain.calls", String.valueOf(Observer.calls));
+		out.say("chain.input.sha256", chainInput == null ? "null" : chainInput);
+		out.say("chain.input.equals.raw",
+			String.valueOf(chainInput != null && chainInput.equals(sha256(raw))));
+		out.say("chain.input.equals.cache",
+			String.valueOf(chainInput != null && cached != null && chainInput.equals(sha256(cached))));
+		out.say("chain.input.null", String.valueOf(chainInput == null));
+		out.say("chain.output.changed",
+			String.valueOf(Observer.lastOutput != null && !Observer.lastOutput.equals(chainInput)));
+
+		List<String> generated = generatedNames(loader);
+		out.say("synthetic.names", generated.toString());
+	}
+
+	/** A transformer that records and returns its input unchanged: observation only, no byte edits. */
+	public static final class Observer implements net.minecraft.launchwrapper.IClassTransformer {
+		static volatile int calls;
+		static volatile String lastInput;
+		static volatile String lastOutput;
+
+		public byte[] transform(String name, String transformedName, byte[] basicClass) {
+			calls++;
+			lastInput = basicClass == null ? null : sha256Static(basicClass);
+			lastOutput = lastInput;
+			String caller = "?";
+			try {
+				StackTraceElement[] st = Thread.currentThread().getStackTrace();
+				StringBuilder sb = new StringBuilder();
+				for (int i = 2; i < Math.min(st.length, 7); i++) {
+					sb.append(st[i].getClassName()).append('.').append(st[i].getMethodName()).append(" <- ");
+				}
+				caller = sb.toString();
+			} catch (Throwable t) {
+				caller = "unavailable";
+			}
+			System.out.println("OBS observer.call = " + name + " sha=" + lastInput + " callers=" + caller);
+			return basicClass;
+		}
+	}
+
+	static void installObserver(LaunchClassLoader loader) {
+		// Appended last, so this transformer sees what the chain produced from Mixin's proxies. The platform's own
+		// registration route is tried first; the exposed list is unmodifiable and that route did not append here
+		// (measured: the list stayed at 2), so the private list is used as a last resort. It only observes and
+		// returns its input, so it cannot change the produced bytes.
+		try {
+			loader.registerTransformer(Observer.class.getName());
+		} catch (Throwable t) {
+			out.say("observer.register.error", describe(t));
+		}
+		if (loader.getTransformers().size() < 3) {
+			try {
+				java.lang.reflect.Field f = LaunchClassLoader.class.getDeclaredField("transformers");
+				f.setAccessible(true);
+				@SuppressWarnings("unchecked")
+				List<net.minecraft.launchwrapper.IClassTransformer> list =
+					(List<net.minecraft.launchwrapper.IClassTransformer>) f.get(loader);
+				list.add(new Observer());
+				out.say("observer.installed.via", "private list (registerTransformer did not append)");
+			} catch (Throwable t) {
+				out.say("observer.install.error", describe(t));
+			}
+		} else {
+			out.say("observer.installed.via", "registerTransformer");
+		}
+		out.say("observer.installed", String.valueOf(loader.getTransformers().size()));
+	}
+
+	static byte[] getClassBytes(LaunchClassLoader loader, String name) {
+		try {
+			Method m = LaunchClassLoader.class.getMethod("getClassBytes", String.class);
+			return (byte[]) m.invoke(loader, name);
+		} catch (Throwable t) {
+			out.say("source.cache.error", describe(t));
+			return null;
+		}
+	}
+
+	static byte[] zipBytes(Path jar, String entry) throws Exception {
+		java.util.zip.ZipFile zf = new java.util.zip.ZipFile(jar.toFile());
+		try {
+			java.util.zip.ZipEntry e = zf.getEntry(entry);
+			if (e == null) {
+				return null;
+			}
+			return zf.getInputStream(e).readAllBytes();
+		} finally {
+			zf.close();
+		}
+	}
+
+	static String sha256Static(byte[] bytes) {
+		try {
+			java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+			StringBuilder sb = new StringBuilder();
+			for (byte b : md.digest(bytes)) {
+				sb.append(String.format("%02x", b));
+			}
+			return sb.toString().substring(0, 24);
+		} catch (Throwable t) {
+			return "unavailable";
+		}
+	}
+
 	// ------------------------------------------------------------------ the main row
+
 
 	static void runMain(Path fixtureJar, Path decoyJar) throws Throwable {
 		LaunchClassLoader loader = boot(fixtureJar);

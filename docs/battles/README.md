@@ -98,3 +98,4 @@
 | [`BATTLE-20261205063921-e595-ANALYSIS.md`](BATTLE-20261205063921-e595-ANALYSIS.md) | 战报 · 战役 battle-20261205063921-e595（PLUGIN-X01-J17：六场景加载矩阵 + 九行判定；JBR 17 环境阻塞 INCONCLUSIVE） | `battle_audit` **PASS** · 已结案 · 证据 18 条（作废 1） |
 | [`BATTLE-20261205071920-0700-ANALYSIS.md`](BATTLE-20261205071920-0700-ANALYSIS.md) | 战报 · 战役 battle-20261205071920-0700（MX-INV-3-R2：当前产物基线 + 三主场景 + M1/M3；M2/M5/M6/M7 NOT_CONSTRUCTED） | `battle_audit` **PASS** · 已结案 · 证据 15 条（作废 1） |
 | [`BATTLE-20261205074251-b1ac-ANALYSIS.md`](BATTLE-20261205074251-b1ac-ANALYSIS.md) | 战报 · 战役 battle-20261205074251-b1ac（MX-INV-3-R2 收尾：M3 定档 + 重复追加两栏 + C1–C8 矩阵 + dir stamp 修复） | `battle_audit` **PASS** · 已结案 · 证据 7 条 |
+| [`BATTLE-20261205082416-eb8e-ANALYSIS.md`](BATTLE-20261205082416-eb8e-ANALYSIS.md) | 战报 · 战役 battle-20261205082416-eb8e（RISK-41：真平台起得来、装载路径未跨过去；如实 INCONCLUSIVE） | `battle_audit` **PASS** · 已结案 · 证据 13 条（作废 1） |

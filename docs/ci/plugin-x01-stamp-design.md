@@ -125,12 +125,31 @@ static StampVerdict inspect(ProductProfile profile, Path product, Path workspace
 |:--|:--|:--|
 | 插件产物缺失（未设 `-Dremold.plugin.jars` 且 `-cp` 无插件） | `INCONCLUSIVE` | 类根本加载不到，谈不上验证 |
 | stamp 缺失 | `INCONCLUSIVE` | 无法回答"这份字节是谁"；开发期同样不许跳过 |
-| `stamp.product.id` ≠ `plugin-mixin` | `STALE(product)` | 读到的 stamp 描述的不是这份产物 |
+| `stamp.product.id` 与 profile 期望**不符**（如把 agent 的 stamp 放进插件产物） | `STALE(product)` | 读到的 stamp 描述的是另一个产品 |
+| `stamp.product.id` **字段缺失**（含改动前产出的旧 stamp） | `INCONCLUSIVE`（`reason=product-id-missing`） | 缺失不等于不符：无法区分"旧产物"与"被削掉了字段"，一律不放行 |
 | 加载来源不唯一 / `CodeSource == null` / 未知协议 | `INCONCLUSIVE` | 判定对象不唯一 |
 | 产物内 `MixinHotSwap.class` 字节 ≠ stamp 记录 | `STALE(product)` | 字节被替换/改写 |
 | `sources.fingerprint` 不符 | `STALE(sources)` | 源码改了没重建 |
 | `build-output` 轴不符（`pre` ≠ 实际编译产物） | `STALE(build-output)` | 编译产物与 stamp 不同源 |
 | relocation 前后哈希不符（`relocated=true` 时 `pre` ≠ `post`） | `STALE(product)` | 重写过程与记录不符 |
+
+### 6.1 向后兼容：agent 侧现存 stamp 没有 `stamp.product.id`
+
+本设计给 `stamp.product.id` 定了值，但**当前 `core/build.gradle` 写出的 stamp 里没有这个键**
+（`core/build.gradle:97-98` 只定义 `buildStampEntry` 与 `buildStampClasses`）。实施时 `core/build.gradle`
+需同步写入 `stamp.product.id=agent`，否则会出现一次**全量假红**：
+
+- 若把「键缺失」判成 `STALE(product)`，那么**所有升级前产出的 agent jar**（含 CI 缓存、本地 `build/libs`、
+  四个载体现存产物）都会一次变红，而它们其实完全有效；
+- 因此按上表：**键缺失 → `INCONCLUSIVE`**，键存在但不符 → `STALE(product)`。
+
+这意味着升级动作是「两个产物都要重建一次」：`:core:shadowJar` 与 `:plugin-mixin:jar`。
+在此之前，agent 侧四个载体（`agent-freshness` / `mixin-capture` / `r42-reader-coverage` / `pending-lifecycle`）
+会从 `FRESH` 变成 `INCONCLUSIVE` —— **这是设计上预期的红，不是回归**，须在实施批的验收里显式写明
+（否则下一批看到四个载体变 INCONCLUSIVE 会误判为破坏）。
+
+同一规则也覆盖 `profile.productId=agent` 与 `profile.productId=plugin-mixin` 两个方向，
+避免出现「只有新加的这一侧严格要求、老的那侧宽松」的不对称 —— 不对称本身就是假绿入口。
 
 **PASS 的唯一形态**：定位唯一 + stamp 存在 + product id 相符 + 三轴全一致。上表任一条都**不落成 PASS**；
 `INCONCLUSIVE` 既不折叠为 PASS（假绿），也不折叠为 STALE（诱使放宽门槛）。

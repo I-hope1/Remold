@@ -275,6 +275,12 @@ tasks.register('writePluginDirStamp') {
 	group = 'build'
 	description = 'Writes the directory-form stamp into the classes output (classpath-directory product)'
 	dependsOn tasks.named('generatePluginStamp')
+	// Deliberately NO declared output, and an explicit `classes` dependency instead (see below). Declaring the stamp
+	// file as an output makes it a Gradle "output inside another task's output directory", and then every consumer of
+	// `build/classes/java/main` - `:tests:compileJava` was the first - fails validation with "uses this output of
+	// task ':plugin-mixin:writePluginDirStamp' without declaring an explicit or implicit dependency" (measured; adding
+	// the edge to every consumer would be unbounded). With no output the task is never up-to-date and therefore always
+	// rewrites the stamp when it is scheduled, which is what a per-build provenance marker needs anyway.
 	doLast {
 		Map<String, String> sources = stampSourceFiles()
 		Map<String, String> classes = stampDirEntries(pluginClassesDir.get().asFile, [stampEntry])
@@ -287,6 +293,13 @@ tasks.register('writePluginDirStamp') {
 		logger.lifecycle("[stamp] wrote the directory-form stamp into the classes output"
 				+ " (form=dir, classes=${classes.size()})")
 	}
+}
+// Anything that consumes the classes output must get the directory-form stamp with it, not only `jar`: before this
+// edge the stamp existed only when `jar` happened to be in the graph, so `:plugin-mixin:classes` left a
+// classpath-directory product with no stamp and every carrier that loads the plugin from the classes directory went
+// INCONCLUSIVE (measured: carrier exit 3 before, exit 0 after).
+tasks.named('classes') {
+	dependsOn tasks.named('writePluginDirStamp')
 }
 tasks.named('jar') {
 	dependsOn tasks.named('writePluginDirStamp')

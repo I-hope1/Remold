@@ -1,0 +1,12 @@
+Build Native Libraries (Linux, Android, macOS & Windows)	pending	0	https://github.com/I-hope1/Remold/actions/runs/47469923281/job/145515751183	
+Build Distributable Jars	pass	45s	https://github.com/I-hope1/Remold/actions/runs/47469098289/job/145513613211	
+Build Native Libraries (Linux, Android, macOS & Windows)	pass	1m47s	https://github.com/I-hope1/Remold/actions/runs/47469098289/job/145513048727	
+Core PR Adversarial Gate (core/** needs a real probe run)	pass	7s	https://github.com/I-hope1/Remold/actions/runs/47469098289/job/145514530597	
+Fast Probes (PR: quick core regression + build-stamp freshness)	pass	2m55s	https://github.com/I-hope1/Remold/actions/runs/47469098289/job/145513613196	
+P0.5 Probe (JBR 17)	pass	1m46s	https://github.com/I-hope1/Remold/actions/runs/47469098289/job/145513613324	
+P0.5 Probe (JBR 21)	pass	1m44s	https://github.com/I-hope1/Remold/actions/runs/47469098289/job/145513613245	
+P0.5 Probe (JBR 25)	pass	2m2s	https://github.com/I-hope1/Remold/actions/runs/47469098289/job/145513613210	
+Test Matrix (javac 8/11/17/21/25)	pass	2m37s	https://github.com/I-hope1/Remold/actions/runs/47469098289/job/145513613232	
+Test on DCEVM (JBR 21)	pass	1m14s	https://github.com/I-hope1/Remold/actions/runs/47469098289/job/145513613133	
+Verify Native Libraries (macOS arm64 & Rosetta x64)	pass	5m37s	https://github.com/I-hope1/Remold/actions/runs/47469098289/job/145513613247	
+Verify Native Library (Windows x64)	pass	1m10s	https://github.com/I-hope1/Remold/actions/runs/47469098289/job/145513613214	

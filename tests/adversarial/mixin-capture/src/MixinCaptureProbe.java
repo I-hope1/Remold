@@ -261,8 +261,12 @@ public final class MixinCaptureProbe {
 		out("trace.recovered", recoveredTrace);
 		check("true".equals(String.valueOf(recovered)), "the same session accepted the new candidate");
 		check(recoveredTrace.contains("v3"), "the host really runs the new body (" + recoveredTrace + ")");
-		check(redefinitions() > beforeRecovery,
-			"the recovery round really reached redefineClasses (" + beforeRecovery + " -> " + redefinitions() + ")");
+		out("recovery.redefinitionsBefore", beforeRecovery);
+		out("recovery.redefinitionsAfter", redefinitions());
+		// Exactly one, not "at least one": a queue that never drains or a batch appended twice still reaches
+		// redefineClasses, and the host's return value alone cannot tell those apart from a correct round.
+		check(redefinitions() - beforeRecovery == 1,
+			"the recovery round performed exactly one redefine (" + beforeRecovery + " -> " + redefinitions() + ")");
 		out("session.after", sessionId());
 		out("session.after.service", serviceId());
 		out("session.after.environment", environmentId());

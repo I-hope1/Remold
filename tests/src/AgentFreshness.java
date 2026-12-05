@@ -142,6 +142,195 @@ public final class AgentFreshness {
 	public static final String AGENT_PRODUCT_ID = "agent";
 	public static final String PLUGIN_PRODUCT_ID = "plugin-mixin";
 
+	/**
+	 * Which products each carrier must judge before it may report anything.
+	 *
+	 * <p>An explicit table rather than a default: "check everything" would make a carrier red on machines that have
+	 * no plugin at all, and "check only the agent" would silently drop the product whose bytes the carrier exists to
+	 * exercise. A carrier that is not listed is an error, not a guess.</p>
+	 */
+	public static final Map<String, String[]> REQUIRED_PRODUCTS = Map.of(
+		"mixin-capture", new String[] { AGENT_PRODUCT_ID, PLUGIN_PRODUCT_ID },
+		"mx-x02", new String[] { AGENT_PRODUCT_ID, PLUGIN_PRODUCT_ID },
+		"mx-inv-3", new String[] { AGENT_PRODUCT_ID, PLUGIN_PRODUCT_ID },
+		"agent-freshness", new String[] { AGENT_PRODUCT_ID },
+		"pending-lifecycle", new String[] { AGENT_PRODUCT_ID },
+		"r42-reader-coverage", new String[] { AGENT_PRODUCT_ID });
+
+	/** The products a carrier needs; throws for an unknown carrier instead of inventing a default. */
+	public static String[] requiredProducts(String carrierId) {
+		String[] required = REQUIRED_PRODUCTS.get(carrierId);
+		if (required == null) {
+			throw new IllegalArgumentException("unknown carrier '" + carrierId + "'; known carriers: "
+				+ new java.util.TreeSet<>(REQUIRED_PRODUCTS.keySet()));
+		}
+		return required.clone();
+	}
+
+	/** Where a loaded product came from, and whether that answer is unique. */
+	public static final class Resolution {
+
+		/** The container (jar file or directory) the anchor class was defined from; {@code null} when unknown. */
+		public final Path origin;
+		/** {@code code-source} / {@code resource} / {@code both} / {@code ambiguous} / {@code none}. */
+		public final String via;
+		/** Human-readable reason, used as the verdict reason when the origin is not unique. */
+		public final String detail;
+
+		Resolution(Path origin, String via, String detail) {
+			this.origin = origin;
+			this.via = via;
+			this.detail = detail;
+		}
+	}
+
+	/**
+	 * Turn a location URI into the container path a product lives in.
+	 *
+	 * <p>Handles {@code file:} (which may name a jar file <em>or</em> a directory) and {@code jar:} (whose scheme
+	 * part is the container plus an entry; passing it straight to {@link Path#of(URI)} throws
+	 * {@code FileSystemNotFoundException}, so the container is split out first). Anything else resolves to
+	 * {@code null} rather than to a guess.</p>
+	 */
+	public static Path resolveContainer(java.net.URI location) {
+		if (location == null || location.getScheme() == null) return null;
+		String scheme = location.getScheme();
+		try {
+			if ("file".equals(scheme)) {
+				return Path.of(location);
+			}
+			if ("jar".equals(scheme)) {
+				String specific = location.getSchemeSpecificPart();
+				int bang = specific.indexOf("!/");
+				String container = bang < 0 ? specific : specific.substring(0, bang);
+				return Path.of(java.net.URI.create(container));
+			}
+		} catch (Throwable ignored) {
+			return null;
+		}
+		return null;
+	}
+
+	/** Convenience for URLs: a resource URL of the plugin's anchor class. */
+	public static Path resolveContainer(java.net.URL url) {
+		if (url == null) return null;
+		try {
+			if ("jar".equals(url.getProtocol())) {
+				java.net.URLConnection connection = url.openConnection();
+				if (connection instanceof java.net.JarURLConnection jarConnection) {
+					return Path.of(jarConnection.getJarFileURL().toURI());
+				}
+				return resolveContainer(url.toURI());
+			}
+			return resolveContainer(url.toURI());
+		} catch (Throwable ignored) {
+			return null;
+		}
+	}
+
+	/**
+	 * Locate the plugin product from the class the carrier actually uses.
+	 *
+	 * <p>The anchor class is looked up by name because the plugin is a {@code compileOnly} dependency: this module
+	 * must compile without it.</p>
+	 *
+	 * <p>Two sources are consulted - the {@code CodeSource} of the loaded class and the URL of its own class
+	 * resource - but their agreement is <em>not</em> the evidence: on most deployments both name the same container,
+	 * so a cross-check between them is one fact written twice. What matters is whether there is exactly one
+	 * container position; when two positions appear, the class may have been loaded from a copy nobody intends to
+	 * judge, and then the honest answer is "unknown" rather than "pick one".</p>
+	 */
+	public static Resolution resolvePluginOrigin() {
+		Class<?> anchor;
+		try {
+			anchor = Class.forName("remold.mixin.MixinHotSwap", false, AgentFreshness.class.getClassLoader());
+		} catch (Throwable t) {
+			return new Resolution(null, "none", "anchor class not loaded: " + t.getClass().getSimpleName());
+		}
+		Path fromCodeSource = null;
+		try {
+			java.security.CodeSource codeSource = anchor.getProtectionDomain().getCodeSource();
+			if (codeSource != null && codeSource.getLocation() != null) {
+				fromCodeSource = resolveContainer(codeSource.getLocation().toURI());
+			}
+		} catch (Throwable ignored) {
+			fromCodeSource = null;
+		}
+		Path fromResource = null;
+		try {
+			java.net.URL resource = anchor.getResource("/remold/mixin/MixinHotSwap.class");
+			fromResource = resolveContainer(resource);
+		} catch (Throwable ignored) {
+			fromResource = null;
+		}
+		if (fromCodeSource == null && fromResource == null) {
+			return new Resolution(null, "none", "neither the CodeSource nor the class resource names a container");
+		}
+		if (fromCodeSource != null && fromResource != null) {
+			Path a = normalize(fromCodeSource);
+			Path b = normalize(fromResource);
+			if (a.equals(b)) return new Resolution(a, "both", "one container named by both sources");
+			return new Resolution(null, "ambiguous", "two containers: code-source=" + a + " resource=" + b);
+		}
+		return new Resolution(null, "ambiguous", "only one source resolved ("
+			+ (fromCodeSource != null ? "code-source" : "resource") + "); a single source cannot rule out a copy");
+	}
+
+	private static Path normalize(Path path) {
+		try {
+			return path.toAbsolutePath().normalize();
+		} catch (Throwable t) {
+			return path;
+		}
+	}
+
+	/**
+	 * Diagnose where a plugin could have been loaded from, without letting that influence the verdict.
+	 *
+	 * <p>{@code -Dremold.plugin.jars} says what the host intended, which is not necessarily what the JVM loaded, so
+	 * it is recorded and never trusted. The classpath scan lists entries that carry the plugin's package, which is
+	 * what explains "why was a different copy loaded" after the fact.</p>
+	 */
+	public static void diagnosticPluginSources(Map<String, String> readings) {
+		if (readings == null) return;
+		String declared = System.getProperty("remold.plugin.jars");
+		readings.put("diagnostic.dremold.plugin.jars", declared == null || declared.isEmpty() ? "unset" : declared);
+		List<String> onClasspath = new ArrayList<>();
+		for (String entry : String.valueOf(System.getProperty("java.class.path", "")).split(java.io.File.pathSeparator)) {
+			if (entry.isEmpty()) continue;
+			try {
+				Path path = Path.of(entry);
+				if (Files.isRegularFile(path) && entry.contains("plugin")) onClasspath.add(entry);
+				else if (Files.isDirectory(path) && Files.isDirectory(path.resolve("remold/mixin"))) onClasspath.add(entry);
+			} catch (Throwable ignored) {
+				// an unreadable classpath entry is not a diagnostic
+			}
+		}
+		readings.put("diagnostic.classpath.plugin.entries", onClasspath.isEmpty() ? "none" : String.join(",", onClasspath));
+	}
+
+	/** Reads a product's stamp entry from the container, jar or directory. */
+	public static String readStampFrom(Path origin, String stampEntry) {
+		if (origin == null) return null;
+		try {
+			if (Files.isRegularFile(origin)) {
+				try (ZipFile zip = new ZipFile(origin.toFile())) {
+					ZipEntry entry = zip.getEntry(stampEntry);
+					if (entry == null) return null;
+					try (InputStream in = zip.getInputStream(entry)) {
+						return new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+					}
+				}
+			}
+			Path file = origin.resolve(stampEntry);
+			return Files.isRegularFile(file)
+				? new String(Files.readAllBytes(file), java.nio.charset.StandardCharsets.UTF_8)
+				: null;
+		} catch (Throwable ignored) {
+			return null;
+		}
+	}
+
 	/** The agent jar: same class list and source roots this file has always used. */
 	public static final ProductProfile AGENT_PROFILE = new ProductProfile(
 		AGENT_PRODUCT_ID,
@@ -777,6 +966,78 @@ public final class AgentFreshness {
 	/** 规范摘要（{@link #canonical(byte[])}），供载体直接断言。 */
 	public static String canonicalDigest(byte[] bytes) {
 		return canonical(bytes);
+	}
+
+	/**
+	 * Judge the plugin product from the container the JVM really loaded it from.
+	 *
+	 * <p>The stamp is read from {@code origin} - the resolved container - and never from the build directory: a stamp
+	 * sitting next to what we <em>meant</em> to load can only describe that other thing. The class bytes are read
+	 * from the same container, and their digest is reported as {@code artifact.class.entry.sha256}.</p>
+	 *
+	 * <p>That digest proves which entry was read out of the product. It is <b>not</b> the bytes the JVM finally
+	 * defined: every {@code ClassFileTransformer} that touched the class sits between the two.</p>
+	 */
+	public static StampVerdict judgePlugin(Path workspaceRoot) {
+		Resolution resolution = resolvePluginOrigin();
+		Map<String, String> prelude = new LinkedHashMap<>();
+		prelude.put("plugin.origin", resolution.origin == null ? "unknown" : resolution.origin.toString());
+		prelude.put("plugin.origin.via", resolution.via);
+		diagnosticPluginSources(prelude);
+		if (resolution.origin == null) {
+			prelude.put("plugin.origin.detail", resolution.detail);
+			return new StampVerdict(Verdict.INCONCLUSIVE, "origin-ambiguous", prelude);
+		}
+		StampVerdict judged = inspect(PLUGIN_MIXIN_PROFILE, resolution.origin, workspaceRoot);
+		Map<String, String> merged = new LinkedHashMap<>(prelude);
+		merged.putAll(judged.readings);
+		String anchorEntry = PLUGIN_MIXIN_PROFILE.stampClasses[0];
+		String bytes = merged.get("product." + anchorEntry);
+		merged.put("artifact.class.entry.sha256", bytes == null ? "missing" : bytes);
+		return new StampVerdict(judged.verdict, judged.reason, merged);
+	}
+
+	/** Locates a product; a seam so tests can prove a locator is never consulted. */
+	public interface ProductSource {
+		Located locate();
+	}
+
+	/**
+	 * Judge every product a carrier needs, and merge the answers.
+	 *
+	 * <p>Only the products listed for that carrier are judged: a carrier that never loads the plugin must not turn
+	 * inconclusive just because no plugin exists on the machine.</p>
+	 */
+	public static StampVerdict checkRequiredProducts(String carrierId, Path workspaceRoot) {
+		return checkRequiredProducts(carrierId, workspaceRoot, AgentFreshness::locateProduct,
+			() -> new Located(resolvePluginOrigin().origin, "plugin-origin"));
+	}
+
+	public static StampVerdict checkRequiredProducts(String carrierId, Path workspaceRoot, ProductSource agentSource,
+	                                                 ProductSource pluginSource) {
+		String[] required = requiredProducts(carrierId);
+		Map<String, String> readings = new LinkedHashMap<>();
+		readings.put("carrier", carrierId);
+		readings.put("carrier.required.products", String.join(",", required));
+		List<Verdict> verdicts = new ArrayList<>();
+		for (String productId : required) {
+			StampVerdict judged;
+			if (AGENT_PRODUCT_ID.equals(productId)) {
+				Located located = agentSource == null ? new Located(null, "none") : agentSource.locate();
+				judged = inspect(AGENT_PROFILE, located == null ? null : located.product, workspaceRoot);
+			} else if (PLUGIN_PRODUCT_ID.equals(productId)) {
+				Located located = pluginSource == null ? new Located(null, "none") : pluginSource.locate();
+				judged = inspect(PLUGIN_MIXIN_PROFILE, located == null ? null : located.product, workspaceRoot);
+			} else {
+				judged = new StampVerdict(Verdict.INCONCLUSIVE, "product-unknown", readings);
+			}
+			verdicts.add(judged.verdict);
+			for (Map.Entry<String, String> entry : judged.readings.entrySet()) {
+				readings.put(productId + "." + entry.getKey(), entry.getValue());
+			}
+		}
+		Verdict merged = mergeVerdicts(verdicts.toArray(new Verdict[0]));
+		return new StampVerdict(merged, String.join(",", required), readings);
 	}
 
 	// -----------------------------------------------------------------------------------------

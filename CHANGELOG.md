@@ -84,6 +84,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **MX-INV-3 变异批**：`session-recovery.sh` 的恢复轮从"发生过一次 redefine"改成"**恰好一次**"，
+  被拒轮同时断言"JVM 未被触碰"，探针新增 `pid` 读数使"同一会话"可核。七类针对性变异实测结果：
+  flush 不排空 KILLED（`capture-lifecycle` 行）/ 恢复轮重复捕获 KILLED / 陈旧状态永不失效 SURVIVED
+  （`LAYOUT-REJECT` 不置 `BLOCKED`，结构性不可达）/ 捕获点重复入队 SURVIVED（队列是 `LinkedHashSet`，
+  该处为恒等变异）/ 另三类（拒绝后错误清除、复用陈旧列表、遗漏后续目标）因载体串行轮次**构造不出**，
+  如实记为未测。M1/M3 重跑与判据强度结论见 `docs/adversarial/25-mx-inv3-mutations.md`。
+
+### Added
+
 - **MX-INV-3 同会话「拒绝 → 恢复」驱动**：新增 `tests/adversarial/mixin-capture/session-recovery.sh`，
   三组对照（仅合法 / 仅拒绝 / 拒绝后合法）逐行跑在同一进程内，读数带 pid、`MixinService`/`MixinEnvironment`
   identity hash 与 `session.bootCount`，判定全部落在**运行时行为**（宿主返回值与 handler 标记）上，捕获列表

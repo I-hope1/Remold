@@ -62,6 +62,9 @@ public final class PlatformProbe {
 		Path decoy = args.length > 2 ? Paths.get(args[2]) : null;
 		try {
 			switch (mode) {
+				case "injector":
+					runInjector(fixtures);
+					break;
 				case "path":
 					runPath(fixtures);
 					break;
@@ -194,6 +197,34 @@ public final class PlatformProbe {
 		return (IMixinTransformer) MixinEnvironment.getDefaultEnvironment().getActiveTransformer();
 	}
 
+
+	// ------------------------------------------------------------------ R41E: which layer fails
+
+	/** Control 1 (plain named class) against control 2 (anonymous-class fixture), in one platform boot. */
+	static void runInjector(Path fixtureJar) throws Throwable {
+		LaunchClassLoader loader = boot(fixtureJar);
+		Class<?> plain = loader.loadClass("mxat.r41.app.PlainTarget");
+		Object p = plain.getDeclaredConstructor().newInstance();
+		out.say("control1.request", "mxat.r41.app.PlainTarget");
+		out.say("control1.poke", String.valueOf(plain.getMethod("poke").invoke(p)));
+		out.say("control1.methods", methodNames(plain));
+		out.say("control1.loader", Integer.toHexString(System.identityHashCode(plain.getClassLoader())));
+
+		Class<?> anon = loader.loadClass("mxat.r41.app.AnonTarget");
+		Object a = anon.getDeclaredConstructor().newInstance();
+		out.say("control2.request", "mxat.r41.app.AnonTarget");
+		out.say("control2.poke", String.valueOf(anon.getMethod("poke").invoke(a)));
+		out.say("control2.methods", methodNames(anon));
+		out.say("synthetic.names", generatedNames(loader).toString());
+	}
+
+	static String methodNames(Class<?> c) {
+		StringBuilder sb = new StringBuilder();
+		for (Method m : c.getDeclaredMethods()) {
+			sb.append(m.getName()).append(' ');
+		}
+		return sb.toString().trim();
+	}
 
 	// ------------------------------------------------------------------ R41C: the bytecode path, observed
 

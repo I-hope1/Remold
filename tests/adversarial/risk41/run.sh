@@ -39,8 +39,7 @@ CP="$MIXIN$ASMS:$CORE:$PMJAR:$JOPT:$GUAVA:$L4J:/tmp/lw.jar"
 "$JAVAC" -proc:none -nowarn -d "$B/probe-classes" -cp "$B/classes:$CP" tests/adversarial/risk41/src/mxat/r41/PlatformProbe.java 2>&1 | head -5
 mkdir -p "$B/fixture/mxat/r41" "$B/cfg"
 mkdir -p "$B/fixture/mxat/r41/app" "$B/fixture/mxat/r41/mixin"
-cp "$B/classes/mxat/r41/app/AnonTarget.class" "$B/fixture/mxat/r41/app/"
-cp "$B/classes/mxat/r41/mixin/AnonTargetMixin.class" "$B/fixture/mxat/r41/mixin/"
+cp -r "$B/classes/mxat" "$B/fixture/"
 cp tests/adversarial/risk41/src/mxat/r41/r41.mixins.json "$B/cfg/mxat.r41.mixins.json"
 # a decoy copy of the generated name for counterexample (a): same name, system loader
 mkdir -p "$B/decoy/mxat/r41/app" && cp "$B/classes/mxat/r41/app/AnonTarget.class" "$B/decoy/mxat/r41/app/AnonTarget\$1.class"
@@ -49,16 +48,55 @@ mkdir -p "$B/decoy/mxat/r41/app" && cp "$B/classes/mxat/r41/app/AnonTarget.class
 # Launch.classLoader.getSources() manifests for MixinConfigs.
 cp tests/adversarial/risk41/src/mxat/r41/r41.mixins.json "$B/fixture/mxat.r41.mixins.json"
 printf 'Manifest-Version: 1.0\nMixinConfigs: mxat.r41.mixins.json\n\n' > "$B/fixture/MANIFEST.MF"
+# A plain console appender for log4j2: Mixin's LaunchWrapper adapter logs through Log4j2, which without a provider
+# drops every line. This is a logging-only addition - no transformer, no byte, no phase is touched.
+cat > "$B/log4j2.xml" <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<Configuration status="WARN">
+  <Appenders>
+    <Console name="SysOut" target="SYSTEM_OUT">
+      <PatternLayout pattern="MIXINLOG %-5level %logger{1} - %msg%n"/>
+    </Console>
+  </Appenders>
+  <Loggers>
+    <Logger name="org.spongepowered" level="debug" additivity="false">
+      <AppenderRef ref="SysOut"/>
+    </Logger>
+    <Root level="warn"><AppenderRef ref="SysOut"/></Root>
+  </Loggers>
+</Configuration>
+XML
 (cd "$B/fixture" && jar cfm "$B/fixtures.jar" MANIFEST.MF .)
 echo "fixtures: $(unzip -l "$B/fixtures.jar" | grep -c class) class(es)"
 row="${ONLY:-main}"
 
 echo "== platform probe: $row"
-"$JAVA" -Dr41d.dir="$B/stages" -javaagent:"$CORE" -cp "$B/probe-classes:$CP" mxat.r41.PlatformProbe "$row" "$B/fixtures.jar" "$B/decoy.jar" \
+"$JAVA" -Dlog4j2.configurationFile="$B/log4j2.xml" -Dr41d.dir="$B/stages" -javaagent:"$CORE" -cp "$B/probe-classes:$CP" mxat.r41.PlatformProbe "$row" "$B/fixtures.jar" "$B/decoy.jar" \
   > "$B/probe.log" 2>&1
 rc=$?
 grep -E "^OBS|^PROBLEM|^PROBE" "$B/probe.log" | grep -vE "^OBS platform\.(classLoaderExceptions|transformerExceptions|urls)"
 readings=$(grep -c "^OBS " "$B/probe.log")
+
+if [ "$row" = "injector" ]; then
+  # R41E: control 1 (plain named class) must weave, control 2 (anonymous-class fixture) is the case under study.
+  # Attribution is established only when the two disagree - otherwise the failure is not specific to this scenario.
+  c1=$(sed -n 's/^OBS control1\.poke = //p' "$B/probe.log" | tail -1)
+  c2=$(sed -n 's/^OBS control2\.poke = //p' "$B/probe.log" | tail -1)
+  synth=$(sed -n 's/^OBS synthetic\.names = //p' "$B/probe.log" | tail -1)
+  echo "control1(plain)=${c1:-<none>} control2(anon)=${c2:-<none>} synthetic=${synth:-<none>}"
+  if [ "$c1" = "hook-plain" ] && [ "$c2" = "hook-anon" ]; then
+    echo "ATTRIBUTED: after the carrier fixed the mixin configuration's compatibility level, both controls weave"
+    echo "  and the synthetic inner class exists; the earlier failure was the configuration, not the injection path."
+    exit 0
+  fi
+  if [ "$c1" = "hook-plain" ] && [ "$c2" = "target-body" ]; then
+    echo "ATTRIBUTED: control 1 weaves and control 2 does not, so the failure is specific to the anonymous-class"
+    echo "  fixture; the Mixin log line names the reason."
+    exit 0
+  fi
+  echo "INCONCLUSIVE: control 1 did not weave, so the failure is not specific to the anonymous-class scenario."
+  exit 4
+fi
 
 if [ "$row" = "path" ]; then
   # R41C: the byte path row. Its job is to say where the chain stops, not to pass.
@@ -96,6 +134,12 @@ if [ "$row" = "path" ]; then
   [ "$rc" -eq 0 ] || { echo "reading mismatch: probe exit=$rc"; exit 1; }
   echo "R41B-PATH-OK"
   exit 0
+fi
+
+if [ -z "$ONLY" ]; then
+  echo "INCONCLUSIVE: the platform now weaves (see --only injector), but production gate reachability is a later"
+  echo "  batch (R41F). This default run deliberately stays exit 4: it must not claim the gate was reached."
+  exit 4
 fi
 
 # The premise is "the platform loader defined the woven target, so a Mixin-generated inner class exists in the

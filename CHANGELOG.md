@@ -247,6 +247,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   （单文件读失败被显式吞掉），`post` 只剩批次类、`coverage provable=true`、读者为空，于是 `WAIVE_NO_READERS`
   放行——即风险 42 的形状在文件系统枚举层复现。按批次纪律未改产品代码、未放宽断言，该行记为 `FINDING` 不计通过，
   修复另起批次（把"枚举未完成"计入三轴判定）。读数与边界见 `docs/adversarial/21-r42-real-jbr.md`。
+- **MX-INV-3 第二批(b)：把拒绝面构造出来，同会话「拒绝→恢复」首次真正被测**：上一轮 `reject` 候选删掉 `tag()`，而唯一的
+  调用点是探针自己——探针类在载体构建目录、**不在宿主类根下**，读者扫描看不到它（`roots=1 post=1`），布局门接受候选，
+  于是"拒绝"这一半在本环境不可达。本轮新增夹具 `mxat.app.OutsideReader`（`invokevirtual Target.tag()`），**复制进行目录
+  本身并在被拒轮之前加载**，产品随即按自己的判据拒绝：`coverage provable=true walkComplete=true`、`post=2`、
+  `dangling=1`、拒绝消息点名 `mxat.app.OutsideReader`、`LAYOUT-REJECT`、被拒轮 redefinitions `1 -> 1`——走的是
+  **"有读者"**那条判据而非"不可证"那条。三组对照全部 PASS：仅合法 `trace.legal` 织入生效；仅拒绝 `redefineDynamic=false`
+  且 `trace.afterReject` 与上一版逐字相同；拒绝后合法 `recovery.redefineDynamic=true`、`trace.recovered=v3`、`handler@`
+  恰好 1 次。行为 Oracle 三条均成立（被拒变更未生效、后续变更生效、无重复执行），捕获列表内部状态未作 Oracle。
+  C1/C3/C4/C5 证实，C2/C6/C7/C8 仍未测并写明缺什么。会话读数需说明一处：Mixin 的服务 identity 在**第一次捕获**时才解析
+  （`getService()` 此时才建），故"同会话"的基线取在捕获之后、被拒轮之前，被拒轮与恢复轮的服务对象相同
+  （`5ffead27 -> 5ffead27`）、`bootCount=1`。产品代码零 diff；读数与边界见
+  `docs/adversarial/24-mx-inv3-session-recovery.md` §7。
 ### Known issues
 
 - **Stage C 失败后打的 "RESTART is required" 在本轮已恢复的情况下仍然出现（日志误导，未修）**

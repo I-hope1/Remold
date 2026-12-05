@@ -79,3 +79,76 @@
 - **产品代码零改动**：本批只加载体与文档（`git diff --stat -- core/src plugin-mixin/src` 为空）。
 - **基线读数**：`bash tests/adversarial/mixin-capture/run.sh --strict` → **exit 1**（三行 RED、`capture-lifecycle` GREEN），
   这是本批开始时的真实状态，V1 当时没有跑过这一步。
+
+## 7. 第二批(b)：把拒绝面构造出来（拒绝面可达 + 同会话恢复 + 行为 Oracle）
+
+> 接在本文件 §6 之后，而不是新起 `25-`：同一战斗、同一载体、同一个被测属性，§3/§5 里"拒绝不可达"的结论正是本节要替换的，
+> 分成两个文件会让"哪一条读数被替代"变得难查。**上一轮的结论不予追认，本节逐条重测并标注是否变化。**
+
+### 7.1 拒绝面怎么构造的（走的是哪条判据）
+
+上一轮 `reject` 候选删掉 `tag()`，而调用 `tag()` 的是**探针自己**——探针类在载体的构建目录里，**不在宿主类根下**，
+所以读者扫描根本看不到它：`roots=1 post=1`（宇宙里只有批次类本身），布局门接受候选。**只有调用点、不在根下的读者，
+产品看不见**（这与风险 42 的"反射没有 Methodref"是同一类形状，只是这次的漏看原因是根的归属）。
+
+本轮的构造：新增夹具 `mxat.app.OutsideReader`（`invokevirtual Target.tag()`），**复制进行目录本身**（行目录就是根），
+并在被拒轮**之前**加载它。于是：
+
+| 读数（产物自己的行） | 值 |
+|:--|:--|
+| `[LAYOUT-READERS] coverage provable=…` | `provable=true walkComplete=true roots=1 removedClasses=1 unmappedWithRemovals=[] missingFromUniverse=[]` |
+| `[LAYOUT-READERS] coverage stage=completed …` | `roots=1 post=2 mapped=1 unmapped=0 scanned=2 batch=1 … targets=[mxat.app.Target]` |
+| 读者扫描 | `dangling=1, abstract-gaps=0, dispatch-shifts=0` |
+| 拒绝点名 | `(mxat.app.OutsideReader) still resolve to them` |
+| 判决 | `LAYOUT-REJECT`，`redefineDynamic=false`，被拒轮 redefinitions `1 -> 1` |
+
+- **走的是"有读者"那条判据，不是"不可证"那条**：`provable=true`、`walkComplete=true` 两行即为区分依据；
+  若走的是不可证路径，这两行会给出 `provable=false` 与具体集合差理由。
+- **可指认**：拒绝由产物自己的 `LAYOUT-REJECT` 与点名 `mxat.app.OutsideReader` 的消息给出，**没有用后续失败反推**。
+
+### 7.2 三组对照
+
+`bash tests/adversarial/mixin-capture/session-recovery.sh` → **exit 0**（`VERDICT PASS`，`groups.judged=0 groups.contradicted=0`）。
+
+| 组 | 读到的关键值 | 终局 |
+|:--|:--|:--|
+| 仅合法 | `trace.legal = v1 \| v1-tag \| enter;body;exit;handler@RETURN;`（捕获真的织入宿主） | **PASS** |
+| 仅拒绝 | `redefineDynamic=false`；`redefinitions 1 -> 1`；`trace.afterReject = v1 \| v1-tag \| …`（与上一版逐字相同） | **PASS** |
+| 拒绝后合法 | `recovery.redefineDynamic=true`；`trace.recovered = v3 \| v1-tag \| …`；`handler@` 计数 **1**；会话服务同一对象 | **PASS** |
+
+会话读数：`session.bootCount=1`（Mixin 只初始化一次）；被拒轮前后的服务 identity 相同（`5ffead27 -> 5ffead27`），
+环境 identity `62bd765@PREINIT` 全程不变。**一处需要如实说明**：服务 identity 在**第一次捕获**时会变一次
+（`221af3c0 -> 5ffead27`，`getService()` 在此时才真正解析），所以"同会话"的基线取自**捕获之后、被拒轮之前**，
+而不是行首——行首读数会把会话与它自己的构造过程相比，上一轮的这条断言在有拒绝面之后就是因为这个才红。
+
+### 7.3 行为 Oracle 三条实测值（不以捕获列表为 Oracle）
+
+| 断言 | 实测值 |
+|:--|:--|
+| 被拒变更**未生效** | `trace.afterReject = v1 \| v1-tag \| enter;body;exit;handler@RETURN;`，与 `trace.legal` 逐字相同；且 `redefinitions 1 -> 1`（连"改了再回滚"都没有发生） |
+| 后续合法变更**生效** | `trace.recovered = v3 \| v1-tag \| enter;body;exit;handler@RETURN;`（`v1 -> v3` 是宿主自己的返回值） |
+| **无重复执行** | `trace.recovered` 中 `handler@` 出现 **1** 次（同一轮每次调用只跑一次 handler，行为读数而非日志行数） |
+
+### 7.4 C1~C8 逐条对账
+
+| id | 契约 | 本轮结论 |
+|:--|:--|:--|
+| C1 | 被拒轮结束后队列为空 | **被证实**：`pending.after = []/{}` |
+| C2 | `BLOCKED(T)` 在拒绝轮置位、下一轮清除 | **仍未测**：缺"被拒轮当下 BLOCKED 已置位"的独立读数（产品侧没有暴露该状态的观测点，日志里只有拒绝结论），不做推断 |
+| C3 | 同候选签名不重新评估 | **被证实（等价面）**：`capture-lifecycle` 行同字节再次捕获 `redefinitions` 不变，随后换候选恰好 +1 |
+| C4 | 换成不同候选后同会话成功 redefine | **被证实**（上一轮已证实，本轮在有真实拒绝的前提下重测仍成立） |
+| C5 | 被拒轮零部分应用 | **被证实**：行为逐字相同 + `redefinitions 1 -> 1` |
+| C6 | 列表内容 = 受影响目标去重、按首次出现顺序 | **仍未测**：内部状态不作唯一 Oracle，本轮没有能替代它的独立行为读数（`pending.after` 只证"排空"，不证"顺序"） |
+| C7 | 捕获发生在 reload 成功之后 | **仍未测**：缺 reload 成功时刻与捕获时刻的独立观测点 |
+| C8 | 闸 4 无基线拒绝后要求重启 | **仍未测**：该闸未被触发（本轮的拒绝来自布局门） |
+
+### 7.5 剩余边界
+
+- **JBR 21.0.8 单一版本**；JBR 17/25、DCEVM、真机 Fabric/Forge 未跑，不推导为通过。
+- **三组是同一序列的三次断言**：载体每行都跑完整序列（捕获→拒绝→恢复），`session-recovery.sh` 分别断言其中一段。
+  想要"只拒绝、不恢复"的独立行，需要产品侧支持"只提交候选不回织"，本轮未做（会让拒绝面构造依赖产品改动）。
+- **C2/C6/C7/C8 仍未测**，原因见上表；**未用捕获列表内部状态顶替**这些 Oracle。
+- **产品代码零改动**：`git diff --stat -- core/src plugin-mixin/src` 为空（本轮只加夹具 + 载体 + 文档）。
+- **产物身份**：`stamp.git.sha=fdf21e18a9a2…`、`sources.fingerprint=5dc52f9a3262…`、`stamp.git.dirty=false`、
+  jar `sha256=687954a52b82f5c8…`、`via=javaagent`、`gate.verdict=FRESH`（AF-X01 build-stamp 门，非 mtime/哨兵）。
+- **未发现产品缺陷**：拒绝面确认可达且拒绝正确（零部分应用），恢复正确（无重复执行）；本轮没有红基线需要上报。

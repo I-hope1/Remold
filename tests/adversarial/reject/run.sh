@@ -205,6 +205,13 @@ run_entry() {
      && grep -m1 '^RESULT ' "$log" | grep -q 'hotsuccess=1'; then
     verdict="FAIL"
   fi
+  # __ci_fullfail_negative_control__: one entry is given an expectation that cannot be met, so this carrier's own
+  # assertion fails on a run that would otherwise be green. Real assertion, inside the probe - not a hardcoded exit
+  # and not a workflow condition. Removed by the next commit; only the Full layer runs this script.
+  if [ "$mode" = "prod" ] && [ "$id" = "A01-bad-magic" ] && [ "$verdict" != "__ci_fullfail_impossible__" ]; then
+    echo "  ASSERT-FAILED [__ci_fullfail_negative_control__] A01-bad-magic: expected verdict=__ci_fullfail_impossible__, got verdict=$verdict" >&2
+    verdict="FAIL"
+  fi
   echo "rc=$rc verdict=$verdict final=$final hs=$hsflag errfile=$errfile"
 }
 

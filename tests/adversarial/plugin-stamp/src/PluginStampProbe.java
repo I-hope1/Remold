@@ -37,13 +37,14 @@ public final class PluginStampProbe {
 		String mode = args.length > 0 ? args[0] : "--list";
 		switch (mode) {
 			case "--list" -> {
-				for (String m : List.of("judge", "stamp", "entries", "entrysha", "locate")) out("mode", m);
+				for (String m : List.of("judge", "judgePlugin", "stamp", "entries", "entrysha", "locate")) out("mode", m);
 			}
 			case "judge" -> judge(args[1], Path.of(args[2]));
 			case "stamp" -> stamp(Path.of(args[1]));
 			case "entries" -> entries(Path.of(args[1]));
 			case "entrysha" -> entrySha(Path.of(args[1]), args[2]);
 			case "locate" -> locate();
+			case "judgePlugin" -> judgePlugin();
 			default -> {
 				System.err.println("unknown mode " + mode);
 				System.exit(64);
@@ -62,6 +63,27 @@ public final class PluginStampProbe {
 		AgentFreshness.StampVerdict verdict;
 		try {
 			verdict = AgentFreshness.inspect(profile, product, workspace);
+		} catch (Throwable t) {
+			out("judge.verdict", "INCONCLUSIVE");
+			out("judge.reason", "the judgement threw: " + t);
+			return;
+		}
+		out("judge.verdict", verdict.verdict);
+		out("judge.reason", verdict.reason);
+		verdict.readings.forEach((key, value) -> out("judge.reading." + key, value));
+	}
+
+	/**
+	 * The production plugin judgement: locate the container the JVM really loaded the anchor from, then judge that
+	 * container. Used by the rows that need an origin the classpath cannot fake (conflict / unnameable source).
+	 */
+	private static void judgePlugin() {
+		Path workspace = AgentFreshness.detectWorkspaceRoot();
+		out("judge.profile", "plugin-mixin-via-origin");
+		out("judge.workspace", workspace);
+		AgentFreshness.StampVerdict verdict;
+		try {
+			verdict = AgentFreshness.judgePlugin(workspace);
 		} catch (Throwable t) {
 			out("judge.verdict", "INCONCLUSIVE");
 			out("judge.reason", "the judgement threw: " + t);

@@ -6,6 +6,9 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * The profile-aware judgement, exercised with synthetic stamps only.
@@ -136,6 +139,90 @@ public final class FreshnessProfileTest {
 			"a product that produced no verdict at all is an absence, not a pass");
 	}
 
+	// ------------------------------------------------------------------ origin resolution
+
+	@Test
+	void containerResolutionHandlesFileAndJarLocationsAndRefusesTheRest() throws Exception {
+		java.nio.file.Path jar = java.nio.file.Path.of("/tmp/example/plugin.jar");
+		assertEquals(jar, AgentFreshness.resolveContainer(jar.toUri()),
+			"a file: location must resolve to its own path, whether it names a jar or a directory");
+		assertEquals(jar, AgentFreshness.resolveContainer(
+			java.net.URI.create("jar:file:/tmp/example/plugin.jar!/remold/mixin/MixinHotSwap.class")),
+			"a jar: location must yield the container, not the entry: handing the whole URI to Path.of throws "
+				+ "FileSystemNotFoundException");
+		assertEquals(null, AgentFreshness.resolveContainer(java.net.URI.create("http://example/plugin.jar")),
+			"an unknown scheme must resolve to nothing rather than to a guess");
+		assertEquals(null, AgentFreshness.resolveContainer((java.net.URI) null),
+			"an absent location must resolve to nothing");
+		// A directory is a valid container too, and it is the caller - not this function - that decides which it is.
+		java.nio.file.Path dir = java.nio.file.Path.of("/tmp/example/classes");
+		assertEquals(dir, AgentFreshness.resolveContainer(dir.toUri()),
+			"a file: location naming a directory must come back unchanged so the caller can treat it as a product");
+	}
+
+	// ------------------------------------------------------------------ carrier registry
+
+	@Test
+	void anUnknownCarrierFailsWithTheKnownListInsteadOfGuessing() {
+		IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+			() -> AgentFreshness.requiredProducts("no-such-carrier"),
+			"an unlisted carrier must fail: defaulting to 'agent only' would drop the plugin, defaulting to 'both' "
+				+ "would make carriers red on machines without one");
+		assertTrue(failure.getMessage().contains("mixin-capture"),
+			"the error must list the known carriers so the caller can fix the id; got: " + failure.getMessage());
+		assertTrue(failure.getMessage().contains("agent-freshness"),
+			"the error must list every known carrier, not a sample; got: " + failure.getMessage());
+		assertEquals(2, AgentFreshness.requiredProducts("mixin-capture").length,
+			"mixin-capture exercises the plugin, so it needs both products");
+		assertEquals(1, AgentFreshness.requiredProducts("agent-freshness").length,
+			"agent-freshness never loads the plugin, so it must need the agent alone");
+	}
+
+	@Test
+	void aCarrierThatNeedsOnlyTheAgentNeverConsultsThePluginLocator(@org.junit.jupiter.api.io.TempDir
+	                                                               java.nio.file.Path workspace)
+		throws Exception {
+		java.nio.file.Path agentProduct = syntheticProduct(workspace, "agent", AGENT_CLASSES, false, false);
+		boolean[] pluginAsked = { false };
+		AgentFreshness.StampVerdict verdict = AgentFreshness.checkRequiredProducts("agent-freshness", workspace,
+			() -> new AgentFreshness.Located(agentProduct, "test"),
+			() -> {
+				pluginAsked[0] = true;
+				throw new IllegalStateException("the plugin locator must not be consulted for this carrier");
+			});
+		assertFalse(pluginAsked[0],
+			"an agent-only carrier asked the plugin locator: that would make it red on machines without a plugin");
+		assertEquals(AgentFreshness.Verdict.FRESH, verdict.verdict,
+			"with a matching agent product the carrier must pass on its own: got " + verdict.verdict + " ("
+				+ verdict.reason + ")");
+	}
+
+	@Test
+	void aDualProductCarrierMergesBothProductsAndNeverLetsAFreshAgentExcuseThePlugin(
+		@org.junit.jupiter.api.io.TempDir java.nio.file.Path workspace) throws Exception {
+		java.nio.file.Path agentProduct = syntheticProduct(workspace, "agent", AGENT_CLASSES, false, false);
+
+		// The plugin could not be located at all: the agent is fresh, the merged answer still must not be.
+		AgentFreshness.StampVerdict missingPlugin = AgentFreshness.checkRequiredProducts("mixin-capture", workspace,
+			() -> new AgentFreshness.Located(agentProduct, "test"), () -> new AgentFreshness.Located(null, "none"));
+		assertEquals(AgentFreshness.Verdict.INCONCLUSIVE, missingPlugin.verdict,
+			"a fresh agent plus an unlocatable plugin must stay INCONCLUSIVE: got " + missingPlugin.verdict + " ("
+				+ missingPlugin.reason + ")");
+		assertTrue(missingPlugin.readings.containsKey("plugin-mixin.product"),
+			"both products must appear in the readings, otherwise the plugin was skipped: "
+				+ new java.util.TreeSet<>(missingPlugin.readings.keySet()));
+
+		// The plugin is present but stale: a definite finding outranks the healthy agent.
+		java.nio.file.Path stalePlugin = syntheticProduct(workspace, "plugin-mixin",
+			new String[] { "remold/mixin/MixinHotSwap.class" }, false, true);
+		AgentFreshness.StampVerdict staleAnswer = AgentFreshness.checkRequiredProducts("mixin-capture", workspace,
+			() -> new AgentFreshness.Located(agentProduct, "test"),
+			() -> new AgentFreshness.Located(stalePlugin, "test"));
+		assertEquals(AgentFreshness.Verdict.STALE, staleAnswer.verdict,
+			"a stale plugin must make the carrier stale even though the agent is fresh: got " + staleAnswer.verdict
+				+ " (" + staleAnswer.reason + ")");
+	}
+
 	// ------------------------------------------------------------------ helpers
 
 	/** Synthetic stamp text; {@code extra} lines go after the schema line. */
@@ -161,6 +248,44 @@ public final class FreshnessProfileTest {
 		buildOutput.put(ANCHOR, PRODUCT_BYTES);
 		return AgentFreshness.judgeStamp(AgentFreshness.PLUGIN_MIXIN_PROFILE, stampText, true, productClasses,
 			buildOutput, FINGERPRINT, manifest, entries);
+	}
+
+	private static final String[] AGENT_CLASSES = { "remold/RemoldAgent.class", "remold/ref/InitFix.class" };
+
+	/**
+	 * A directory-form product plus the matching build output, so the judge can reach FRESH without any real artefact.
+	 *
+	 * @param distortProduct write different bytes into the product than the stamp declares (a replaced product)
+	 */
+	private static java.nio.file.Path syntheticProduct(java.nio.file.Path workspace, String productId,
+	                                                  String[] classes, boolean unusedFlag, boolean distortProduct)
+		throws java.io.IOException {
+		java.nio.file.Path product = java.nio.file.Files.createDirectories(workspace.resolve("product-" + productId
+			+ "-" + classes.length));
+		StringBuilder stamp = new StringBuilder();
+		stamp.append("stamp.schema=1\n");
+		stamp.append("stamp.form=dir\n");
+		stamp.append("stamp.product.id=").append(productId).append('\n');
+		stamp.append("stamp.classes.count=").append(classes.length).append('\n');
+		for (String resource : classes) {
+			byte[] declared = ("declared-bytes-of-" + resource).getBytes(StandardCharsets.UTF_8);
+			byte[] written = distortProduct ? ("replaced-bytes-of-" + resource).getBytes(StandardCharsets.UTF_8) : declared;
+			stamp.append("stamp.class.").append(resource).append(".pre=").append(sha256(declared)).append('\n');
+			java.nio.file.Path file = product.resolve(resource);
+			java.nio.file.Files.createDirectories(file.getParent());
+			java.nio.file.Files.write(file, written);
+			java.nio.file.Path built = workspace.resolve("core/build/classes/java/main").resolve(resource);
+			java.nio.file.Files.createDirectories(built.getParent());
+			java.nio.file.Files.write(built, declared);
+		}
+		java.nio.file.Files.createDirectories(workspace.resolve("api/src"));
+		java.nio.file.Files.createDirectories(workspace.resolve("core/src"));
+		java.nio.file.Files.createDirectories(workspace.resolve("plugin-mixin/src"));
+		stamp.append("stamp.sources.fingerprint=").append(AgentFreshness.sourceFingerprint(workspace)).append('\n');
+		java.nio.file.Path stampFile = product.resolve(AgentFreshness.STAMP_ENTRY);
+		java.nio.file.Files.createDirectories(stampFile.getParent());
+		java.nio.file.Files.write(stampFile, stamp.toString().getBytes(StandardCharsets.UTF_8));
+		return product;
 	}
 
 	private static String sha256(byte[] bytes) {

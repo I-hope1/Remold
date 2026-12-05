@@ -1,8 +1,13 @@
 package remold;
 
+import java.io.IOException;
 import java.lang.instrument.ClassFileTransformer;
+import java.nio.file.FileVisitResult;
+import java.nio.file.FileVisitor;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.ProtectionDomain;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -70,6 +75,9 @@ final class RemovedMemberScanner {
 
 	/** 读者扫描的类数上限，防止异常路径下把整个磁盘拖进来。 */
 	private static final int MAX_READER_SCAN_CLASSES = 20_000;
+
+	/** 一次枚举最多记多少条失败明细：读数要能定位，但不允许一条坏树把日志刷爆。 */
+	private static final int MAX_WALK_FAILURES = 8;
 
 	/**
 	 * 扫描"批次外读者"：本批被删的实例字段，在批次落地之后还有谁解析得到它
@@ -186,35 +194,29 @@ final class RemovedMemberScanner {
 			emitCoverage("abort-uncached", newBatchBytes, classToPath, roots, post, null);
 			return Map.of();
 		}
-		for (Path root : roots) collectClassFiles(root, post);
+		ClassFileWalk walk = new ClassFileWalk();
+		for (Path root : roots) collectClassFiles(root, post, walk);
 		emitCoverage("post-built", newBatchBytes, classToPath, roots, post, null);
 
 		// ---- 2b. 覆盖是否**可证完整** ----
-		// 三个理由互相独立，但结论一致：不能把"没看全"当成"没有读者"。
+		// 四个理由互相独立，但结论一致：不能把"没看全"当成"没有读者"。
 		//   (a) 根集为空：批次外读者一个都枚举不到，宇宙里只剩批次类自己；
 		//   (b) 带被删成员的批次类没有磁盘落点：读者的输出根未知，那条根下的读者看不到；
-		//   (c) 带被删成员的批次类没能进 post：它连自己的新字节都没参与判定。
-		// 全部是**集合差**，不看数量——数量相等不代表集合身份（重复 / 遗漏 / 额外 / 同数异集都算不出来）。
+		//   (c) 带被删成员的批次类没能进 post：它连自己的新字节都没参与判定；
+		//   (d) 根枚举没走完：那条子树下的读者从未进入宇宙，而"少了一棵子树"与"这棵树本来就没有读者"
+		//       在结果集上完全同形，只有"是否走完了 walk"这个布尔能分开它们。
+		// 前三条是**集合差**，不看数量——数量相等不代表集合身份（重复 / 遗漏 / 额外 / 同数异集都算不出来）。
 		Set<String> postDotted = new LinkedHashSet<>();
 		for (String internal : post.keySet()) postDotted.add(Names.external(internal));
 		Set<String> missingFromUniverse = new LinkedHashSet<>(removedByClass.keySet());
 		missingFromUniverse.removeAll(postDotted);
 		Set<String> unmappedWithRemovals = new LinkedHashSet<>(removedByClass.keySet());
 		if (classToPath != null) unmappedWithRemovals.removeIf(c -> classToPath.get(c) != null);
-		String why = null;
-		if (inst == null) {
-			why = "instrumentation is not installed, so the loaded classes that may carry readers cannot be enumerated";
-		} else if (roots.isEmpty()) {
-			why = "no project class root was derived, so out-of-batch readers could not be enumerated";
-		} else if (!unmappedWithRemovals.isEmpty()) {
-			why = "batch classes with removed members have no file on disk (" + unmappedWithRemovals
-				+ "), so the roots their readers live in are unknown";
-		} else if (!missingFromUniverse.isEmpty()) {
-			why = "batch classes with removed members are missing from the reader universe ("
-				+ missingFromUniverse + ")";
-		}
+		String why = coverageReason(inst == null, roots, unmappedWithRemovals, missingFromUniverse, walk);
 		boolean coverageProvable = why == null;
-		info("[LAYOUT-READERS] coverage provable=" + coverageProvable + " roots=" + roots.size()
+		info("[LAYOUT-READERS] coverage provable=" + coverageProvable + " walkComplete=" + walk.complete()
+		     + (walk.complete() ? "" : " walkAborted=" + walk.aborted() + " walkFailures=[" + walk.summary() + "]")
+		     + " roots=" + roots.size()
 		     + " removedClasses=" + removedByClass.size() + " unmappedWithRemovals=" + unmappedWithRemovals
 		     + " missingFromUniverse=" + missingFromUniverse
 		     + (coverageProvable ? "" : " reason=" + why));
@@ -509,33 +511,158 @@ final class RemovedMemberScanner {
 		return false;
 	}
 
-	/** 把构建输出里的 class 补进读者集合（只补尚未收录的：内存字节优先）。 */
-	private static void collectClassFiles(Path root, Map<String, byte[]> into) {
-		if (!Files.isDirectory(root)) return;
-		try (var walk = Files.walk(root)) {
-			for (Path p : walk.filter(Files::isRegularFile).collect(Collectors.toUnmodifiableList())) {
+	/**
+	 * 一次根枚举的完整性记账。
+	 *
+	 * <p>三类失败源的可恢复性完全不同，读数必须能区分，否则"没扫到"与"扫了但没有"仍然是同一个病换名字：</p>
+	 * <ul>
+	 *   <li>{@code walk-aborted}：遍历中途抛出，<b>已枚举的部分是残缺的</b>，而且与"枚举完了但为空"在结果集上
+	 *       同形——只有这里这个布尔能分开它们；</li>
+	 *   <li>{@code subtree-unreadable}：某个子树无法枚举（权限 / IO），通常持续存在，重试没有意义；</li>
+	 *   <li>{@code file-unreadable}：单个类文件读不出来，下一轮可能恢复，所以必须记下是哪个文件。</li>
+	 * </ul>
+	 * 三者都让 {@link #complete()} 为假（处置一致：覆盖不可证），理由文本各自独立。类文件数量上限
+	 * （{@link #MAX_READER_SCAN_CLASSES}）同样意味着"没看完"，按同一口径记账。
+	 */
+	static final class ClassFileWalk {
+		private final List<String> failures = new ArrayList<>();
+		private boolean aborted;
+		private boolean capped;
+
+		/** 整棵树的每个目录都枚举到了、每个类文件都读到了，才算走完。 */
+		boolean complete() {
+			return failures.isEmpty();
+		}
+
+		/** 遍历是否被中途抛出打断（与"走完了但少了一棵子树"分开记，两者的读法不同）。 */
+		boolean aborted() {
+			return aborted;
+		}
+
+		/** 到达类文件数量上限而提前停止枚举。 */
+		boolean capped() {
+			return capped;
+		}
+
+		void subtreeUnreadable(Path path, String detail) {
+			record("subtree-unreadable", path, detail);
+		}
+
+		void fileUnreadable(Path path, String detail) {
+			record("file-unreadable", path, detail);
+		}
+
+		void walkAborted(Path path, Throwable t) {
+			aborted = true;
+			record("walk-aborted", path, String.valueOf(t));
+		}
+
+		void classCapReached(Path path) {
+			capped = true;
+			record("class-cap", path, "more than " + MAX_READER_SCAN_CLASSES + " class files");
+		}
+
+		private void record(String kind, Path path, String detail) {
+			if (failures.size() < MAX_WALK_FAILURES) {
+				failures.add("kind=" + kind + " path=" + path + " detail=" + detail);
+				// 拒绝路径必须可见：只调受 DEBUG 门控的 log(...) 等于把原因藏起来。
+				warn("[LAYOUT-READERS] reader walk incomplete: kind=" + kind + " path=" + path
+				     + " detail=" + detail);
+			} else if (failures.size() == MAX_WALK_FAILURES) {
+				failures.add("more failures not listed");
+			}
+		}
+
+		/** 失败明细（去重前按发现顺序，已按 {@link #MAX_WALK_FAILURES} 截断）。 */
+		String summary() {
+			return String.join("; ", failures);
+		}
+	}
+
+	/**
+	 * 把构建输出里的 class 补进读者集合（只补尚未收录的：内存字节优先），并把枚举的完整性记进 {@code walk}。
+	 *
+	 * <p>枚举的每一处失败都要登记：静默跳过一棵读不了的子树，等于把"没看完"当成"没有读者"
+	 * （见 {@link ClassFileWalk}）。失败登记之后仍继续访问兄弟节点——一处坏树不应该掩盖别处的读数。</p>
+	 */
+	static void collectClassFiles(Path root, Map<String, byte[]> into, ClassFileWalk walk) {
+		if (!Files.isDirectory(root)) {
+			walk.subtreeUnreadable(root, "root is not a directory");
+			return;
+		}
+		FileVisitor<Path> visitor = new SimpleFileVisitor<>() {
+			@Override
+			public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
 				if (into.size() > MAX_READER_SCAN_CLASSES) {
-					warn("[LAYOUT-READERS] class file cap (" + MAX_READER_SCAN_CLASSES
-					     + ") reached under " + root + "; reader scan may be incomplete.");
-					return;
+					walk.classCapReached(root);
+					return FileVisitResult.TERMINATE;
 				}
-				if (!p.toString().endsWith(".class")) continue;
+				return FileVisitResult.CONTINUE;
+			}
+
+			@Override
+			public FileVisitResult visitFile(Path p, BasicFileAttributes attrs) {
+				if (!p.toString().endsWith(".class")) return FileVisitResult.CONTINUE;
 				Path rel = root.relativize(p);
 				String internal = rel.toString().replace('\\', '/');
 				internal = internal.substring(0, internal.length() - ".class".length());
 				// Mixin 等模板类不是可加载类，不能进入读者集合；
 				// 否则它自己的字段引用可能被误算成"批次外读者"。
-				if (RemoldAgent.isNonLoadableClass(internal.replace('/', '.'))) continue;
-				if (into.containsKey(internal)) continue;
+				if (RemoldAgent.isNonLoadableClass(internal.replace('/', '.'))) return FileVisitResult.CONTINUE;
+				if (into.containsKey(internal)) return FileVisitResult.CONTINUE;
 				try {
 					into.put(internal, Files.readAllBytes(p));
-				} catch (Throwable ignored) {
-					// 单个文件读失败不影响整体；缺失的类会在解析期表现为 UNKNOWN 并被判为不完整。
+				} catch (Throwable t) {
+					// 不能当成"这个类不存在"：它可能正是读者。相对路径要留下，下一轮才知道该重试什么。
+					walk.fileUnreadable(rel, String.valueOf(t));
 				}
+				return FileVisitResult.CONTINUE;
 			}
+
+			@Override
+			public FileVisitResult visitFileFailed(Path p, IOException exc) {
+				// 目录与文件分开记：目录读不了通常持续存在（要重启或降级），单文件读不了可能是暂时的。
+				if (Files.isDirectory(p)) walk.subtreeUnreadable(p, String.valueOf(exc));
+				else if (p.toString().endsWith(".class")) walk.fileUnreadable(p, String.valueOf(exc));
+				return FileVisitResult.CONTINUE;
+			}
+		};
+		try {
+			Files.walkFileTree(root, visitor);
 		} catch (Throwable t) {
-			warn("[LAYOUT-READERS] cannot walk " + root + ": " + t);
+			// 遍历被抛出打断：已枚举的部分残缺，且没有任何结果集特征能说明这一点。
+			walk.walkAborted(root, t);
 		}
+	}
+
+	/**
+	 * 覆盖不可证的理由；{@code null} 表示可证。
+	 *
+	 * <p>五处互相独立，顺序即优先级：前三处的读数比"walk 没走完"更具体（根集为空 / 没有磁盘落点 / 类不在宇宙里），
+	 * 不能被它掩盖；枚举未完成排在最后，但它同样意味着"没看全"。</p>
+	 */
+	static String coverageReason(boolean missingInstrumentation, Set<Path> roots,
+	                             Set<String> unmappedWithRemovals, Set<String> missingFromUniverse,
+	                             ClassFileWalk walk) {
+		if (missingInstrumentation) {
+			return "instrumentation is not installed, so the loaded classes that may carry readers cannot be enumerated";
+		}
+		if (roots.isEmpty()) {
+			return "no project class root was derived, so out-of-batch readers could not be enumerated";
+		}
+		if (!unmappedWithRemovals.isEmpty()) {
+			return "batch classes with removed members have no file on disk (" + unmappedWithRemovals
+				+ "), so the roots their readers live in are unknown";
+		}
+		if (!missingFromUniverse.isEmpty()) {
+			return "batch classes with removed members are missing from the reader universe ("
+				+ missingFromUniverse + ")";
+		}
+		if (!walk.complete()) {
+			return "the class file walk over the project roots did not complete (" + walk.summary()
+				+ "), so readers under those roots were not all enumerated";
+		}
+		return null;
 	}
 
 	/**

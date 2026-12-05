@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+- **Fixed**：读者扫描宣布"没有读者"时，**类文件枚举可能根本没走完**。`RemovedMemberScanner.collectClassFiles` 用
+  `Files.walk` 灌读者宇宙，外层 `catch` 与单文件 `readAllBytes` 的 `catch` 都只留一行警告、不参与可证性判据：
+  把类根下一个子目录置成不可枚举后，整棵子树被静默丢掉（`post` 只剩批次类），`coverage provable` 仍为 `true`、
+  读者为空，于是 `WAIVE_NO_READERS` **放行**——"没看完就宣布没读者"，与风险 42 同源，只是发生在文件系统枚举层。
+  改为 `Files.walkFileTree` 并把完整性记进 `ClassFileWalk`：三类失败源各自留读数
+  （`kind=subtree-unreadable path=…` / `kind=walk-aborted` / `kind=file-unreadable path=<相对路径>`，类文件数上限同口径），
+  `walkComplete` 作为**显式布尔**（不靠"结果集为空"推断——中断的遍历与"枚举完但为空"在结果集上同形），
+  可证性判据加第四条理由 `the class file walk over the project roots did not complete (…)` 并排在既有三条之后
+  （不掩盖更具体的读数），成立即 `coverageProvable=false` → `NOT_SCANNED` → 走 `LayoutDecisionEngine` 既有的
+  "`REMOVED_FIELD`/删过方法 && `!scan.scanned()`"拒绝分支，调用方不新增分支。`[LAYOUT-READERS] coverage` 行新增
+  `walkComplete=`/`walkAborted=`/`walkFailures=[…]`，每条失败另发 `warn`。回归
+  `tests/src/remold/R43EnumCoverageFailClosedTest.java`（4 用例：不可枚举子树→`NOT_SCANNED`+`REJECT`；三类失败各自可辨；
+  五条不可证理由互不掩盖；**可证覆盖 + 无读者仍 `WAIVE_NO_READERS`**），修复前真红
+  （`expected: <false> but was: <true>`）。真机 `real-jbr.sh` 场景⑤ 由 `WAIVE_NO_READERS` 翻成 `REJECT`
+  （`walkComplete=false` + `kind=subtree-unreadable`），其余六行逐列不变；三处变异（删第四条理由 / 吞单文件失败 /
+  吞 walk 中断）全部 KILLED。读数与残余面见 `docs/adversarial/22-r43-enum-coverage.md`，状态见 `docs/status.md` 风险 43。
 - **Fixed（测试基础设施，取代下面那条"规范文本"收口）**：新鲜度门改判**产物自带的 build-stamp**——`core/build.gradle`
   在 agent jar 与 `core/build/classes/java/main` 里各写一份 `META-INF/remold-build-stamp`（git `sha`/`dirty`、
   `built.at`、`api/src`+`core/src` 全部文件的源码指纹、参与类 `RemoldAgent`/`InitFix` 的 `pre`（构建输出字节）与

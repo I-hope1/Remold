@@ -100,3 +100,4 @@
 | [`BATTLE-20261205074251-b1ac-ANALYSIS.md`](BATTLE-20261205074251-b1ac-ANALYSIS.md) | 战报 · 战役 battle-20261205074251-b1ac（MX-INV-3-R2 收尾：M3 定档 + 重复追加两栏 + C1–C8 矩阵 + dir stamp 修复） | `battle_audit` **PASS** · 已结案 · 证据 7 条 |
 | [`BATTLE-20261205082416-eb8e-ANALYSIS.md`](BATTLE-20261205082416-eb8e-ANALYSIS.md) | 战报 · 战役 battle-20261205082416-eb8e（RISK-41：真平台起得来、装载路径未跨过去；如实 INCONCLUSIVE） | `battle_audit` **PASS** · 已结案 · 证据 13 条（作废 1） |
 | [`BATTLE-20261205101813-f32b-ANALYSIS.md`](BATTLE-20261205101813-f32b-ANALYSIS.md) | 战报 · 战役 battle-20261205101813-f32b（RISK-41C：getClassBytes 回退假设被否证；链已进、handler 未见；INCONCLUSIVE） | `battle_audit` **PASS** · 已结案 · 证据 4 条 |
+| [`BATTLE-20261205103752-2137-ANALYSIS.md`](BATTLE-20261205103752-2137-ANALYSIS.md) | 战报 · 战役 battle-20261205103752-2137（RISK-41D：逐阶段字节归因 → VERDICT ATTRIBUTED: A，变化落在 Mixin stage 内部） | `battle_audit` **PASS** · 已结案 · 证据 10 条 |

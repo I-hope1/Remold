@@ -84,6 +84,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **MX-INV-3 同会话「拒绝 → 恢复」驱动**：新增 `tests/adversarial/mixin-capture/session-recovery.sh`，
+  三组对照（仅合法 / 仅拒绝 / 拒绝后合法）逐行跑在同一进程内，读数带 pid、`MixinService`/`MixinEnvironment`
+  identity hash 与 `session.bootCount`，判定全部落在**运行时行为**（宿主返回值与 handler 标记）上，捕获列表
+  内部状态不作唯一 Oracle。本次实测：合法组与恢复组通过（恢复后 handler 恰好执行一次），
+  **拒绝组判不了**——本环境的生产拒绝路径不可达（布局门接受候选，`redefineDynamic=true`），
+  因此整体 exit 3（INCONCLUSIVE），不报通过。行号复核与逐条契约对账见
+  `docs/adversarial/24-mx-inv3-session-recovery.md`。
+
+### Added
+
 - **MX-INV-3 载体：同会话捕获列表与恢复能力**：`tests/adversarial/mixin-capture` 在**同一 JVM、同一 Mixin 会话**里
   驱动生产链（真 agent + `MixinHotswapPlugin.onAgentInit` 注册生产重织入桥 + `MixinHotSwap.handleIfMixin` 捕获入口 +
   `redefineDynamic`），Oracle 是宿主自己写的 trace，捕获列表只作辅助证据。实测：同一份字节不再重复 redefine、

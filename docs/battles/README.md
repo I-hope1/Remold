@@ -89,3 +89,6 @@
 | [`BATTLE-20261129154453-fa8d-ANALYSIS.md`](BATTLE-20261129154453-fa8d-ANALYSIS.md) | 战报 · 战役 battle-20261129154453-fa8d（第三波：预测副本/loader 滞留修复 + 扫描层静默拒绝收口 + 元数据漂移检测下沉 + T12 运行时矩阵） | `battle_audit` **PASS** · 已结案 · 证据 53 条 · 变异 7 击杀 |
 | [`BATTLE-20261129143301-13fa-ANALYSIS.md`](BATTLE-20261129143301-13fa-ANALYSIS.md) | 战报 · 战役 battle-20261129143301-13fa（第二波：0xCB 门禁修复 + 阶段 B 失败可观测性 + T03 并发 + T11 soak） | 阶段 integrating · `battle_audit` **PASS** · `battle_seal` 已结案 · 证据 19 条 · 变异 2 击杀 · 7 挂账 |
 | [`BATTLE-v0.2.5-RELEASE.md`](BATTLE-v0.2.5-RELEASE.md) | 收口战报 · v0.2.5 封板（R1 + R2） | 阶段：**v0.2.5 稳健发版封板**（不改核心业务算法） |
+| [`BATTLE-20261205044616-3e4d-ANALYSIS.md`](BATTLE-20261205044616-3e4d-ANALYSIS.md) | 战报 · 战役 battle-20261205044616-3e4d（PLUGIN-X01 方案评审：插件产物身份验证链设计） | `battle_audit` **PASS** · 已结案 · 证据 5 条 |
+| [`BATTLE-20261205050210-abe2-ANALYSIS.md`](BATTLE-20261205050210-abe2-ANALYSIS.md) | 战报 · 战役 battle-20261205050210-abe2（PLUGIN-X01-R1：A1 归档生成 / A4 产物清点 / A5+A3 加载来源 / A6 向后兼容） | `battle_audit` **PASS** · 已结案 · 证据 20 条 |
+| [`BATTLE-20261205051049-5fc3-ANALYSIS.md`](BATTLE-20261205051049-5fc3-ANALYSIS.md) | 战报 · 战役 battle-20261205051049-5fc3（PLUGIN-X01-R2：设计修订，归档方案 B / 24 类 + entries digest / loader 语义 / 三种入口） | `battle_audit` **PASS** · 已结案 · 证据 5 条 |

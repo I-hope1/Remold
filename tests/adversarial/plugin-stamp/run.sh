@@ -168,10 +168,14 @@ printf '%-6s %-9s %-16s %-16s %s\n' "row2" "$declared" "$observed" "form=$dir_fo
 # ---------------------------------------------------------------- row 3: sources newer than the product
 rows=$((rows+1))
 fp_before="$(field "$jar_stamp" sources.fingerprint)"
-printf '\n// i4 row3: a comment that changes no bytecode but does change the sources\n' \
-	>> "$ROOT/plugin-mixin/src/remold/mixin/MixinHotSwap.java"
+ROW3_SRC="$ROOT/plugin-mixin/src/remold/mixin/MixinHotSwap.java"
+row3_mtime="$(stat -c %y "$ROW3_SRC")"
+printf '\n// i4 row3: a comment that changes no bytecode but does change the sources\n' >> "$ROW3_SRC"
 probe judge plugin "$PLUGIN_JAR" > "$OUT/logs/r3.log" 2>&1
 git -C "$ROOT" checkout -- plugin-mixin/src/remold/mixin/MixinHotSwap.java
+# Restore the mtime as well: the sibling carriers compare source mtimes against compiled classes, and a source that
+# is newer than its class makes them refuse the round for a reason this carrier caused.
+touch -d "$row3_mtime" "$ROW3_SRC"
 declared="STALE"; observed="$(obs "$OUT/logs/r3.log" judge.verdict)"; reason="$(obs "$OUT/logs/r3.log" judge.reason)"
 fp_after="$(field "$jar_stamp" sources.fingerprint)"
 if [ "$observed" = "$declared" ] && [[ "$reason" == *sources* ]] && [ "$fp_before" = "$fp_after" ]; then

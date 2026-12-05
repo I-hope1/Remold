@@ -250,6 +250,43 @@ public final class AgentFreshness {
 		}
 	}
 
+	/** The class whose resource URL names the plugin product. */
+	public static final String PLUGIN_ANCHOR = "remold/mixin/MixinHotSwap.class";
+
+	/**
+	 * The container a class resource lives in.
+	 *
+	 * <p>{@link #resolveContainer(java.net.URI)} answers this for {@code jar:} URLs, but a class loaded from a
+	 * <em>directory</em> has a plain {@code file:} resource URL that names the class file itself. Feeding that to the
+	 * generic resolver yields the class file, which then never equals the {@code CodeSource} directory and makes every
+	 * directory-form plugin look "ambiguous". So the entry suffix is stripped here: the container is the directory that
+	 * holds the first path segment of the entry.</p>
+	 */
+	public static Path resolveResourceContainer(java.net.URL resource, String entry) {
+		if (resource == null) return null;
+		try {
+			if ("jar".equals(resource.getProtocol())) return resolveContainer(resource.toURI());
+			if (!"file".equals(resource.getProtocol())) return resolveContainer(resource.toURI());
+			Path path = Path.of(resource.toURI());
+			Path candidate = path;
+			// Walk the parents from the file outwards, so the segments are consumed last-first.
+			List<String> segments = new ArrayList<>(java.util.Arrays.asList(entry.split("/")));
+			Collections.reverse(segments);
+			for (String segment : segments) {
+				if (candidate == null || candidate.getFileName() == null
+					|| !candidate.getFileName().toString().equals(segment)) {
+					candidate = null;
+					break;
+				}
+				candidate = candidate.getParent();
+			}
+			if (candidate != null) return candidate;
+			return resolveContainer(resource.toURI());
+		} catch (Throwable ignored) {
+			return null;
+		}
+	}
+
 	/**
 	 * Locate the plugin product from the class the carrier actually uses.
 	 *
@@ -280,8 +317,8 @@ public final class AgentFreshness {
 		}
 		Path fromResource = null;
 		try {
-			java.net.URL resource = anchor.getResource("/remold/mixin/MixinHotSwap.class");
-			fromResource = resolveContainer(resource);
+			java.net.URL resource = anchor.getResource("/" + PLUGIN_ANCHOR);
+			fromResource = resolveResourceContainer(resource, PLUGIN_ANCHOR);
 		} catch (Throwable ignored) {
 			fromResource = null;
 		}

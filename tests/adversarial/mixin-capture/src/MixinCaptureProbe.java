@@ -45,6 +45,8 @@ public final class MixinCaptureProbe {
 	/** How many times this JVM booted the Mixin session; the same-session claim is only honest if this stays 1. */
 	static int BOOT_COUNT;
 
+	/** The id {@link AgentFreshness#REQUIRED_PRODUCTS} knows this carrier by. */
+	static final String CARRIER_ID = "mixin-capture";
 	static final String TARGET = "mxat.app.Target";
 	static final String MIXIN = "mxat.mixin.TargetMixin";
 	static final String CONFIG = "mxat.mixins.json";
@@ -114,7 +116,12 @@ public final class MixinCaptureProbe {
 	 * itself (its {@code META-INF/remold-build-stamp}) - never by a source directory or an expected build path.
 	 *
 	 * <p>The judgement is {@link AgentFreshness}, the same library the AF-X01 carrier uses; this carrier only reuses it.
-	 * Three states, and only the first one may produce a row verdict:</p>
+	 * This carrier drives the Mixin plugin, so it must judge <b>both</b> products it loads - the agent and the
+	 * plugin - and {@code REQUIRED_PRODUCTS} says so ({@code mixin-capture -> agent,plugin-mixin}). A missing plugin
+	 * therefore makes this carrier INCONCLUSIVE rather than green: the rows below exercise the plugin's bytes, and
+	 * bytes nobody can name are not evidence.</p>
+	 *
+	 * <p>Three states, and only the first one may produce a row verdict:</p>
 	 * <ul>
 	 *   <li>{@code FRESH} - the loaded product names itself and its stamp agrees with this workspace;</li>
 	 *   <li>{@code STALE} - the stamp disagrees: the product is not the output of these sources;</li>
@@ -124,26 +131,33 @@ public final class MixinCaptureProbe {
 	 * @return 0 fresh, 2 otherwise. There is deliberately no 1: a judgement about the artefacts is never a row verdict.
 	 */
 	static int gate() {
+		Path workspace = AgentFreshness.detectWorkspaceRoot();
 		AgentFreshness.Located located = AgentFreshness.locateProduct();
-		out("gate.via", located.via);
+		AgentFreshness.Resolution plugin = AgentFreshness.resolvePluginOrigin();
+		out("gate.carrier", CARRIER_ID);
+		out("gate.required", String.join(",", AgentFreshness.requiredProducts(CARRIER_ID)));
+		out("gate.via", located.via + "/" + plugin.via);
 		out("gate.product", located.product == null ? "unknown" : located.product.toString());
-		if (located.product == null) {
-			out("gate.verdict", "INCONCLUSIVE");
-			out("gate.reason", "no single loaded product could be located (via=" + located.via + ")");
-			return 2;
-		}
+		out("gate.plugin.origin", plugin.origin == null ? "unknown" : plugin.origin.toString());
 		AgentFreshness.StampVerdict verdict;
 		try {
-			verdict = AgentFreshness.inspect(located.product, AgentFreshness.detectWorkspaceRoot());
+			verdict = AgentFreshness.checkRequiredProducts(CARRIER_ID, workspace);
 		} catch (Throwable t) {
 			out("gate.verdict", "INCONCLUSIVE");
-			out("gate.reason", "the stamp could not be read: " + describe(t));
+			out("gate.reason", "the products could not be judged: " + describe(t));
 			return 2;
 		}
 		out("gate.verdict", verdict.verdict);
 		out("gate.reason", verdict.reason);
 		if (verdict.readings != null) {
 			verdict.readings.forEach((k, v) -> out("gate.reading." + k, v));
+		}
+		// Which entry of the plugin product this JVM really read: a fact about the container, printed next to the
+		// verdict rather than folded into it.
+		if (plugin.origin != null) {
+			AgentFreshness.StampVerdict pluginOnly = AgentFreshness.judgePlugin(workspace);
+			out("gate.plugin.artifact.class.entry.sha256",
+				pluginOnly.readings.getOrDefault("artifact.class.entry.sha256", "absent"));
 		}
 		return verdict.verdict.isFresh() ? 0 : 2;
 	}

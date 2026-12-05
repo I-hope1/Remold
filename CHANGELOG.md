@@ -84,6 +84,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **MX-INV-3 变异批**：`session-recovery.sh` 的恢复轮从"发生过一次 redefine"改成"**恰好一次**"，
+  被拒轮同时断言"JVM 未被触碰"，探针新增 `pid` 读数使"同一会话"可核。七类针对性变异实测结果：
+  flush 不排空 KILLED（`capture-lifecycle` 行）/ 恢复轮重复捕获 KILLED / 陈旧状态永不失效 SURVIVED
+  （`LAYOUT-REJECT` 不置 `BLOCKED`，结构性不可达）/ 捕获点重复入队 SURVIVED（队列是 `LinkedHashSet`，
+  该处为恒等变异）/ 另三类（拒绝后错误清除、复用陈旧列表、遗漏后续目标）因载体串行轮次**构造不出**，
+  如实记为未测。M1/M3 重跑与判据强度结论见 `docs/adversarial/25-mx-inv3-mutations.md`。
+
+### Added
+
+- **MX-INV-3 同会话「拒绝 → 恢复」驱动**：新增 `tests/adversarial/mixin-capture/session-recovery.sh`，
+  三组对照（仅合法 / 仅拒绝 / 拒绝后合法）逐行跑在同一进程内，读数带 pid、`MixinService`/`MixinEnvironment`
+  identity hash 与 `session.bootCount`，判定全部落在**运行时行为**（宿主返回值与 handler 标记）上，捕获列表
+  内部状态不作唯一 Oracle。本次实测：合法组与恢复组通过（恢复后 handler 恰好执行一次），
+  **拒绝组判不了**——本环境的生产拒绝路径不可达（布局门接受候选，`redefineDynamic=true`），
+  因此整体 exit 3（INCONCLUSIVE），不报通过。行号复核与逐条契约对账见
+  `docs/adversarial/24-mx-inv3-session-recovery.md`。
+
+### Added
+
 - **MX-INV-3 载体：同会话捕获列表与恢复能力**：`tests/adversarial/mixin-capture` 在**同一 JVM、同一 Mixin 会话**里
   驱动生产链（真 agent + `MixinHotswapPlugin.onAgentInit` 注册生产重织入桥 + `MixinHotSwap.handleIfMixin` 捕获入口 +
   `redefineDynamic`），Oracle 是宿主自己写的 trace，捕获列表只作辅助证据。实测：同一份字节不再重复 redefine、
@@ -237,6 +256,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   （单文件读失败被显式吞掉），`post` 只剩批次类、`coverage provable=true`、读者为空，于是 `WAIVE_NO_READERS`
   放行——即风险 42 的形状在文件系统枚举层复现。按批次纪律未改产品代码、未放宽断言，该行记为 `FINDING` 不计通过，
   修复另起批次（把"枚举未完成"计入三轴判定）。读数与边界见 `docs/adversarial/21-r42-real-jbr.md`。
+- **MX-INV-3 第二批(b)：把拒绝面构造出来，同会话「拒绝→恢复」首次真正被测**：上一轮 `reject` 候选删掉 `tag()`，而唯一的
+  调用点是探针自己——探针类在载体构建目录、**不在宿主类根下**，读者扫描看不到它（`roots=1 post=1`），布局门接受候选，
+  于是"拒绝"这一半在本环境不可达。本轮新增夹具 `mxat.app.OutsideReader`（`invokevirtual Target.tag()`），**复制进行目录
+  本身并在被拒轮之前加载**，产品随即按自己的判据拒绝：`coverage provable=true walkComplete=true`、`post=2`、
+  `dangling=1`、拒绝消息点名 `mxat.app.OutsideReader`、`LAYOUT-REJECT`、被拒轮 redefinitions `1 -> 1`——走的是
+  **"有读者"**那条判据而非"不可证"那条。三组对照全部 PASS：仅合法 `trace.legal` 织入生效；仅拒绝 `redefineDynamic=false`
+  且 `trace.afterReject` 与上一版逐字相同；拒绝后合法 `recovery.redefineDynamic=true`、`trace.recovered=v3`、`handler@`
+  恰好 1 次。行为 Oracle 三条均成立（被拒变更未生效、后续变更生效、无重复执行），捕获列表内部状态未作 Oracle。
+  C1/C3/C4/C5 证实，C2/C6/C7/C8 仍未测并写明缺什么。会话读数需说明一处：Mixin 的服务 identity 在**第一次捕获**时才解析
+  （`getService()` 此时才建），故"同会话"的基线取在捕获之后、被拒轮之前，被拒轮与恢复轮的服务对象相同
+  （`5ffead27 -> 5ffead27`）、`bootCount=1`。产品代码零 diff；读数与边界见
+  `docs/adversarial/24-mx-inv3-session-recovery.md` §7。
 ### Known issues
 
 - **Stage C 失败后打的 "RESTART is required" 在本轮已恢复的情况下仍然出现（日志误导，未修）**

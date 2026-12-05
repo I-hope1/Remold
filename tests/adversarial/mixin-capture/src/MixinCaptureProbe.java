@@ -202,7 +202,11 @@ public final class MixinCaptureProbe {
 
 	static String runRow() throws Throwable {
 		if (!boot()) return "INCONCLUSIVE";
+		out("pid", ProcessHandle.current().pid());
 		String sessionBefore = sessionId();
+		out("session.before", sessionBefore);
+		out("session.before.service", serviceId());
+		out("session.before.environment", environmentId());
 		if ("capture-lifecycle".equals(MODE)) return captureLifecycle();
 		Class<?> target = Class.forName(TARGET, true, MixinCaptureProbe.class.getClassLoader());
 		out("trace.loaded", observe(target));
@@ -211,14 +215,28 @@ public final class MixinCaptureProbe {
 		String accepted = capture("mixin");
 		out("capture.mixin.accepted", accepted);
 		check("true".equals(accepted), "the mixin was handed to the production capture entry");
+		out("session.afterCapture.service", serviceId());
 		String baseTrace = awaitBehaviour(target, "handler@RETURN", 20000L);
 		out("trace.legal", baseTrace);
 		check(baseTrace.contains("handler@RETURN;"),
 			"the captured mixin is woven into the loaded host (" + baseTrace + ")");
 		if (!baseTrace.contains("handler@RETURN;")) return failures == 0 ? "GREEN" : "RED";
 
+		// The batch-outside reader has to be loaded BEFORE the refused round: the reader scan enumerates loaded project
+		// classes, and a class that is only on disk contributes nothing to "who still reads tag()".
+		Class<?> outside = Class.forName("mxat.app.OutsideReader", true,
+			MixinCaptureProbe.class.getClassLoader());
+		out("reader.loaded", outside.getName());
+		out("reader.codeSource", String.valueOf(outside.getProtectionDomain().getCodeSource()));
+		out("reader.probeRead", String.valueOf(outside.getDeclaredConstructor().newInstance()));
+
 		// ---- group 2: a host candidate the layout gate must refuse (a named class that removes a field)
 		int beforeReject = redefinitions();
+		// The baseline for "the same session" is taken here, not at row start: the first getService() resolution happens
+		// during the first capture (measured - the service hash changes between session.before and afterCapture, and
+		// then never again), so a pre-capture reading would compare the session with its own construction.
+		String sessionSession = serviceId();
+		out("session.baseline.service", sessionSession);
 		Object refused = redefine("reject");
 		out("reject.redefineDynamic", refused);
 		out("reject.redefinitionsBefore", beforeReject);
@@ -226,6 +244,7 @@ public final class MixinCaptureProbe {
 		check("false".equals(String.valueOf(refused)), "the layout gate refused the candidate (redefineDynamic=false)");
 		check(redefinitions() == beforeReject,
 			"the refused round performed zero redefinitions (" + beforeReject + " -> " + redefinitions() + ")");
+		out("session.afterReject.service", serviceId());
 		String afterReject = observe(target);
 		out("trace.afterReject", afterReject);
 		check(afterReject.equals(baseTrace),
@@ -235,16 +254,27 @@ public final class MixinCaptureProbe {
 
 		// ---- group 3: a different, legal host candidate in the SAME session must apply
 		int beforeRecovery = redefinitions();
+		out("session.beforeRecovery.service", serviceId());
 		Object recovered = redefine("c");
 		out("recovery.redefineDynamic", recovered);
 		String recoveredTrace = awaitBehaviour(target, "v3", 30000L);
 		out("trace.recovered", recoveredTrace);
 		check("true".equals(String.valueOf(recovered)), "the same session accepted the new candidate");
 		check(recoveredTrace.contains("v3"), "the host really runs the new body (" + recoveredTrace + ")");
-		check(redefinitions() > beforeRecovery,
-			"the recovery round really reached redefineClasses (" + beforeRecovery + " -> " + redefinitions() + ")");
-		check(sessionBefore.equals(sessionId()),
-			"the Mixin session is the same object as before the refusal (" + sessionBefore + ")");
+		out("recovery.redefinitionsBefore", beforeRecovery);
+		out("recovery.redefinitionsAfter", redefinitions());
+		// Exactly one, not "at least one": a queue that never drains or a batch appended twice still reaches
+		// redefineClasses, and the host's return value alone cannot tell those apart from a correct round.
+		check(redefinitions() - beforeRecovery == 1,
+			"the recovery round performed exactly one redefine (" + beforeRecovery + " -> " + redefinitions() + ")");
+		out("session.after", sessionId());
+		out("session.after.service", serviceId());
+		out("session.after.environment", environmentId());
+		// The session owner must be the same object. The environment half is reported separately: Mixin hands out one
+		// environment per phase, so comparing it here would fail on a phase transition that is not a rebuild.
+		check(sessionSession.equals(serviceId()),
+			"the Mixin service that refused is the one that recovered ("
+				+ sessionSession + " -> " + serviceId() + ")");
 		check(BOOT_COUNT == 1, "the session was booted exactly once in this JVM (bootCount=" + BOOT_COUNT + ")");
 		check(count(recoveredTrace, "handler@") == 1,
 			"the handler still runs exactly once per call (" + count(recoveredTrace, "handler@") + ")");
@@ -447,6 +477,30 @@ public final class MixinCaptureProbe {
 			Object env = MixinEnvironment.getCurrentEnvironment();
 			return Integer.toHexString(System.identityHashCode(service)) + "/"
 				+ Integer.toHexString(System.identityHashCode(env));
+		} catch (Throwable t) {
+			return "unavailable:" + t;
+		}
+	}
+
+	/**
+	 * The session owner on its own. Mixin hands out one service per JVM but one environment per phase, so a phase
+	 * transition legitimately changes the second half of {@link #sessionId()} without any session being rebuilt -
+	 * which is why the two halves are reported separately instead of being collapsed into one verdict.
+	 */
+	static String serviceId() {
+		try {
+			return Integer.toHexString(System.identityHashCode(MixinService.getService()));
+		} catch (Throwable t) {
+			return "unavailable:" + t;
+		}
+	}
+
+	/** The current environment's own identity, plus its phase: a changed hash with a changed phase is not a rebuild. */
+	static String environmentId() {
+		try {
+			Object env = MixinEnvironment.getCurrentEnvironment();
+			return Integer.toHexString(System.identityHashCode(env)) + "@"
+				+ (env == null ? "none" : MixinEnvironment.getCurrentEnvironment().getPhase());
 		} catch (Throwable t) {
 			return "unavailable:" + t;
 		}

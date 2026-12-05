@@ -109,8 +109,16 @@ fi
 reject_flag="$(sed -n "s/^OBS reject-only\.reject\.redefineDynamic = //p" "${GROUP[only-reject]#*|}" | tail -1)"
 after_reject="$(sed -n "s/^OBS reject-only\.trace\.afterReject = //p" "${GROUP[only-reject]#*|}" | tail -1)"
 before_reject="$(sed -n "s/^OBS reject-only\.trace\.legal = //p" "${GROUP[only-reject]#*|}" | tail -1)"
+# A refused round must also perform no redefine at all: "the host looks unchanged" and "the JVM was not touched" are
+# different statements, and only the second one rules out a half-applied redefine.
+redef_before="$(sed -n "s/^OBS reject-only\.reject\.redefinitionsBefore = //p" "${GROUP[only-reject]#*|}" | tail -1)"
+redef_after="$(sed -n "s/^OBS reject-only\.reject\.redefinitionsAfter = //p" "${GROUP[only-reject]#*|}" | tail -1)"
+if [ -n "${redef_before:-}" ] && [ "${redef_before:-x}" != "${redef_after:-y}" ]; then
+  echo "  group 2: FAIL - the refused round still redefined something (redefinitions $redef_before -> $redef_after)"
+  worst=1
+fi
 if [ "${reject_flag:-}" = "false" ] && [ -n "$after_reject" ] && [ "$after_reject" = "$before_reject" ]; then
-  echo "  group 2: PASS - the request was refused and the host still runs the previous behaviour"
+  echo "  group 2: PASS - the request was refused, nothing was redefined ($redef_before -> $redef_after), and the host still runs the previous behaviour"
 elif [ -n "$reject_flag" ] && [ "$reject_flag" != "false" ]; then
   echo "  group 2: INCONCLUSIVE - no refusal happened in this environment (redefineDynamic=$reject_flag),"
   echo "           so 'refused, then recovered' cannot be measured; reason in the row log:"
@@ -134,8 +142,18 @@ fi
 recov_flag="$(sed -n "s/^OBS reject-then-legal\.recovery\.redefineDynamic = //p" "${GROUP[reject-then-legal]#*|}" | tail -1)"
 recov_trace="$(sed -n "s/^OBS reject-then-legal\.trace\.recovered = //p" "${GROUP[reject-then-legal]#*|}" | tail -1)"
 handlers="$(printf '%s' "$recov_trace" | grep -o 'handler@' | wc -l | tr -d ' ')"
-if [ "${recov_flag:-}" = "true" ] && [ -n "$recov_trace" ] && [ "$handlers" = "1" ]; then
-  echo "  group 3: PASS - the later candidate applied in the same session and ran exactly once ($recov_trace)"
+# Exactly one redefine in the recovery round: a queue that never drains, or a batch appended twice, shows up here as
+# a count rather than as a changed return value - the mutations proved that behaviour alone does not catch them.
+recov_before="$(sed -n "s/^OBS reject-then-legal\.recovery\.redefinitionsBefore = //p" "${GROUP[reject-then-legal]#*|}" | tail -1)"
+recov_after="$(sed -n "s/^OBS reject-then-legal\.recovery\.redefinitionsAfter = //p" "${GROUP[reject-then-legal]#*|}" | tail -1)"
+delta="?"
+if [ -n "${recov_before:-}" ] && [ -n "${recov_after:-}" ]; then delta=$((recov_after - recov_before)); fi
+if [ "${recov_flag:-}" = "true" ] && [ "$delta" != "1" ]; then
+  echo "  group 3: FAIL - the recovery round redefined $delta targets (expected exactly 1: $recov_before -> $recov_after)"
+  worst=1
+fi
+if [ "${recov_flag:-}" = "true" ] && [ -n "$recov_trace" ] && [ "$handlers" = "1" ] && [ "$delta" = "1" ]; then
+  echo "  group 3: PASS - the later candidate applied in the same session, exactly one redefine ($recov_before -> $recov_after), handler ran once ($recov_trace)"
 else
   echo "  group 3: INCONCLUSIVE - recovery=${recov_flag:-absent} handlers=$handlers trace=${recov_trace:-absent}"
   judged=$((judged+1))

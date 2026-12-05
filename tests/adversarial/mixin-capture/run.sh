@@ -85,6 +85,12 @@ for v in v1 reject c; do
     2>"$OUT/logs/fixture-$v.log" || {
     echo "INV3B-INCONCLUSIVE: fixture $v does not compile" >&2; exit 3; }
 done
+# The batch-outside reader compiles against the baseline host: it must reference the member the refused candidate
+# deletes, and it must live inside the row root (see the fixture's Javadoc for why the probe's own call site cannot).
+rm -rf "$B/fx/reader"; mkdir -p "$B/fx/reader"
+"$JBR/bin/javac" -proc:none -nowarn --release 13 -d "$B/fx/reader" -cp "$CP:$B/fx/v1" \
+  $(find "src/fixture/reader" -name '*.java') 2>"$OUT/logs/fixture-reader.log" || {
+  echo "INV3B-INCONCLUSIVE: the batch-outside reader does not compile" >&2; exit 3; }
 for v in mixin mixin2; do
 rm -rf "$B/fx/$v"; mkdir -p "$B/fx/$v"
 "$JBR/bin/javac" -proc:none -nowarn --release 13 -d "$B/fx/$v" -cp "$CP:$B/fx/v1" \
@@ -145,6 +151,7 @@ for mode in $MODES; do
   row="$B/rows/$mode"
   rm -rf "$row"; mkdir -p "$row/mxat/app" "$row/mxat/mixin"
   cp "$B/fx/v1/mxat/app/Target.class" "$row/mxat/app/"
+  cp "$B/fx/reader/mxat/app/OutsideReader.class" "$row/mxat/app/"
   cp "$B/fx/mixin/mxat/mixin/"*.class "$row/mxat/mixin/"
   cp "$B/res-base/mxat.mixins.json" "$row/"
   log="$OUT/logs/$mode.log"

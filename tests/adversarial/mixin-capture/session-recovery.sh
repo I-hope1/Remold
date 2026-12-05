@@ -63,6 +63,26 @@ for label in only-legal only-reject reject-then-legal; do
 done
 
 echo
+echo "== which judgement refused, and what named the reader (product's own lines) =="
+# The refusal has to be identified, not inferred from a later failure. These are the product's own coverage line, its
+# reader-naming reject message and the redefinition counter - printed verbatim, per group.
+for label in only-legal only-reject reject-then-legal; do
+  log="${GROUP[$label]#*|}"
+  prov="$(grep -oE '\[LAYOUT-READERS\] coverage provable=[a-z]* walkComplete=[a-z]* roots=[0-9]* removedClasses=[0-9]*[^"]*' "$log" | tail -1)"
+  stage="$(grep -oE '\[LAYOUT-READERS\] coverage stage=completed[^"]*' "$log" | tail -1)"
+  reader="$(grep -oE 'readers? of [0-9]+ class\(es\)[^;]*; dangling=[0-9]+|dangling=[0-9]+, abstract-gaps=[0-9]+, dispatch-shifts=[0-9]+' "$log" | tail -1)"
+  named="$(grep -oE '\([A-Za-z0-9_.$]*Reader[A-Za-z0-9_.$]*\) still resolve to them' "$log" | tail -1)"
+  reject="$(grep -oE 'LAYOUT-REJECT' "$log" | tail -1)"
+  gate="$(grep -oE 'GATE_REJECTED[^"]*' "$log" | tail -1)"
+  printf '%-20s %s\n' "$label" "${prov:-provable=absent}"
+  [ -n "$stage" ] && printf '%-20s %s\n' "" "$(printf '%s' "$stage" | cut -c1-150)"
+  [ -n "$reader" ] && printf '%-20s reader-scan: %s\n' "" "$reader"
+  [ -n "$named" ] && printf '%-20s named-reader: %s\n' "" "$named"
+  [ -n "$reject" ] && printf '%-20s decision: %s\n' "" "$reject"
+  [ -n "$gate" ] && printf '%-20s gate: %s\n' "" "$gate"
+done
+
+echo
 echo "== behavioural oracle (host return value / handler marker, not the capture list) =="
 oracle() { # oracle <label> <expected-substring> <what>
   local label log value
@@ -98,6 +118,16 @@ elif [ -n "$reject_flag" ] && [ "$reject_flag" != "false" ]; then
   judged=$((judged+1))
 else
   echo "  group 2: INCONCLUSIVE - missing readings (redefineDynamic=${reject_flag:-absent})"; judged=$((judged+1))
+fi
+
+# Group 2b: the refused round must not have reached redefineClasses at all (zero redefinitions, not "redefined then
+# rolled back"): the counter is the product's own, and the behavioural reading above already shows the old body alive.
+before_rd="$(sed -n "s/^OBS reject-only\.reject\.redefinitionsBefore = //p" "${GROUP[only-reject]#*|}" | tail -1)"
+after_rd="$(sed -n "s/^OBS reject-only\.reject\.redefinitionsAfter = //p" "${GROUP[only-reject]#*|}" | tail -1)"
+if [ -n "$before_rd" ] && [ "$before_rd" = "$after_rd" ]; then
+  echo "  group 2b: PASS - the refused round performed zero redefinitions ($before_rd -> $after_rd)"
+else
+  echo "  group 2b: FAIL - the refused round touched redefineClasses ($before_rd -> $after_rd)"; worst=1
 fi
 
 # Group 3: after the refused round, a genuinely different candidate must apply - and apply exactly once.

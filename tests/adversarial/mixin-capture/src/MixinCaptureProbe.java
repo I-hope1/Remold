@@ -255,6 +255,15 @@ public final class MixinCaptureProbe {
 		out("reject.redefineDynamic", refused);
 		out("reject.redefinitionsBefore", beforeReject);
 		out("reject.redefinitionsAfter", redefinitions());
+		// Which layer refused, and whether the refusal ever wrote the transactional-abort marker. `BLOCKED` is written
+		// only by the synthetic-inner-class gate (`blockHost`, reached from `redefineSyntheticSafely` after its
+		// `live != null` precondition); a layout-gate refusal is a different layer, so `blocked` stays false and the
+		// per-round `clearBlocked` short-circuit in MixinHotSwap has nothing to clear. These two readings are what
+		// separates "the mutation survived because the test is weak" from "the mutation is structurally unreachable".
+		out("reject.blocked.target", blocked(TARGET));
+		out("reject.blocked.reading", "MixinInnerClassHotSwap.isBlocked(" + TARGET + ")");
+		out("reject.gateRejected", gateRejected());
+		out("reject.gateRejected.reading", "MixinInnerClassHotSwap GATE_REJECTED (synthetic gate counter)");
 		check("false".equals(String.valueOf(refused)), "the layout gate refused the candidate (redefineDynamic=false)");
 		check(redefinitions() == beforeReject,
 			"the refused round performed zero redefinitions (" + beforeReject + " -> " + redefinitions() + ")");

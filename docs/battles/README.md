@@ -49,6 +49,7 @@
 | [`BATTLE-20261129133653-1ed8-ANALYSIS.md`](BATTLE-20261129133653-1ed8-ANALYSIS.md) | 战报 · 战役 battle-20261129133653-1ed8（JVM 热更对抗测试体系：T01–T12 矩阵 + 4 套对抗探针 + 41 条畸形输入 corpus） | 阶段 integrating · `battle_audit` **PASS** · `battle_seal` 已结案 · 证据 56 条（2 条已作废）· 变异 2 击杀 · 7 挂账 |
 | [`BATTLE-20261130160944-6a7d-ANALYSIS.md`](BATTLE-20261130160944-6a7d-ANALYSIS.md) | 战报 · 战役 battle-20261130160944-6a7d（LA-X02 百级匿名类重排 + LA-X03 N 对 N 歧义） | `battle_audit` **PASS** · 已结案 · 证据 12 条 |
 | [`BATTLE-20261201032122-11a8-ANALYSIS.md`](BATTLE-20261201032122-11a8-ANALYSIS.md) | 战报 · 战役 battle-20261201032122-11a8（build-infra：清掉仓库内 `.gradle-user`，统一全局 gradle home） | `battle_audit` **PASS** · 已结案 · 证据 13 条 |
+| [`BATTLE-20261205041139-8133-ANALYSIS.md`](BATTLE-20261205041139-8133-ANALYSIS.md) | 战报 · 战役 battle-20261205041139-8133（PLUGIN-X01：plugin-mixin 产物身份调研，推荐方案 A） | `battle_audit` **PASS** · 已结案 · 证据 4 条 |
 | [`BATTLE-20261205033727-91f2-ANALYSIS.md`](BATTLE-20261205033727-91f2-ANALYSIS.md) | 战报 · 战役 battle-20261205033727-91f2（CI-X01-V2：Full 失败不污染 required 的真机负对照） | `battle_audit` **PASS** · 已结案 · 证据 4 条 |
 | [`BATTLE-20261205022321-98d8-ANALYSIS.md`](BATTLE-20261205022321-98d8-ANALYSIS.md) | 战报 · 战役 battle-20261205022321-98d8（CI-X01 真机验收：Fast 失败阻断 / 标签触发 / 指定 SHA dispatch） | `battle_audit` **PASS** · 已结案 · 证据 12 条 |
 | [`BATTLE-20261205013857-4d1f-ANALYSIS.md`](BATTLE-20261205013857-4d1f-ANALYSIS.md) | 战报 · 战役 battle-20261205013857-4d1f（MX-INV-3：同会话拒绝→恢复，真机 PASS，变异覆盖部分） | `battle_audit` **PASS** · 已结案 · 证据 29 条 |

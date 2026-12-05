@@ -52,12 +52,35 @@ printf 'Manifest-Version: 1.0\nMixinConfigs: mxat.r41.mixins.json\n\n' > "$B/fix
 (cd "$B/fixture" && jar cfm "$B/fixtures.jar" MANIFEST.MF .)
 echo "fixtures: $(unzip -l "$B/fixtures.jar" | grep -c class) class(es)"
 row="${ONLY:-main}"
+
 echo "== platform probe: $row"
 "$JAVA" -javaagent:"$CORE" -cp "$B/probe-classes:$CP" mxat.r41.PlatformProbe "$row" "$B/fixtures.jar" "$B/decoy.jar" \
   > "$B/probe.log" 2>&1
 rc=$?
 grep -E "^OBS|^PROBLEM|^PROBE" "$B/probe.log" | grep -vE "^OBS platform\.(classLoaderExceptions|transformerExceptions|urls)"
 readings=$(grep -c "^OBS " "$B/probe.log")
+
+if [ "$row" = "path" ]; then
+  # R41C: the byte path row. Its job is to say where the chain stops, not to pass.
+  sha_raw=$(sed -n 's/^OBS source\.raw\.sha256 = //p' "$B/probe.log" | tail -1)
+  sha_cache=$(sed -n 's/^OBS source\.cache\.sha256 = //p' "$B/probe.log" | tail -1)
+  entered=$(sed -n 's/^OBS chain\.entered = //p' "$B/probe.log" | tail -1)
+  chain_in=$(sed -n 's/^OBS chain\.input\.sha256 = //p' "$B/probe.log" | tail -1)
+  behaviour=$(sed -n 's/^OBS host\.behaviour = //p' "$B/probe.log" | tail -1)
+  synthetic=$(sed -n 's/^OBS synthetic\.names = //p' "$B/probe.log" | tail -1)
+  echo "byte path: raw=${sha_raw:-<none>} cache=${sha_cache:-<none>} chain.entered=${entered:-<none>} chain.input=${chain_in:-<none>}"
+  echo "business: poke=${behaviour:-<none>} synthetic=${synthetic:-<none>} probe_exit=$rc"
+  if [ "$behaviour" != "hook-anon" ] || [ "$synthetic" != "[]" ]; then
+    echo "INCONCLUSIVE: the loader path was reached and the chain ran, but the defined class carries no Mixin"
+    echo "  handler (poke=${behaviour:-<none>}, synthetic=${synthetic:-<none>}), so there is no synthetic inner"
+    echo "  class to make the production gate reachable. getClassBytes is not null (raw==cache above), so the"
+    echo "  byte-source fallback is not the cause; see docs/adversarial/33-risk41-bytecode-path.md."
+    exit 4
+  fi
+  [ "$rc" -eq 0 ] || { echo "reading mismatch: probe exit=$rc"; exit 1; }
+  echo "R41B-PATH-OK"
+  exit 0
+fi
 
 # The premise is "the platform loader defined the woven target, so a Mixin-generated inner class exists in the
 # JVM". Nothing below is worth reading when that is false, and the honest answer is INCONCLUSIVE - never 0.

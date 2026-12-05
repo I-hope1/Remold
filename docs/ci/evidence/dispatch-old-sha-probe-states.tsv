@@ -1,0 +1,5 @@
+probe	state	outcome
+reject	PASS	success
+soak	PASS	success
+concurrency	PASS	success
+runtime-matrix	PASS	success

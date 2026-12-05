@@ -114,15 +114,34 @@ public final class AgentFreshness {
 		public final String[] buildFiles;
 		/** Products that must be judged before a carrier may report a pass; empty means "this product alone". */
 		public final String[] requiredProducts;
+		/**
+		 * Where this workspace's build output for the product lives, relative to the workspace root. The {@code pre}
+		 * hashes are the compiled bytes, so this is what the build-output axis compares against; using the agent's
+		 * directory for the plugin made every plugin judge {@code INCONCLUSIVE(build-output-missing)}.
+		 */
+		public final String buildOutputRoot;
 
 		public ProductProfile(String productId, String stampEntry, String[] stampClasses, String[] sourceRoots,
 		                      String[] buildFiles, String[] requiredProducts) {
+			this(productId, stampEntry, stampClasses, sourceRoots, buildFiles, requiredProducts,
+				"core/build/classes/java/main");
+		}
+
+		public ProductProfile(String productId, String stampEntry, String[] stampClasses, String[] sourceRoots,
+		                      String[] buildFiles, String[] requiredProducts, String buildOutputRoot) {
 			this.productId = productId;
 			this.stampEntry = stampEntry;
 			this.stampClasses = stampClasses.clone();
 			this.sourceRoots = sourceRoots.clone();
 			this.buildFiles = buildFiles.clone();
 			this.requiredProducts = requiredProducts.clone();
+			this.buildOutputRoot = buildOutputRoot;
+		}
+
+		/** The same profile with a different stamped-class set (the stamp itself declares which classes it covers). */
+		ProductProfile withClasses(String[] classes) {
+			return new ProductProfile(productId, stampEntry, classes, sourceRoots, buildFiles, requiredProducts,
+				buildOutputRoot);
 		}
 
 		/** Whether a carrier that needs {@code productId} has to judge this product at all. */
@@ -139,6 +158,9 @@ public final class AgentFreshness {
 	 * {@code rootProject.ext.remoldProductIds} in {@code core/build.gradle} exactly: a mismatch would make the
 	 * judge call a product of this very build "stale", which looks exactly like an out-of-date artifact.
 	 */
+	/** The archive manifest; never part of an entries digest (see {@link #productEntriesDigest(Path, String)}). */
+	public static final String MANIFEST_ENTRY = "META-INF/MANIFEST.MF";
+
 	public static final String AGENT_PRODUCT_ID = "agent";
 	public static final String PLUGIN_PRODUCT_ID = "plugin-mixin";
 
@@ -228,6 +250,43 @@ public final class AgentFreshness {
 		}
 	}
 
+	/** The class whose resource URL names the plugin product. */
+	public static final String PLUGIN_ANCHOR = "remold/mixin/MixinHotSwap.class";
+
+	/**
+	 * The container a class resource lives in.
+	 *
+	 * <p>{@link #resolveContainer(java.net.URI)} answers this for {@code jar:} URLs, but a class loaded from a
+	 * <em>directory</em> has a plain {@code file:} resource URL that names the class file itself. Feeding that to the
+	 * generic resolver yields the class file, which then never equals the {@code CodeSource} directory and makes every
+	 * directory-form plugin look "ambiguous". So the entry suffix is stripped here: the container is the directory that
+	 * holds the first path segment of the entry.</p>
+	 */
+	public static Path resolveResourceContainer(java.net.URL resource, String entry) {
+		if (resource == null) return null;
+		try {
+			if ("jar".equals(resource.getProtocol())) return resolveContainer(resource.toURI());
+			if (!"file".equals(resource.getProtocol())) return resolveContainer(resource.toURI());
+			Path path = Path.of(resource.toURI());
+			Path candidate = path;
+			// Walk the parents from the file outwards, so the segments are consumed last-first.
+			List<String> segments = new ArrayList<>(java.util.Arrays.asList(entry.split("/")));
+			Collections.reverse(segments);
+			for (String segment : segments) {
+				if (candidate == null || candidate.getFileName() == null
+					|| !candidate.getFileName().toString().equals(segment)) {
+					candidate = null;
+					break;
+				}
+				candidate = candidate.getParent();
+			}
+			if (candidate != null) return candidate;
+			return resolveContainer(resource.toURI());
+		} catch (Throwable ignored) {
+			return null;
+		}
+	}
+
 	/**
 	 * Locate the plugin product from the class the carrier actually uses.
 	 *
@@ -258,8 +317,8 @@ public final class AgentFreshness {
 		}
 		Path fromResource = null;
 		try {
-			java.net.URL resource = anchor.getResource("/remold/mixin/MixinHotSwap.class");
-			fromResource = resolveContainer(resource);
+			java.net.URL resource = anchor.getResource("/" + PLUGIN_ANCHOR);
+			fromResource = resolveResourceContainer(resource, PLUGIN_ANCHOR);
 		} catch (Throwable ignored) {
 			fromResource = null;
 		}
@@ -337,7 +396,10 @@ public final class AgentFreshness {
 		STAMP_ENTRY,
 		STAMP_CLASSES,
 		new String[] { "api/src", "core/src" },
-		new String[] { "core/build.gradle" },
+		// `core/build.gradle` is deliberately absent: the agent stamp's fingerprint covers the two source roots
+		// only (`stampSourceFingerprint` in core/build.gradle), and a build-file edit still changes the jar's bytes,
+		// which the product axis catches.
+		new String[0],
 		new String[] { AGENT_PRODUCT_ID });
 
 	/**
@@ -349,8 +411,11 @@ public final class AgentFreshness {
 		STAMP_ENTRY,
 		new String[] { "remold/mixin/MixinHotSwap.class" },
 		new String[] { "plugin-mixin/src" },
-		new String[] { "plugin-mixin/build.gradle" },
-		new String[] { AGENT_PRODUCT_ID, PLUGIN_PRODUCT_ID });
+		// Same coverage as `stampSourceFiles` in plugin-mixin/build.gradle: the module's build file and the
+		// settings file that decides which modules exist at all.
+		new String[] { "plugin-mixin/build.gradle", "settings.gradle" },
+		new String[] { AGENT_PRODUCT_ID, PLUGIN_PRODUCT_ID },
+		"plugin-mixin/build/classes/java/main");
 
 	/** 判定读数：哪条轴命中了、每条轴各自看到什么。 */
 	public static final class StampVerdict {
@@ -747,6 +812,7 @@ public final class AgentFreshness {
 		String stampText;
 		boolean jarProduct;
 		Map<String, byte[]> productClasses = new LinkedHashMap<>();
+		String[] resources = profile.stampClasses;
 		try {
 			if (Files.isRegularFile(product)) {
 				jarProduct = true;
@@ -759,7 +825,8 @@ public final class AgentFreshness {
 							stampText = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
 						}
 					}
-					for (String resource : profile.stampClasses) {
+					resources = stampedClasses(profile, stampText);
+					for (String resource : resources) {
 						ZipEntry entry = zip.getEntry(resource);
 						if (entry == null) continue;
 						try (InputStream in = zip.getInputStream(entry)) {
@@ -773,7 +840,8 @@ public final class AgentFreshness {
 				stampText = Files.isRegularFile(stampFile)
 					? new String(Files.readAllBytes(stampFile), java.nio.charset.StandardCharsets.UTF_8)
 					: null;
-				for (String resource : profile.stampClasses) {
+				resources = stampedClasses(profile, stampText);
+				for (String resource : resources) {
 					Path file = product.resolve(resource);
 					if (Files.isRegularFile(file)) productClasses.put(resource, Files.readAllBytes(file));
 				}
@@ -786,17 +854,18 @@ public final class AgentFreshness {
 			return new StampVerdict(Verdict.INCONCLUSIVE, "product-unreadable", prelude);
 		}
 		Map<String, byte[]> buildOutput = new LinkedHashMap<>();
-		for (String resource : profile.stampClasses) {
+		for (String resource : resources) {
 			if (workspaceRoot == null) continue;
-			Path file = workspaceRoot.resolve("core/build/classes/java/main").resolve(resource);
+			Path file = workspaceRoot.resolve(profile.buildOutputRoot).resolve(resource);
 			try {
 				if (Files.isRegularFile(file)) buildOutput.put(resource, Files.readAllBytes(file));
 			} catch (Throwable ignored) {
 				// absence is reported by the build-output axis
 			}
 		}
-		StampVerdict judged = judgeStamp(profile, stampText, jarProduct, productClasses, buildOutput,
-			sourceFingerprint(workspaceRoot), sourcesManifest(profile, workspaceRoot),
+		StampVerdict judged = judgeStamp(profile.withClasses(resources), stampText, jarProduct, productClasses,
+			buildOutput,
+			sourceFingerprint(profile, workspaceRoot), sourcesManifest(profile, workspaceRoot),
 			productEntriesDigest(product, profile.stampEntry));
 		Map<String, String> merged = new LinkedHashMap<>(prelude);
 		merged.putAll(judged.readings);
@@ -812,21 +881,43 @@ public final class AgentFreshness {
 	 * 判 {@code INCONCLUSIVE}——不能因为读不到源码就放过。</p>
 	 */
 	public static String sourceFingerprint(Path workspaceRoot) {
-		if (workspaceRoot == null) return "unavailable";
+		return sourceFingerprint(AGENT_PROFILE, workspaceRoot);
+	}
+
+	/**
+	 * Profile-aware source fingerprint: every file under the profile's source roots plus the profile's build files,
+	 * as {@code relative path NUL content sha256 LF}, sorted by that whole string, hashed once.
+	 *
+	 * <p>This must reproduce the producer's rule byte for byte - {@code stampSourceFingerprint} in
+	 * {@code core/build.gradle} and {@code stampSourcesFingerprint} in {@code plugin-mixin/build.gradle} - including
+	 * which files are covered: the agent stamp covers {@code api/src + core/src} only, the plugin stamp covers
+	 * {@code plugin-mixin/src} plus its build file and {@code settings.gradle}. Recomputing the agent roots for a
+	 * plugin product made every freshly built plugin judge STALE(sources), which is a defect in this gate, not in the
+	 * product.</p>
+	 */
+	public static String sourceFingerprint(ProductProfile profile, Path workspaceRoot) {
+		if (workspaceRoot == null || profile == null) return "unavailable";
 		List<String> entries = new ArrayList<>();
-		for (String relativeDir : new String[] { "api/src", "core/src" }) {
-			Path base = workspaceRoot.resolve(relativeDir);
-			if (!Files.isDirectory(base)) continue;
-			try (Stream<Path> stream = Files.walk(base)) {
-				List<Path> files = new ArrayList<>();
-				stream.filter(Files::isRegularFile).forEach(files::add);
-				for (Path file : files) {
-					String relative = workspaceRoot.relativize(file).toString().replace('\\', '/');
-					entries.add(relative + '\u0000' + sha256(Files.readAllBytes(file)) + '\n');
+		try {
+			for (String relativeDir : profile.sourceRoots) {
+				Path base = workspaceRoot.resolve(relativeDir);
+				if (!Files.isDirectory(base)) continue;
+				try (Stream<Path> stream = Files.walk(base)) {
+					List<Path> files = new ArrayList<>();
+					stream.filter(Files::isRegularFile).forEach(files::add);
+					for (Path file : files) {
+						String relative = workspaceRoot.relativize(file).toString().replace('\\', '/');
+						entries.add(relative + '\u0000' + sha256(Files.readAllBytes(file)) + '\n');
+					}
 				}
-			} catch (Throwable t) {
-				return "unavailable";
 			}
+			for (String buildFile : profile.buildFiles) {
+				Path file = workspaceRoot.resolve(buildFile);
+				if (!Files.isRegularFile(file)) continue;
+				entries.add(buildFile + '\u0000' + sha256(Files.readAllBytes(file)) + '\n');
+			}
+		} catch (Throwable t) {
+			return "unavailable";
 		}
 		Collections.sort(entries);
 		return sha256(String.join("", entries).getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -963,6 +1054,31 @@ public final class AgentFreshness {
 		}
 	}
 
+	/**
+	 * The classes to compare for one product: the profile's required classes (an anchor the product must carry) plus
+	 * every class the stamp declares it covers.
+	 *
+	 * <p>The second half is not optional: the plugin stamp enumerates all of its production classes, and a judge that
+	 * only looked at the anchor would report {@code stamp-count} for the other 23 while never checking their bytes.
+	 * A class the stamp declares but the product lacks is a {@code product} failure, which is exactly what a dropped
+	 * entry should look like.</p>
+	 */
+	static String[] stampedClasses(ProductProfile profile, String stampText) {
+		java.util.LinkedHashSet<String> resources = new java.util.LinkedHashSet<>();
+		for (String required : profile.stampClasses) resources.add(required);
+		if (stampText != null) {
+			for (String line : stampText.split("\n")) {
+				if (!line.startsWith("stamp.class.")) continue;
+				int suffix = line.lastIndexOf(".post=");
+				if (suffix < 0) suffix = line.lastIndexOf(".pre=");
+				if (suffix < 0) continue;
+				String resource = line.substring("stamp.class.".length(), suffix);
+				if (!resource.isEmpty()) resources.add(resource);
+			}
+		}
+		return resources.toArray(new String[0]);
+	}
+
 	/** 规范摘要（{@link #canonical(byte[])}），供载体直接断言。 */
 	public static String canonicalDigest(byte[] bytes) {
 		return canonical(bytes);
@@ -1091,8 +1207,13 @@ public final class AgentFreshness {
 					for (ZipEntry entry : all) {
 						if (entry.isDirectory()) continue;
 						if (entry.getName().equals(stampEntry)) continue;
+						// `META-INF/MANIFEST.MF` is written by the archive task *after* the stamp is generated, so no
+						// stamp can ever contain a digest that covers it; including it here made a freshly built
+						// product judge STALE(product). It is a container artefact, not product content: the build's
+						// verifier checks its attributes instead (Remold-Plugin-Class / Remold-Plugin-Name).
+						if (entry.getName().equals(MANIFEST_ENTRY)) continue;
 						try (InputStream in = zip.getInputStream(entry)) {
-							entries.add(entry.getName() + " " + sha256(in.readAllBytes()));
+							entries.add(entry.getName() + '\u0000' + sha256(in.readAllBytes()) + '\n');
 						}
 					}
 				}
@@ -1104,7 +1225,7 @@ public final class AgentFreshness {
 				for (Path file : files) {
 					String relative = product.relativize(file).toString().replace('\\', '/');
 					if (relative.equals(stampEntry)) continue;
-					entries.add(relative + " " + sha256(Files.readAllBytes(file)));
+					entries.add(relative + '\u0000' + sha256(Files.readAllBytes(file)) + '\n');
 				}
 			} else {
 				return null;
@@ -1113,8 +1234,11 @@ public final class AgentFreshness {
 			return null;
 		}
 		entries.sort(String::compareTo);
+		// Same construction as the producers (`stampEntriesDigest`): one `path NUL content sha256 LF` record per
+		// entry, sorted by record, hashed once. The earlier form (`path sha` records joined by NUL) is a different
+		// string for the same set, so a freshly built product could never match its own stamp.
 		StringBuilder joined = new StringBuilder();
-		for (String entry : entries) joined.append(entry).append('\u0000');
+		for (String entry : entries) joined.append(entry);
 		return sha256(joined.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
 	}
 
@@ -1147,8 +1271,12 @@ public final class AgentFreshness {
 			return null;
 		}
 		entries.sort(String::compareTo);
+		// Same construction as the producers (`stampSourcesManifest` / `stampSourcesManifest`): a `count=<N>` line
+		// followed by one line per path. Joining the paths with NUL instead made every product's manifest disagree
+		// with its own build.
 		StringBuilder joined = new StringBuilder();
-		for (String entry : entries) joined.append(entry).append('\u0000');
+		joined.append("count=").append(entries.size()).append('\n');
+		for (String entry : entries) joined.append(entry).append('\n');
 		return sha256(joined.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
 	}
 

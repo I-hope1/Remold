@@ -26,7 +26,7 @@ B="results/build"
 
 [ -x "$JBR/bin/java" ] || { echo "GATE-SKIP: no JBR at $JBR" >&2; exit 3; }
 [ -f "$JAR" ] || { echo "GATE-INCONCLUSIVE: missing $JAR (run run.sh once)" >&2; exit 3; }
-[ -d "$B" ] && [ -f "$B/StampGate.class" ] || {
+[ -d "$B" ] && [ -f "$B/CarrierStampGate.class" ] || {
   echo "GATE-INCONCLUSIVE: the carrier is not compiled ($B); run run.sh --strict once first" >&2; exit 3; }
 ASM="$(find "${GRADLE_USER_HOME:-$HOME/.gradle}/caches" -name 'asm-9*.jar' 2>/dev/null | grep -v sources | head -1)"
 [ -n "$ASM" ] || { echo "GATE-INCONCLUSIVE: no asm-9*.jar in the Gradle cache" >&2; exit 3; }
@@ -66,7 +66,7 @@ PY
 judge() {
   local label agent log rc verdict reason via
   label="$1"; agent="$2"; log="$OUT/$label.log"
-  timeout 120 "$JBR/bin/java" -cp "$B:$agent:$ASM" StampGate "$label" > "$log" 2>&1
+  timeout 120 "$JBR/bin/java" -cp "$B:$agent:$ASM" CarrierStampGate "$label" r42-reader-coverage > "$log" 2>&1
   rc=$?
   verdict="$(sed -n "s/^OBS $label\.gate\.verdict = //p" "$log" | tail -1)"
   reason="$(sed -n "s/^OBS $label\.gate\.reason = //p" "$log" | tail -1)"

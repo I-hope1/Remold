@@ -61,12 +61,12 @@ rm -rf "$B"; mkdir -p "$B"
 # Compile the probe (package remold) plus the default-package stamp gate it calls, and compile the ONE judgement
 # implementation (`tests/src/AgentFreshness.java`) into the same directory rather than re-implementing it: the carrier
 # then needs only the jar and a JBR, and there is still exactly one copy of the rules.
-"${JBR}/bin/javac" -proc:none -nowarn -d "$B" -cp "$JAR:$ASM" "$SRC" src/StampGate.java "$ROOT/tests/src/AgentFreshness.java" \
+"${JBR}/bin/javac" -proc:none -nowarn -d "$B" -cp "$JAR:$ASM" "$SRC" "$ROOT/tests/src/CarrierStampGate.java" "$ROOT/tests/src/AgentFreshness.java" \
   2>"$OUT/logs/javac.log" || { echo "INCONCLUSIVE: probe does not compile" >&2; exit 3; }
 
 # Pre-flight stamp gate: judge the loaded product once and refuse the round when it cannot be named.
 gate_log="$OUT/logs/gate.log"
-"${JBR}/bin/java" -cp "$B:$JAR:$ASM" StampGate preflight > "$gate_log" 2>&1
+"${JBR}/bin/java" -cp "$B:$JAR:$ASM" CarrierStampGate preflight r42-reader-coverage > "$gate_log" 2>&1
 gate_rc=$?
 gate_verdict="$(sed -n 's/^OBS preflight\.gate\.verdict = //p' "$gate_log" | tail -1)"
 gate_reason="$(sed -n 's/^OBS preflight\.gate\.reason = //p' "$gate_log" | tail -1)"

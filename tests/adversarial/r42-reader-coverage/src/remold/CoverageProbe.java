@@ -45,7 +45,7 @@ public final class CoverageProbe {
         // AF-X01 freshness gate, inside this JVM, over the product this JVM really loaded. The judgement lives in
         // the default package (`AgentFreshness`) while this probe must live in `remold` (it drives the package-private
         // scanner), so Java's access rules forbid a direct call: the one reflective hop in this carrier reaches the
-        // two-line helper `StampGate` next to it. Not FRESH means this row would judge bytes nobody can name.
+        // thin helper `CarrierStampGate` next to it. Not FRESH means this row would judge bytes nobody can name.
         if (!gate(mode)) {
             out("verdict", "INCONCLUSIVE");
             System.exit(2);
@@ -80,12 +80,12 @@ public final class CoverageProbe {
 
     /**
      * @return true when the loaded product carries a build stamp that agrees with this workspace.
-     * @see StampGate
+     * @see CarrierStampGate
      */
     static boolean gate(String mode) {
         try {
-            Class<?> helper = Class.forName("StampGate");
-            Object code = helper.getMethod("run", String.class).invoke(null, mode);
+            Class<?> helper = Class.forName("CarrierStampGate");
+            Object code = helper.getMethod("run", String.class, String.class).invoke(null, mode, "r42-reader-coverage");
             return Integer.valueOf(0).equals(code);
         } catch (Throwable t) {
             out("gate.error", t.toString());

@@ -151,14 +151,20 @@ def stampSourcesManifest = { Map<String, String> files ->
 	return stampSha256Hex(sb.toString().getBytes('UTF-8'))
 }
 
-/** Entry path -> content sha256 for every regular file under `dir` (the directory-form enumeration). */
-def stampDirEntries = { File dir ->
+/**
+ * Entry path -> content sha256 for every regular file under `dir` (the directory-form enumeration), minus
+ * `excluded` paths. The classes output carries the directory-form stamp itself, so every caller must exclude
+ * it: otherwise the entry count would flip between 24 and 25 depending on whether that stamp was written yet,
+ * and the digest would describe a product that contains its own provenance.
+ */
+def stampDirEntries = { File dir, Collection<String> excluded ->
 	Map<String, String> entries = new java.util.TreeMap<>()
 	if (!dir.isDirectory()) return entries
 	def stream = java.nio.file.Files.walk(dir.toPath())
 	try {
 		stream.filter { java.nio.file.Files.isRegularFile(it) }.forEach { path ->
 			String relative = dir.toPath().relativize(path).toString().replace(java.io.File.separator, '/')
+			if (excluded.contains(relative)) return
 			entries.put(relative, stampSha256Hex(java.nio.file.Files.readAllBytes(path)))
 		}
 	} finally {
@@ -196,11 +202,11 @@ def stampEntriesDigest = { Map<String, String> entries ->
 	return stampSha256Hex(sb.toString().getBytes('UTF-8'))
 }
 
-def stampTextFor = { Map<String, String> sources, Map<String, String> classes ->
+def stampTextFor = { Map<String, String> sources, Map<String, String> classes, String form ->
 	List<String> lines = []
 	lines.add('stamp.schema=1')
 	lines.add("stamp.product.id=${productIds.get().pluginMixin}")
-	lines.add('stamp.form=jar')
+	lines.add("stamp.form=${form}")
 	lines.add("stamp.git.sha=${stampGit('rev-parse', 'HEAD')}")
 	lines.add("stamp.git.short=${stampGit('rev-parse', '--short', 'HEAD')}")
 	lines.add("stamp.git.dirty=${stampGit('status', '--porcelain').isEmpty() ? 'false' : 'true'}")
@@ -240,17 +246,54 @@ tasks.register('generatePluginStamp') {
 	outputs.dir(stampDir)
 	doLast {
 		Map<String, String> sources = stampSourceFiles()
-		Map<String, String> classes = stampDirEntries(pluginClassesDir.get().asFile)
+		Map<String, String> classes = stampDirEntries(pluginClassesDir.get().asFile, [stampEntry])
 		if (classes.isEmpty()) {
 			throw new GradleException('[stamp] no compiled classes under ' + pluginClassesDir.get().asFile
 					+ '; the stamp would describe an empty product')
 		}
 		File target = stampFile.get().asFile
 		target.parentFile.mkdirs()
-		target.setText(stampTextFor(sources, classes), 'UTF-8')
+		target.setText(stampTextFor(sources, classes, 'jar'), 'UTF-8')
 		logger.lifecycle("[stamp] wrote ${stampEntry}: product.id=${productIds.get().pluginMixin}"
 				+ " classes=${classes.size()} entries=${stampEntriesDigest(classes).substring(0, 16)}…")
 	}
+}
+
+/**
+ * The directory form of the product is `build/classes/java/main`, and a classpath-directory product has to be able
+ * to name itself too. So the same stamp is written there with `stamp.form=dir`; everything else (product id, source
+ * axes, entry digest, per-class hashes) comes from the same helpers, so the two forms cannot drift.
+ *
+ * <p>No declared output on purpose, exactly like the agent side: the file lands inside the classes directory that
+ * every consumer of this module reads, and declaring it as an output makes Gradle reject those consumers as
+ * implicit-dependency violations. It is a dependency of `jar` rather than a finalizer of `classes`, because a
+ * finalizer is skipped when the finalized task is up-to-date - and then a classpath-directory product would have no
+ * stamp at all. The jar excludes this exact file (see below), so its presence cannot reach the archive.</p>
+ */
+def pluginDirStampFile = layout.buildDirectory.file("classes/java/main/${stampEntry}")
+tasks.register('writePluginDirStamp') {
+	group = 'build'
+	description = 'Writes the directory-form stamp into the classes output (classpath-directory product)'
+	dependsOn tasks.named('generatePluginStamp')
+	doLast {
+		Map<String, String> sources = stampSourceFiles()
+		Map<String, String> classes = stampDirEntries(pluginClassesDir.get().asFile, [stampEntry])
+		if (classes.isEmpty()) {
+			throw new GradleException('[stamp] no compiled classes under ' + pluginClassesDir.get().asFile)
+		}
+		File target = pluginDirStampFile.get().asFile
+		target.parentFile.mkdirs()
+		target.setText(stampTextFor(sources, classes, 'dir'), 'UTF-8')
+		logger.lifecycle("[stamp] wrote the directory-form stamp into the classes output"
+				+ " (form=dir, classes=${classes.size()})")
+	}
+}
+tasks.named('jar') {
+	dependsOn tasks.named('writePluginDirStamp')
+	// The classes output holds a form=dir stamp; the archive must carry the form=jar one from the resource
+	// directory instead. Excluding this exact file (not the path) leaves the resource copy in place, so the
+	// archive keeps exactly one stamp entry.
+	exclude { it.file.absolutePath == pluginDirStampFile.get().asFile.absolutePath }
 }
 
 // Both of these are required: the srcDir alone leaves processResources without a producer, and the
@@ -323,7 +366,7 @@ tasks.register('verifyPluginStamp') {
 		}
 
 		// Class axes: the compiled set and the archived set must be the same set of bytes.
-		Map<String, String> compiled = stampDirEntries(pluginClassesDir.get().asFile)
+		Map<String, String> compiled = stampDirEntries(pluginClassesDir.get().asFile, [stampEntry])
 		int declaredCount = (fields.get('stamp.classes.count') ?: '0') as int
 		if (declaredCount != compiled.size()) {
 			failures.add("stamp.classes.count is ${declaredCount}, compiled classes are ${compiled.size()}")
@@ -343,6 +386,26 @@ tasks.register('verifyPluginStamp') {
 			if (entry.endsWith('.class') && !compiled.containsKey(entry)) {
 				failures.add("jar entry ${entry} is not a compiled class of this build")
 			}
+		}
+
+		// The archive manifest is excluded from the entries digest (it is written by the archive task after the
+		// stamp exists, so no stamp could ever cover it), which makes checking it here mandatory rather than optional.
+		def zipForManifest = new java.util.zip.ZipFile(jar)
+		try {
+			def manifestEntry = zipForManifest.getEntry('META-INF/MANIFEST.MF')
+			if (manifestEntry == null) {
+				failures.add('the archive carries no META-INF/MANIFEST.MF')
+			} else {
+				String manifest = new String(zipForManifest.getInputStream(manifestEntry).bytes, 'UTF-8')
+				if (!manifest.contains('Remold-Plugin-Class: remold.mixin.MixinHotswapPlugin')) {
+					failures.add('the manifest does not declare Remold-Plugin-Class')
+				}
+				if (!manifest.contains('Remold-Plugin-Name: mixin')) {
+					failures.add('the manifest does not declare Remold-Plugin-Name')
+				}
+			}
+		} finally {
+			zipForManifest.close()
 		}
 
 		// Directory form uses the same canonicalisation. Today the plugin ships no resources, so the

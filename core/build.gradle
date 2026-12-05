@@ -97,6 +97,13 @@ dependencies {
 def buildStampEntry = 'META-INF/remold-build-stamp'
 def buildStampClasses = ['remold/RemoldAgent.class', 'remold/ref/InitFix.class']
 
+// Single source of truth for the product ids written into every artefact's build stamp. The plugin
+// module reads this same map through the root project instead of hardcoding a second literal: two
+// independent literals drift eventually, and the judge would then report two artefacts produced by
+// the same build as mutually mismatched - a symptom that looks exactly like a stale artefact.
+// The values are the product ids the judge compares against, not the artefact file names.
+rootProject.ext.remoldProductIds = [agent: 'agent', pluginMixin: 'plugin-mixin']
+
 def stampSha256Hex = { byte[] bytes ->
 	new java.math.BigInteger(1,
 			java.security.MessageDigest.getInstance('SHA-256').digest(bytes)).toString(16).padLeft(64, '0')
@@ -140,12 +147,15 @@ def stampTextFor = { String form, File jarFile ->
 	File classesDir = new File(layout.buildDirectory.get().asFile, 'classes/java/main')
 	List<String> lines = []
 	lines.add('stamp.schema=1')
+	lines.add("stamp.product.id=${rootProject.ext.remoldProductIds.agent}")
 	lines.add("stamp.form=${form}")
 	lines.add("stamp.git.sha=${stampGit('rev-parse', 'HEAD')}")
 	lines.add("stamp.git.short=${stampGit('rev-parse', '--short', 'HEAD')}")
 	lines.add("stamp.git.branch=${stampGit('rev-parse', '--abbrev-ref', 'HEAD')}")
 	lines.add("stamp.git.dirty=${stampGit('status', '--porcelain').isEmpty() ? 'false' : 'true'}")
-	lines.add("stamp.built.at=${java.time.Instant.now().toString()}")
+	// No `stamp.built.at`: a wall-clock field makes the stamp (and therefore the archive it is written
+	// into) differ between two builds of identical inputs, which defeats both reproducibility and the
+	// up-to-date check this stamp exists to make trustworthy.
 	lines.add("stamp.sources.fingerprint=${stampSourceFingerprint()}")
 	lines.add("stamp.classes.count=${buildStampClasses.size()}")
 	buildStampClasses.each { String resource ->
@@ -420,7 +430,13 @@ tasks.register('verifyAgentBuildStamp') {
 			if (sha == null || sha.isEmpty() || sha == 'unavailable') found.add('stamp.git.sha missing')
 			def dirty = fields.get('stamp.git.dirty')
 			if (dirty != 'true' && dirty != 'false') found.add("stamp.git.dirty is ${dirty}")
-			if (fields.get('stamp.built.at') == null) found.add('stamp.built.at missing')
+			// `stamp.built.at` is deliberately absent: a wall-clock field is the one value that makes two
+			// builds of identical inputs differ. Its absence is asserted so it cannot creep back in.
+			if (fields.get('stamp.built.at') != null) found.add('stamp.built.at is present (it must not be)')
+			if (fields.get('stamp.product.id') != rootProject.ext.remoldProductIds.agent) {
+				found.add("stamp.product.id is ${fields.get('stamp.product.id')},"
+						+ " expected ${rootProject.ext.remoldProductIds.agent}")
+			}
 			if (fields.get('stamp.sources.fingerprint') != stampSourceFingerprint()) {
 				found.add('stamp.sources.fingerprint does not match the current sources')
 			}

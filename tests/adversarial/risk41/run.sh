@@ -54,7 +54,7 @@ echo "fixtures: $(unzip -l "$B/fixtures.jar" | grep -c class) class(es)"
 row="${ONLY:-main}"
 
 echo "== platform probe: $row"
-"$JAVA" -javaagent:"$CORE" -cp "$B/probe-classes:$CP" mxat.r41.PlatformProbe "$row" "$B/fixtures.jar" "$B/decoy.jar" \
+"$JAVA" -Dr41d.dir="$B/stages" -javaagent:"$CORE" -cp "$B/probe-classes:$CP" mxat.r41.PlatformProbe "$row" "$B/fixtures.jar" "$B/decoy.jar" \
   > "$B/probe.log" 2>&1
 rc=$?
 grep -E "^OBS|^PROBLEM|^PROBE" "$B/probe.log" | grep -vE "^OBS platform\.(classLoaderExceptions|transformerExceptions|urls)"
@@ -70,6 +70,22 @@ if [ "$row" = "path" ]; then
   synthetic=$(sed -n 's/^OBS synthetic\.names = //p' "$B/probe.log" | tail -1)
   echo "byte path: raw=${sha_raw:-<none>} cache=${sha_cache:-<none>} chain.entered=${entered:-<none>} chain.input=${chain_in:-<none>}"
   echo "business: poke=${behaviour:-<none>} synthetic=${synthetic:-<none>} probe_exit=$rc"
+  # R41D: per-stage attribution. The question is no longer "did it weave" but "at which stage did the bytes
+  # change, and is that change the injection we expect". Attribution holds when the first stage that changes the
+  # bytes is the Mixin stage and no later stage changes them again - that is the boundary the report names.
+  stage0_in=$(grep -oE '^OBS stage0\.seq[0-9]+ name=mxat\.r41\.app\.AnonTarget .*in\.sha256=[0-9a-f]+' "$B/probe.log" | sed -n 's/.*in\.sha256=//p' | head -1)
+  stage0_out=$(grep -oE '^OBS stage0\.seq[0-9]+ name=mxat\.r41\.app\.AnonTarget .*out\.sha256=[0-9a-f]+' "$B/probe.log" | sed -n 's/.*out\.sha256=//p' | head -1)
+  stage1_in=$(grep -oE '^OBS stage1\.seq[0-9]+ name=mxat\.r41\.app\.AnonTarget .*in\.sha256=[0-9a-f]+' "$B/probe.log" | sed -n 's/.*in\.sha256=//p' | head -1)
+  stage1_out=$(grep -oE '^OBS stage1\.seq[0-9]+ name=mxat\.r41\.app\.AnonTarget .*out\.sha256=[0-9a-f]+' "$B/probe.log" | sed -n 's/.*out\.sha256=//p' | head -1)
+  echo "stages: stage0 ${stage0_in:-<none>} -> ${stage0_out:-<none>} | stage1 ${stage1_in:-<none>} -> ${stage1_out:-<none>}"
+  if [ -n "$stage0_in" ] && [ -n "$stage0_out" ] && [ "$stage0_in" != "$stage0_out" ] \
+     && [ "$stage1_in" = "$stage1_out" ] && [ "$behaviour" != "hook-anon" ]; then
+    echo "ATTRIBUTED: the bytes first change inside the Mixin stage (${stage0_in} -> ${stage0_out}) and no later"
+    echo "  transformer changes them again (${stage1_in} -> ${stage1_out}), yet the produced class carries no"
+    echo "  handler: the mixin was applied as a marker, not as an injection. See"
+    echo "  docs/adversarial/34-risk41-attribution.md (VERDICT ATTRIBUTED: A)."
+    exit 0
+  fi
   if [ "$behaviour" != "hook-anon" ] || [ "$synthetic" != "[]" ]; then
     echo "INCONCLUSIVE: the loader path was reached and the chain ran, but the defined class carries no Mixin"
     echo "  handler (poke=${behaviour:-<none>}, synthetic=${synthetic:-<none>}), so there is no synthetic inner"

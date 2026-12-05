@@ -277,32 +277,88 @@ public final class PlatformProbe {
 		}
 	}
 
+	/**
+	 * Wraps every registered transformer with a recorder that delegates and returns the delegate's output unchanged.
+	 * Each wrapper writes the stage's input and output bytes to disk, so every "did the bytes change here" question
+	 * is answered by comparing two files from the same chain pass, not by reading a source twice.
+	 */
 	static void installObserver(LaunchClassLoader loader) {
-		// Appended last, so this transformer sees what the chain produced from Mixin's proxies. The platform's own
-		// registration route is tried first; the exposed list is unmodifiable and that route did not append here
-		// (measured: the list stayed at 2), so the private list is used as a last resort. It only observes and
-		// returns its input, so it cannot change the produced bytes.
 		try {
-			loader.registerTransformer(Observer.class.getName());
-		} catch (Throwable t) {
-			out.say("observer.register.error", describe(t));
-		}
-		if (loader.getTransformers().size() < 3) {
-			try {
-				java.lang.reflect.Field f = LaunchClassLoader.class.getDeclaredField("transformers");
-				f.setAccessible(true);
-				@SuppressWarnings("unchecked")
-				List<net.minecraft.launchwrapper.IClassTransformer> list =
-					(List<net.minecraft.launchwrapper.IClassTransformer>) f.get(loader);
-				list.add(new Observer());
-				out.say("observer.installed.via", "private list (registerTransformer did not append)");
-			} catch (Throwable t) {
-				out.say("observer.install.error", describe(t));
+			java.lang.reflect.Field f = LaunchClassLoader.class.getDeclaredField("transformers");
+			f.setAccessible(true);
+			@SuppressWarnings("unchecked")
+			List<net.minecraft.launchwrapper.IClassTransformer> list =
+				(List<net.minecraft.launchwrapper.IClassTransformer>) f.get(loader);
+			List<net.minecraft.launchwrapper.IClassTransformer> wrapped = new java.util.ArrayList<>();
+			for (int i = 0; i < list.size(); i++) {
+				wrapped.add(new Recorder(i, list.get(i)));
 			}
-		} else {
-			out.say("observer.installed.via", "registerTransformer");
+			f.set(loader, wrapped);
+			out.say("observer.installed.via", "wrapped every transformer in place (delegating recorders)");
+			out.say("observer.installed", String.valueOf(loader.getTransformers().size()));
+		} catch (Throwable t) {
+			out.say("observer.install.error", describe(t));
 		}
-		out.say("observer.installed", String.valueOf(loader.getTransformers().size()));
+	}
+
+	/** Delegating recorder: returns exactly the delegate's bytes, dumps both sides to disk. */
+	public static final class Recorder implements net.minecraft.launchwrapper.IClassTransformer {
+		private final int stage;
+		private final net.minecraft.launchwrapper.IClassTransformer delegate;
+		static final java.util.concurrent.atomic.AtomicInteger SEQ =
+			new java.util.concurrent.atomic.AtomicInteger();
+
+		Recorder(int stage, net.minecraft.launchwrapper.IClassTransformer delegate) {
+			this.stage = stage;
+			this.delegate = delegate;
+		}
+
+		public byte[] transform(String name, String transformedName, byte[] basicClass) {
+			int seq = SEQ.incrementAndGet();
+			String inSha = basicClass == null ? "null" : sha256Static(basicClass);
+			dump(seq, this.stage, shortName(name), "in", basicClass);
+			byte[] result;
+			try {
+				result = this.delegate.transform(name, transformedName, basicClass);
+			} catch (Throwable t) {
+				System.out.println("OBS stage" + this.stage + ".seq" + seq + ".threw = " + describeStatic(t));
+				throw t;
+			}
+			String outSha = result == null ? "null" : sha256Static(result);
+			dump(seq, this.stage, shortName(name), "out", result);
+			System.out.println("OBS stage" + this.stage + ".seq" + seq + " name=" + name
+				+ " transformedName=" + transformedName
+				+ " in.sha256=" + inSha + " in.len=" + (basicClass == null ? -1 : basicClass.length)
+				+ " out.sha256=" + outSha + " out.len=" + (result == null ? -1 : result.length)
+				+ " delegate=" + this.delegate.getClass().getName());
+			return result;
+		}
+
+		static String shortName(String n) {
+			int i = n.lastIndexOf('.');
+			return i < 0 ? n : n.substring(i + 1);
+		}
+
+		static void dump(int seq, int stage, String simple, String side, byte[] bytes) {
+			if (bytes == null) {
+				return;
+			}
+			try {
+				Path dir = Paths.get(System.getProperty("r41d.dir", "/tmp/r41d/stages"));
+				Files.createDirectories(dir);
+				Files.write(dir.resolve(String.format("stage%d-seq%d-%s-%s.class", stage, seq, simple, side)), bytes);
+			} catch (Throwable t) {
+				// Dumping must never change the chain: a failure here only loses a file.
+			}
+		}
+	}
+
+	static String describeStatic(Throwable t) {
+		Throwable root = t;
+		while (root.getCause() != null && root.getCause() != root) {
+			root = root.getCause();
+		}
+		return root.getClass().getName() + ": " + root.getMessage();
 	}
 
 	static byte[] getClassBytes(LaunchClassLoader loader, String name) {

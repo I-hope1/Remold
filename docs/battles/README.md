@@ -101,4 +101,4 @@
 | [`BATTLE-20261205082416-eb8e-ANALYSIS.md`](BATTLE-20261205082416-eb8e-ANALYSIS.md) | 战报 · 战役 battle-20261205082416-eb8e（RISK-41：真平台起得来、装载路径未跨过去；如实 INCONCLUSIVE） | `battle_audit` **PASS** · 已结案 · 证据 13 条（作废 1） |
 | [`BATTLE-20261205101813-f32b-ANALYSIS.md`](BATTLE-20261205101813-f32b-ANALYSIS.md) | 战报 · 战役 battle-20261205101813-f32b（RISK-41C：getClassBytes 回退假设被否证；链已进、handler 未见；INCONCLUSIVE） | `battle_audit` **PASS** · 已结案 · 证据 4 条 |
 | [`BATTLE-20261205103752-2137-ANALYSIS.md`](BATTLE-20261205103752-2137-ANALYSIS.md) | 战报 · 战役 battle-20261205103752-2137（RISK-41D：逐阶段字节归因 → VERDICT ATTRIBUTED: A，变化落在 Mixin stage 内部） | `battle_audit` **PASS** · 已结案 · 证据 10 条 |
-| [`BATTLE-20261205110213-936b-ANALYSIS.md`](BATTLE-20261205110213-936b-ANALYSIS.md) | 战报 · 战役 battle-20261205110213-936b（RISK-41E：根因 [NESTING] 需 JAVA_11；合成类出现） | `battle_audit` **PASS** · 已结案 · 证据 4 条 |
+| [`BATTLE-20261205110213-936b-ANALYSIS.md`](BATTLE-20261205110213-936b-ANALYSIS.md) | 战报 · 战役 battle-20261205110213-936b（RISK-41E：Mixin 判 Unsupported，根因是 NESTING 需 JAVA_11；载体修复后合成类出现） | `battle_audit` **PASS** · 已结案 · 证据 4 条 |

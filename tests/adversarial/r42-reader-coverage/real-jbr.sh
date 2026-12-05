@@ -80,10 +80,9 @@ prepare() {
                            cp "$FIX/other/r42real/Other.class" "$w/root/r42real/";;
     unreadable-subtree)
                            cp "$FIX/ra/r42real/ReaderA.class" "$w/root/r42real/"
-                           # A root the scan cannot enumerate. This row is an OBSERVATION, not a declaration: the
-                           # product swallows per-file read failures (RemovedMemberScanner:530-534) and - see the
-                           # docs - silently drops an unreadable subtree, so the interesting question is which state
-                           # that lands in. Nothing here asserts what it "should" be; the readings are recorded.
+                           # A root the scan cannot enumerate. ReaderA sits in the readable part and Locked in the
+                           # locked one, so a scan that reported "no readers" would be claiming to have looked
+                           # everywhere: the verdict has to be a refusal with the walk's own failure in the log.
                            mkdir -p "$w/root/locked/r42real"
                            cp "$FIX/locked/r42real/Locked.class" "$w/root/locked/r42real/"
                            chmod 000 "$w/root/locked";;
@@ -94,7 +93,6 @@ prepare() {
 MODES="scanned-with-readers scanned-no-readers not-scanned-empty-roots not-scanned-unmapped unreadable-subtree decision-unscanned no-removal"
 fail=0
 inconclusive=0
-findings=0
 printf '%-26s %-6s %-18s %-11s %-9s %s\n' scenario instr verdict scanned readers coverage
 for mode in $MODES; do
   prepare "$mode"
@@ -114,7 +112,9 @@ for mode in $MODES; do
   # Two product lines carry the coverage: the stage line (what was looked at) and the provable line (whether the set
   # difference could be completed, with its reason). Read both; a stage line alone cannot answer the question.
   stage_line="$(grep -o 'coverage stage=[a-z-]* roots=[0-9]* post=[0-9]* mapped=[0-9]* unmapped=[0-9]* scanned=[0-9]*' "$log" | tail -1)"
-  provable_line="$(grep -o 'coverage provable=[a-z]*[^\n]*' "$log" | tail -1)"
+  # Take the rest of the line: the coverage line now carries the walk's failure kinds, and a bracket expression
+  # like [^\n] stops at an 'n' (it excludes the two characters, not the newline) - that would truncate the reading.
+  provable_line="$(sed -n 's/^.*\[LAYOUT-READERS\] coverage provable=/coverage provable=/p' "$log" | tail -1)"
   coverage="${stage_line:-stage=absent} | ${provable_line:-provable=absent}"
 
   case "$rc" in
@@ -143,11 +143,18 @@ for mode in $MODES; do
             || { echo "  MISMATCH: the refusal must come from the incomplete-scan branch (reason=$reason)" >&2; fail=1; };;
       esac;;
     unreadable-subtree)
-      # Observation row: record, never launder. A waiver here would be the risk-42 shape (waived because the
-      # universe came back empty), so it must be printed as a finding rather than folded into the pass column.
-      findings=$((findings + 1))
-      echo "  FINDING: an unreadable subtree was silently dropped instead of aborting the scan:" \
-           "verdict=$verdict scanned=$scanned readers=$readers provable=$(echo "$coverage" | grep -o 'provable=[a-z]*')";;
+      # Declaration: a subtree the process cannot enumerate means the reader universe is incomplete, so the
+      # removal must be refused and the reading must name which failure kept it from being provable.
+      { case "$verdict" in REJECT*) true;; *) false;; esac; } && [ "$scanned" != true ] \
+        || { echo "  MISMATCH: expected REJECT on an unfinished walk (scanned=$scanned, verdict=$verdict)" >&2; fail=1; }
+      echo "$coverage" | grep -q 'provable=false' \
+        || { echo "  MISMATCH: coverage must be unprovable (coverage=$coverage)" >&2; fail=1; }
+      echo "$coverage" | grep -q 'walkComplete=false' \
+        || { echo "  MISMATCH: the coverage line must report walkComplete=false (coverage=$coverage)" >&2; fail=1; }
+      echo "$coverage" | grep -q 'kind=subtree-unreadable' \
+        || { echo "  MISMATCH: the coverage line must name the walk failure kind (coverage=$coverage)" >&2; fail=1; }
+      echo "$reason" | grep -q 'could not complete' \
+        || { echo "  MISMATCH: the refusal must come from the incomplete-scan branch (reason=$reason)" >&2; fail=1; };;
     no-removal)
       case "$verdict" in
         PASS|WAIVE|WAIVE_REINIT) ;;
@@ -184,5 +191,5 @@ echo "  scanned=$waive_scanned readers=$waive_readers $waive_provable verdict=$(
 echo
 if [ "$inconclusive" -ne 0 ]; then echo "R42-REAL-JBR INCONCLUSIVE"; exit 3; fi
 if [ "$fail" -ne 0 ]; then echo "R42-REAL-JBR FAILED"; exit 1; fi
-echo "R42-REAL-JBR OK (six states + the paired control, under a real agent and a real Instrumentation;"
-echo "  the unreadable-subtree row is an observation and is reported as a finding, not as a pass)"
+echo "R42-REAL-JBR OK (seven states + the paired control, under a real agent and a real Instrumentation;"
+echo "  the unreadable-subtree row is a declaration: an unfinished walk refuses, and the reading names the failure)"

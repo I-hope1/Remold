@@ -17,9 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   （不掩盖更具体的读数），成立即 `coverageProvable=false` → `NOT_SCANNED` → 走 `LayoutDecisionEngine` 既有的
   "`REMOVED_FIELD`/删过方法 && `!scan.scanned()`"拒绝分支，调用方不新增分支。`[LAYOUT-READERS] coverage` 行新增
   `walkComplete=`/`walkAborted=`/`walkFailures=[…]`，每条失败另发 `warn`。回归
-  `tests/src/remold/R43EnumCoverageFailClosedTest.java`（4 用例：不可枚举子树→`NOT_SCANNED`+`REJECT`；三类失败各自可辨；
-  五条不可证理由互不掩盖；**可证覆盖 + 无读者仍 `WAIVE_NO_READERS`**），修复前真红
-  （`expected: <false> but was: <true>`）。真机 `real-jbr.sh` 场景⑤ 由 `WAIVE_NO_READERS` 翻成 `REJECT`
+  `tests/src/remold/R43EnumCoverageFailClosedTest.java`（2 用例，只依赖既有 API：不可枚举子树→`NOT_SCANNED`+`REJECT`；
+  **可证覆盖 + 无读者仍 `WAIVE_NO_READERS`**）与 `R43EnumCoverageWalkTest.java`（5 用例：三类失败各自带路径可辨、
+  `walk-aborted` 不靠结果集推断、五条不可证理由互不掩盖）。行为类在未修复实现上真红
+  （`AssertionFailedError`，`expected: <false> but was: <true>`）；记账类需要新 API，故与红基线分开，避免把编译错误当红。真机 `real-jbr.sh` 场景⑤ 由 `WAIVE_NO_READERS` 翻成 `REJECT`
   （`walkComplete=false` + `kind=subtree-unreadable`），其余六行逐列不变；三处变异（删第四条理由 / 吞单文件失败 /
   吞 walk 中断）全部 KILLED。读数与残余面见 `docs/adversarial/22-r43-enum-coverage.md`，状态见 `docs/status.md` 风险 43。
 - **Fixed（测试基础设施，取代下面那条"规范文本"收口）**：新鲜度门改判**产物自带的 build-stamp**——`core/build.gradle`

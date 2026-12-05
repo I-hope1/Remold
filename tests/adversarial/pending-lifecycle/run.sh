@@ -90,14 +90,14 @@ TESTS_CLASSES="$ROOT/tests/build/classes/java/main"
   ( cd "$ROOT" && ./gradlew :tests:compileJava --console=plain -q ) || {
     echo "PENDING-INCONCLUSIVE: cannot compile the judgement" >&2; exit 3; }
 }
-"$JAVAC" -nowarn -d "$B/probe" -cp "$TESTS_CLASSES:$AGENT" src/StampGate.java \
+"$JAVAC" -nowarn -d "$B/probe" -cp "$TESTS_CLASSES:$AGENT" "$ROOT/tests/src/CarrierStampGate.java" \
   2> "$OUT/logs/stampgate-javac.log" || {
   echo "PENDING-INCONCLUSIVE: the stamp gate helper does not compile (see $OUT/logs/stampgate-javac.log)" >&2; exit 3; }
 # AgentFreshness reads attribute tables, so the judgement needs ASM on its own classpath.
 ASM="$(find "${GRADLE_USER_HOME:-$HOME/.gradle}/caches" -name 'asm-9*.jar' 2>/dev/null | grep -v sources | head -1)"
 [ -n "$ASM" ] || { echo "PENDING-INCONCLUSIVE: no asm-9*.jar in the Gradle cache" >&2; exit 3; }
 STAMP_LOG="$OUT/logs/stamp-gate.log"
-"$JBR/bin/java" -javaagent:"$AGENT" -cp "$B/probe:$TESTS_CLASSES:$AGENT:$ASM" StampGate preflight > "$STAMP_LOG" 2>&1
+"$JBR/bin/java" -javaagent:"$AGENT" -cp "$B/probe:$TESTS_CLASSES:$AGENT:$ASM" CarrierStampGate preflight pending-lifecycle > "$STAMP_LOG" 2>&1
 STAMP_RC=$?
 read_gate() { sed -n "s/^OBS preflight\.gate\.$1 = //p" "$STAMP_LOG" | tail -1; }
 STAMP_VERDICT="$(read_gate verdict)"

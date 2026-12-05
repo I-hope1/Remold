@@ -43,13 +43,26 @@ if [ "$stale" = "1" ]; then
   ( cd "$ROOT" && ./gradlew :core:shadowJar :tests:compileJava --console=plain -q ) || {
     echo "AF1-INCONCLUSIVE: cannot build the product" >&2; exit 3; }
 fi
-# The product must carry the stamp this gate reads; without it every row would be INCONCLUSIVE for one reason.
-if ! unzip -l "$AGENT" 2>/dev/null | grep -q 'META-INF/remold-build-stamp'; then
-  echo "AF1-INCONCLUSIVE: $AGENT carries no META-INF/remold-build-stamp" >&2; exit 3
-fi
+
 ASM="$(find "${GRADLE_USER_HOME:-$HOME/.gradle}/caches" -name 'asm-9*.jar' 2>/dev/null | grep -v sources | head -1)"
 [ -n "$ASM" ] || { echo "AF1-INCONCLUSIVE: no asm jar for the probe classpath" >&2; exit 3; }
 CP="$ROOT/tests/build/classes/java/main:$AGENT:$ASM"
+mkdir -p "$B/probe" "$OUT/logs"
+# Pre-flight gate: the products this carrier must judge (agent only, per REQUIRED_PRODUCTS) are judged once by the
+# single implementation (tests/src/CarrierStampGate -> AgentFreshness.checkRequiredProducts). A carrier-local copy of
+# this judgement is what lets two implementations drift; there is exactly one now.
+"$JBR/bin/javac" -proc:none -nowarn -d "$B/probe" -cp "$AGENT:$ASM" "$ROOT/tests/src/CarrierStampGate.java" \
+  "$ROOT/tests/src/AgentFreshness.java" 2>"$OUT/logs/gate-javac.log" || {
+  echo "AF1-INCONCLUSIVE: the shared stamp gate does not compile (see results/logs/gate-javac.log)" >&2; exit 3; }
+"$JBR/bin/java" -javaagent:"$AGENT" -cp "$B/probe:$AGENT:$ASM" CarrierStampGate preflight agent-freshness \
+  > "$OUT/logs/gate.log" 2>&1
+gate_rc=$?
+gate_verdict="$(sed -n 's/^OBS preflight\.gate\.verdict = //p' "$OUT/logs/gate.log" | tail -1)"
+case "$gate_rc" in
+  0) echo "stamp gate: ${gate_verdict} ($(sed -n 's/^OBS preflight\.gate\.required = //p' "$OUT/logs/gate.log" | tail -1))";;
+  126|127) echo "AF1-INCONCLUSIVE: the stamp gate could not start (exit $gate_rc)" >&2; exit 3;;
+  *) echo "AF1-INCONCLUSIVE: ${gate_verdict:-unknown}: $(sed -n 's/^OBS preflight\.gate\.reason = //p' "$OUT/logs/gate.log" | tail -1)" >&2; exit 3;;
+esac
 mkdir -p "$B/probe" "$OUT/logs"
 "$JBR/bin/javac" -nowarn -d "$B/probe" -cp "$CP" src/*.java 2>"$OUT/logs/probe-javac.log" || {
   echo "AF1-FAIL: probe does not compile" >&2; exit 3; }

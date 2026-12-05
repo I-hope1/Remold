@@ -65,3 +65,373 @@ jar {
 		)
 	}
 }
+
+// ---------------------------------------------------------------------------------------------
+// Build stamp, plan B: the stamp is a generated RESOURCE, so it is a declared input of
+// `processResources` and therefore of `jar`. A `jar.doLast` rewrite cannot carry this weight: when
+// only the git SHA changes the `jar` task stays UP-TO-DATE, `doLast` never runs, and the stamp keeps
+// the previous SHA (measured in the design round). Generating it as a resource also means Gradle
+// itself rejects a consumer that reads the stamp without depending on its producer - that rejection
+// is what makes this wiring auditable instead of conventional.
+// ---------------------------------------------------------------------------------------------
+def stampEntry = 'META-INF/remold-build-stamp'
+def stampDir = layout.buildDirectory.dir('generated/remold-stamp')
+def stampFile = layout.buildDirectory.file("generated/remold-stamp/${stampEntry}")
+def pluginClassesDir = layout.buildDirectory.dir('classes/java/main')
+def pluginJarFile = tasks.named('jar').flatMap { it.archiveFile }
+def pluginSourceTree = files(fileTree('src'), 'build.gradle', rootProject.file('settings.gradle'))
+
+// Both product ids come from one place: rootProject.ext.remoldProductIds, defined in core/build.gradle.
+// Read lazily so the configuration order of the two modules cannot matter.
+def productIds = providers.provider {
+	def registry = rootProject.findProperty('remoldProductIds')
+	if (!(registry instanceof Map) || !registry.agent || !registry.pluginMixin) {
+		throw new GradleException('[stamp] rootProject.ext.remoldProductIds is missing; the product ids'
+				+ ' must come from one place (see core/build.gradle)')
+	}
+	return registry
+}
+
+def stampSha256Hex = { byte[] bytes ->
+	new java.math.BigInteger(1,
+			java.security.MessageDigest.getInstance('SHA-256').digest(bytes)).toString(16).padLeft(64, '0')
+}
+
+def stampGit = { String... args ->
+	try {
+		def process = new ProcessBuilder(['git'] + args.toList())
+				.directory(rootProject.projectDir).redirectErrorStream(true).start()
+		String text = process.inputStream.getText('UTF-8').trim()
+		process.waitFor()
+		return text
+	} catch (Throwable t) {
+		return 'unavailable'
+	}
+}
+
+/** Repo-relative path -> content sha256 for every file the stamp's source axes cover. */
+def stampSourceFiles = {
+	def rootPath = rootProject.projectDir.toPath()
+	Map<String, String> files = new java.util.TreeMap<>()
+	def stream = java.nio.file.Files.walk(rootPath.resolve('plugin-mixin/src'))
+	try {
+		stream.filter { java.nio.file.Files.isRegularFile(it) }.forEach { path ->
+			String relative = rootPath.relativize(path).toString().replace(java.io.File.separator, '/')
+			files.put(relative, stampSha256Hex(java.nio.file.Files.readAllBytes(path)))
+		}
+	} finally {
+		stream.close()
+	}
+	['plugin-mixin/build.gradle', 'settings.gradle'].each { String relative ->
+		def path = rootPath.resolve(relative)
+		if (java.nio.file.Files.isRegularFile(path)) {
+			files.put(relative, stampSha256Hex(java.nio.file.Files.readAllBytes(path)))
+		}
+	}
+	return files
+}
+
+/** sha256 over `<path> NUL <content sha256> LF`, sorted by path: "which bytes, where". */
+def stampSourcesFingerprint = { Map<String, String> files ->
+	StringBuilder sb = new StringBuilder()
+	files.keySet().each { String path ->
+		sb.append(path).append('\u0000').append(files.get(path)).append('\n')
+	}
+	return stampSha256Hex(sb.toString().getBytes('UTF-8'))
+}
+
+/**
+ * sha256 over `<count>` and the sorted path list only: "which files, in what order". Independent of the
+ * fingerprint on purpose - a mismatch can then tell "the file list changed" apart from "a file changed".
+ */
+def stampSourcesManifest = { Map<String, String> files ->
+	StringBuilder sb = new StringBuilder()
+	sb.append('count=').append(files.size()).append('\n')
+	files.keySet().each { String path -> sb.append(path).append('\n') }
+	return stampSha256Hex(sb.toString().getBytes('UTF-8'))
+}
+
+/**
+ * Entry path -> content sha256 for every regular file under `dir` (the directory-form enumeration), minus
+ * `excluded` paths. The classes output carries the directory-form stamp itself, so every caller must exclude
+ * it: otherwise the entry count would flip between 24 and 25 depending on whether that stamp was written yet,
+ * and the digest would describe a product that contains its own provenance.
+ */
+def stampDirEntries = { File dir, Collection<String> excluded ->
+	Map<String, String> entries = new java.util.TreeMap<>()
+	if (!dir.isDirectory()) return entries
+	def stream = java.nio.file.Files.walk(dir.toPath())
+	try {
+		stream.filter { java.nio.file.Files.isRegularFile(it) }.forEach { path ->
+			String relative = dir.toPath().relativize(path).toString().replace(java.io.File.separator, '/')
+			if (excluded.contains(relative)) return
+			entries.put(relative, stampSha256Hex(java.nio.file.Files.readAllBytes(path)))
+		}
+	} finally {
+		stream.close()
+	}
+	return entries
+}
+
+/** Entry name -> content sha256 for every file entry of `jar`, minus the excluded names. */
+def stampJarEntries = { File jar, Collection<String> excluded ->
+	Map<String, String> entries = new java.util.TreeMap<>()
+	def zip = new java.util.zip.ZipFile(jar)
+	try {
+		zip.entries().each { entry ->
+			if (entry.directory) return
+			if (excluded.contains(entry.name)) return
+			entries.put(entry.name, stampSha256Hex(zip.getInputStream(entry).bytes))
+		}
+	} finally {
+		zip.close()
+	}
+	return entries
+}
+
+/**
+ * The one canonical form used by BOTH product forms: sort by entry path, then `path NUL contentSha LF`.
+ * A jar and a directory therefore produce comparable digests; neither form may narrow the set to a
+ * single "interesting" class.
+ */
+def stampEntriesDigest = { Map<String, String> entries ->
+	StringBuilder sb = new StringBuilder()
+	entries.keySet().each { String path ->
+		sb.append(path).append('\u0000').append(entries.get(path)).append('\n')
+	}
+	return stampSha256Hex(sb.toString().getBytes('UTF-8'))
+}
+
+def stampTextFor = { Map<String, String> sources, Map<String, String> classes, String form ->
+	List<String> lines = []
+	lines.add('stamp.schema=1')
+	lines.add("stamp.product.id=${productIds.get().pluginMixin}")
+	lines.add("stamp.form=${form}")
+	lines.add("stamp.git.sha=${stampGit('rev-parse', 'HEAD')}")
+	lines.add("stamp.git.short=${stampGit('rev-parse', '--short', 'HEAD')}")
+	lines.add("stamp.git.dirty=${stampGit('status', '--porcelain').isEmpty() ? 'false' : 'true'}")
+	lines.add("stamp.sources.fingerprint=${stampSourcesFingerprint(sources)}")
+	lines.add("stamp.sources.manifest=${stampSourcesManifest(sources)}")
+	lines.add("stamp.product.entries.sha256=${stampEntriesDigest(classes)}")
+	lines.add("stamp.classes.count=${classes.size()}")
+	classes.keySet().each { String resource ->
+		lines.add("stamp.class.${resource}.pre=${classes.get(resource)}")
+		// No relocation step in this artefact today, so the bytes inside the product are the compiled
+		// ones. `verifyPluginStamp` recomputes both sides from the jar, so a future relocation shows up
+		// as a mismatch instead of silently keeping a `post` that describes nothing.
+		lines.add("stamp.class.${resource}.post=${classes.get(resource)}")
+	}
+	// No `stamp.built.at`: a wall-clock field is the one value that makes two builds of identical inputs
+	// differ, and it would defeat both reproducibility and the up-to-date accounting this stamp serves.
+	return lines.join('\n') + '\n'
+}
+
+tasks.register('generatePluginStamp') {
+	group = 'build'
+	description = 'Generates META-INF/remold-build-stamp as a resource input of processResources/jar'
+	dependsOn tasks.named('compileJava')
+	// Every axis is an explicit input: a value that is not declared here cannot make the task re-run, and
+	// a stamp that does not re-run is a stamp that describes the previous build. Providers keep the git
+	// reads lazy, so a HEAD change is what decides, not the configuration time.
+	inputs.property('schema', '1')
+	inputs.property('productId', productIds.map { it.pluginMixin })
+	inputs.property('gitSha', providers.provider { stampGit('rev-parse', 'HEAD') })
+	inputs.property('gitShort', providers.provider { stampGit('rev-parse', '--short', 'HEAD') })
+	inputs.property('dirty', providers.provider { stampGit('status', '--porcelain').isEmpty() ? 'false' : 'true' })
+	inputs.property('sourcesFingerprint', providers.provider { stampSourcesFingerprint(stampSourceFiles()) })
+	inputs.property('sourcesManifest', providers.provider { stampSourcesManifest(stampSourceFiles()) })
+	inputs.files(pluginSourceTree)
+	// The `pre` hashes are computed from the compiled classes, so the compile output is an input as well.
+	inputs.files(pluginClassesDir)
+	outputs.dir(stampDir)
+	doLast {
+		Map<String, String> sources = stampSourceFiles()
+		Map<String, String> classes = stampDirEntries(pluginClassesDir.get().asFile, [stampEntry])
+		if (classes.isEmpty()) {
+			throw new GradleException('[stamp] no compiled classes under ' + pluginClassesDir.get().asFile
+					+ '; the stamp would describe an empty product')
+		}
+		File target = stampFile.get().asFile
+		target.parentFile.mkdirs()
+		target.setText(stampTextFor(sources, classes, 'jar'), 'UTF-8')
+		logger.lifecycle("[stamp] wrote ${stampEntry}: product.id=${productIds.get().pluginMixin}"
+				+ " classes=${classes.size()} entries=${stampEntriesDigest(classes).substring(0, 16)}…")
+	}
+}
+
+/**
+ * The directory form of the product is `build/classes/java/main`, and a classpath-directory product has to be able
+ * to name itself too. So the same stamp is written there with `stamp.form=dir`; everything else (product id, source
+ * axes, entry digest, per-class hashes) comes from the same helpers, so the two forms cannot drift.
+ *
+ * <p>No declared output on purpose, exactly like the agent side: the file lands inside the classes directory that
+ * every consumer of this module reads, and declaring it as an output makes Gradle reject those consumers as
+ * implicit-dependency violations. It is a dependency of `jar` rather than a finalizer of `classes`, because a
+ * finalizer is skipped when the finalized task is up-to-date - and then a classpath-directory product would have no
+ * stamp at all. The jar excludes this exact file (see below), so its presence cannot reach the archive.</p>
+ */
+def pluginDirStampFile = layout.buildDirectory.file("classes/java/main/${stampEntry}")
+tasks.register('writePluginDirStamp') {
+	group = 'build'
+	description = 'Writes the directory-form stamp into the classes output (classpath-directory product)'
+	dependsOn tasks.named('generatePluginStamp')
+	doLast {
+		Map<String, String> sources = stampSourceFiles()
+		Map<String, String> classes = stampDirEntries(pluginClassesDir.get().asFile, [stampEntry])
+		if (classes.isEmpty()) {
+			throw new GradleException('[stamp] no compiled classes under ' + pluginClassesDir.get().asFile)
+		}
+		File target = pluginDirStampFile.get().asFile
+		target.parentFile.mkdirs()
+		target.setText(stampTextFor(sources, classes, 'dir'), 'UTF-8')
+		logger.lifecycle("[stamp] wrote the directory-form stamp into the classes output"
+				+ " (form=dir, classes=${classes.size()})")
+	}
+}
+tasks.named('jar') {
+	dependsOn tasks.named('writePluginDirStamp')
+	// The classes output holds a form=dir stamp; the archive must carry the form=jar one from the resource
+	// directory instead. Excluding this exact file (not the path) leaves the resource copy in place, so the
+	// archive keeps exactly one stamp entry.
+	exclude { it.file.absolutePath == pluginDirStampFile.get().asFile.absolutePath }
+}
+
+// Both of these are required: the srcDir alone leaves processResources without a producer, and the
+// dependsOn alone leaves the resource out of the archive. Gradle reports the first case as an
+// implicit-dependency violation, which is precisely the failure mode a doLast rewrite cannot show.
+sourceSets.main.resources.srcDir(stampDir)
+tasks.named('processResources') {
+	dependsOn tasks.named('generatePluginStamp')
+}
+// `withSourcesJar()` puts the generated resource into `sourcesJar`'s input tree as well, and Gradle
+// refuses to run a task that consumes another task's output without an edge (the same validation that
+// makes this wiring auditable). The stamp describes the jar, so it is excluded from the sources
+// artefact; the dependency edge stays so the validation is satisfied by a real edge, not by exclusion.
+tasks.named('sourcesJar') {
+	dependsOn tasks.named('generatePluginStamp')
+	exclude stampEntry
+}
+
+tasks.register('verifyPluginStamp') {
+	group = 'verification'
+	description = 'Re-enumerates the final jar and compares it with the stamp the jar carries'
+	dependsOn tasks.named('jar')
+	// The stamp and the archive are inputs. `check` can run without regenerating the resource (cache
+	// hit), and a verifier that read the previous round's stamp would pass for the wrong reason.
+	inputs.file(stampFile)
+	inputs.files(pluginJarFile)
+	inputs.files(pluginSourceTree)
+	inputs.files(pluginClassesDir)
+	doLast {
+		File jar = pluginJarFile.get().asFile
+		if (!jar.isFile()) throw new GradleException("[stamp] the plugin jar is missing: ${jar}")
+		String text
+		def zip = new java.util.zip.ZipFile(jar)
+		try {
+			def entry = zip.getEntry(stampEntry)
+			if (entry == null) throw new GradleException("[stamp] ${jar.name} carries no ${stampEntry}")
+			text = new String(zip.getInputStream(entry).bytes, 'UTF-8')
+		} finally {
+			zip.close()
+		}
+		Map<String, String> fields = new java.util.TreeMap<>()
+		text.readLines().each { String line ->
+			int eq = line.indexOf('=')
+			if (eq > 0) fields.put(line.substring(0, eq), line.substring(eq + 1))
+		}
+		List<String> failures = []
+		String expectedId = productIds.get().pluginMixin
+		if (fields.get('stamp.schema') != '1') failures.add("stamp.schema is ${fields.get('stamp.schema')}")
+		if (fields.get('stamp.product.id') != expectedId) {
+			failures.add("stamp.product.id is ${fields.get('stamp.product.id')}, expected ${expectedId}")
+		}
+		if (fields.get('stamp.form') != 'jar') failures.add("stamp.form is ${fields.get('stamp.form')}")
+		if (fields.get('stamp.built.at') != null) failures.add('stamp.built.at is present (it must not be)')
+
+		// Source axes: recomputed from the tree as it is now.
+		Map<String, String> sources = stampSourceFiles()
+		if (fields.get('stamp.sources.fingerprint') != stampSourcesFingerprint(sources)) {
+			failures.add('stamp.sources.fingerprint does not match the current sources')
+		}
+		if (fields.get('stamp.sources.manifest') != stampSourcesManifest(sources)) {
+			failures.add('stamp.sources.manifest does not match the current sources')
+		}
+
+		// Archive axes: re-enumerated from the final jar, not read back from the generated resource.
+		Map<String, String> jarEntries = stampJarEntries(jar, [stampEntry, 'META-INF/MANIFEST.MF'])
+		String entriesDigest = stampEntriesDigest(jarEntries)
+		if (fields.get('stamp.product.entries.sha256') != entriesDigest) {
+			failures.add('stamp.product.entries.sha256 does not match the archive'
+					+ " (declared=${fields.get('stamp.product.entries.sha256')} actual=${entriesDigest})")
+		}
+
+		// Class axes: the compiled set and the archived set must be the same set of bytes.
+		Map<String, String> compiled = stampDirEntries(pluginClassesDir.get().asFile, [stampEntry])
+		int declaredCount = (fields.get('stamp.classes.count') ?: '0') as int
+		if (declaredCount != compiled.size()) {
+			failures.add("stamp.classes.count is ${declaredCount}, compiled classes are ${compiled.size()}")
+		}
+		compiled.keySet().each { String resource ->
+			String archived = jarEntries.get(resource)
+			if (archived == null) {
+				failures.add("compiled class ${resource} is not in the jar")
+			} else if (fields.get("stamp.class.${resource}.post") != archived) {
+				failures.add("stamp.class.${resource}.post does not match the jar entry")
+			}
+			if (fields.get("stamp.class.${resource}.pre") != compiled.get(resource)) {
+				failures.add("stamp.class.${resource}.pre does not match the compiled bytes")
+			}
+		}
+		jarEntries.keySet().each { String entry ->
+			if (entry.endsWith('.class') && !compiled.containsKey(entry)) {
+				failures.add("jar entry ${entry} is not a compiled class of this build")
+			}
+		}
+
+		// The archive manifest is excluded from the entries digest (it is written by the archive task after the
+		// stamp exists, so no stamp could ever cover it), which makes checking it here mandatory rather than optional.
+		def zipForManifest = new java.util.zip.ZipFile(jar)
+		try {
+			def manifestEntry = zipForManifest.getEntry('META-INF/MANIFEST.MF')
+			if (manifestEntry == null) {
+				failures.add('the archive carries no META-INF/MANIFEST.MF')
+			} else {
+				String manifest = new String(zipForManifest.getInputStream(manifestEntry).bytes, 'UTF-8')
+				if (!manifest.contains('Remold-Plugin-Class: remold.mixin.MixinHotswapPlugin')) {
+					failures.add('the manifest does not declare Remold-Plugin-Class')
+				}
+				if (!manifest.contains('Remold-Plugin-Name: mixin')) {
+					failures.add('the manifest does not declare Remold-Plugin-Name')
+				}
+			}
+		} finally {
+			zipForManifest.close()
+		}
+
+		// Directory form uses the same canonicalisation. Today the plugin ships no resources, so the
+		// directory digest equals the digest of the jar's class entries; the jar additionally carries
+		// MANIFEST.MF and the stamp, both excluded above (that asymmetry is by design).
+		String dirDigest = stampEntriesDigest(compiled)
+		Map<String, String> jarClasses = jarEntries.findAll { it.key.endsWith('.class') }
+		if (dirDigest != stampEntriesDigest(jarClasses)) {
+			failures.add("directory-form digest ${dirDigest} does not match the jar's class entries")
+		}
+
+		if (!failures.isEmpty()) {
+			throw new GradleException("[stamp] ${jar.name} does not match its stamp:\n  - "
+					+ failures.join('\n  - '))
+		}
+		logger.lifecycle("[stamp] OK ${jar.name}: product.id=${fields.get('stamp.product.id')}"
+				+ " classes=${declaredCount} entries=${entriesDigest.substring(0, 16)}…"
+				+ " dirEntries=${dirDigest.substring(0, 16)}…"
+				+ " sources=${fields.get('stamp.sources.fingerprint').substring(0, 16)}…")
+	}
+}
+
+// `jar` deliberately does NOT depend on the verifier: producing the artefact is not the same claim as
+// "this artefact is what it says it is". `check` and every publishing path make that claim.
+tasks.named('check') { dependsOn 'verifyPluginStamp' }
+tasks.named('assemble') { dependsOn 'verifyPluginStamp' }
+tasks.matching { it.name == 'publish' || it.name == 'publishToMavenLocal' }.configureEach {
+	dependsOn 'verifyPluginStamp'
+}

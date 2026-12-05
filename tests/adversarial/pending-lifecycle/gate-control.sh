@@ -27,7 +27,7 @@ TESTS_CLASSES="$ROOT/tests/build/classes/java/main"
 
 [ -x "$JBR/bin/java" ] || { echo "GATE-SKIP: no JBR at $JBR" >&2; exit 3; }
 [ -f "$JAR" ] || { echo "GATE-INCONCLUSIVE: missing $JAR (run run.sh once)" >&2; exit 3; }
-[ -d "$B/probe" ] && [ -f "$B/probe/StampGate.class" ] || {
+[ -d "$B/probe" ] && [ -f "$B/probe/CarrierStampGate.class" ] || {
   echo "GATE-INCONCLUSIVE: the carrier is not compiled ($B/probe); run run.sh --strict once first" >&2; exit 3; }
 ASM="$(find "${GRADLE_USER_HOME:-$HOME/.gradle}/caches" -name 'asm-9*.jar' 2>/dev/null | grep -v sources | head -1)"
 [ -n "$ASM" ] || { echo "GATE-INCONCLUSIVE: no asm-9*.jar in the Gradle cache" >&2; exit 3; }
@@ -75,7 +75,7 @@ judge() {
   label="$1"; agent="$2"; log="$OUT/$label.log"
   # The agent jar goes on the classpath so the gate locates the product through the CodeSource of a class that lives
   # in it - the same path the carrier's own preflight uses when it is started with -javaagent.
-  timeout 120 "$JBR/bin/java" -cp "$B/probe:$TESTS_CLASSES:$agent:$ASM" StampGate "$label" > "$log" 2>&1
+  timeout 120 "$JBR/bin/java" -cp "$B/probe:$TESTS_CLASSES:$agent:$ASM" CarrierStampGate "$label" pending-lifecycle > "$log" 2>&1
   rc=$?
   verdict="$(sed -n "s/^OBS $label\.gate\.verdict = //p" "$log" | tail -1)"
   reason="$(sed -n "s/^OBS $label\.gate\.reason = //p" "$log" | tail -1)"

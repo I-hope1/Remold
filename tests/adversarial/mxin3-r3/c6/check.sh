@@ -9,9 +9,17 @@ C6="$(cd "$(dirname "$0")" && pwd)"
 B="${C6_TMP:-/tmp/c6run}"
 
 AGENT="$REPO_ROOT/core/build/libs/remold-agent.jar"
-PLUGIN=$(ls "$REPO_ROOT"/plugin-mixin/build/libs/remold-plugin-mixin-*.jar 2>/dev/null | head -1)
+# The glob also matches the -sources jar, and lexicographically "…-sources.jar" sorts before "….jar":
+# picking the first match silently put the sources jar on the classpath and the probe died with
+# ClassNotFoundException for the very class it means to drive. Prefer the binary jar explicitly, and
+# fail closed on the harness rather than turning this into an assertion failure.
+PLUGIN=$(ls "$REPO_ROOT"/plugin-mixin/build/libs/remold-plugin-mixin-*.jar 2>/dev/null | grep -v -- '-sources' | head -1)
 [ -f "$AGENT" ] || { echo "NOT_BUILT: $AGENT (run :core:shadowJar first)"; exit 5; }
 [ -n "$PLUGIN" ] || { echo "NOT_BUILT: plugin-mixin jar (run :plugin-mixin:jar first)"; exit 5; }
+if ! unzip -l "$PLUGIN" 2>/dev/null | grep -q 'remold/mixin/MixinHotSwap.class'; then
+	echo "NOT_BUILT: $PLUGIN does not carry remold/mixin/MixinHotSwap.class (harness problem, not an assertion)"
+	exit 5
+fi
 
 deps() {
 	find "$HOME/.gradle/caches" -name "$1" 2>/dev/null | grep -v sources | head -1

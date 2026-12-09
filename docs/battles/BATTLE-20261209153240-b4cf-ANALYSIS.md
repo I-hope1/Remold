@@ -1,5 +1,7 @@
 # 战报 · 战役 battle-20261209153240-b4cf
 
+> **文档类型**：审计记录（战役实证战报；全局实现状态以 [docs/status.md](../status.md) 为准）
+
 > 生成时间 2026-12-09T15:55:32.842Z · 阶段 reported-gaps · 基线 feat/mxin3-c6-final@f00bcae12a9a · 证据 10 条（已作废 0）
 
 ## 1. 目标

@@ -72,6 +72,14 @@ for (String name : batch) {                    // ← 真正的执行循环：�
 **判红输入（本批未执行，如实记）**：夹具触发 `A` 先、`B` 后，而期望常量写成 `B, A` ⇒ observed `A, B` ≠ expected `B, A` ⇒ **必须 exit 1**。
 在真实夹具里这条等价于「把 `PENDING` 换成 `HashSet` 后 observed 偏离 expected」。
 
+## 0c. C6 批次（`task-92`）如何推进
+
+本批（`42-mxin3-c6-flush-order.md`）的目标是把 §0b 的结论做成夹具。**已核实的三项要件**：产品入队入口
+`handleIfMixin` 存在；`flushPendingTargets` 迭代 `new ArrayList<>(PENDING)` 快照（两顺序同源）；`ClassFileTransformer`
+可在 `classBeingLoadHook` 回调里按 `classBeingRedefined` 记录 redefine 顺序（标准 JVMTI 通道，不读私有集合）。
+**仍缺**：三 host 一次 flush 的驱动（mixin 配置 ×3、mixin 字节 ×3、`handleIfMixin` 序列、flush 完成同步）。
+因此本节**不覆盖**下方 INCONCLUSIVE 结论——它仍然有效；新增记录见 42 号文档 §1、§5。
+
 ## 1. 契约性质判定（引 23 号原文）
 
 `docs/adversarial/23-mx-inv3-state-contract.md` 第 46 行，C6 原文逐字：

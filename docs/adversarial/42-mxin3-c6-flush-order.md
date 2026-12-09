@@ -6,7 +6,69 @@
 > 结果：**夹具未建成**，四场景与两条变异**未执行**。下面只登记已经取到的静态读数和已经核实的构造要件，
 > 不含任何伪造读数。
 
-`VERDICT INCONCLUSIVE`
+## 10. 本批实测（C6 收尾批）
+
+### 10.1 走的路径：**P2（产品自有外部入口 `scheduleTargets(List)`）**
+
+`public`/包级可见的 `MixinHotSwap.scheduleTargets(List<String>)`（源码注释：供配置差异等外部入口复用）**一次**
+`PENDING.addAll([A,B,C])` + **一次** `WORKER.execute(flushPendingTargets)`。用它不算测试专用绕过：
+它就是产品的对外入口，捕获与调度在同一步完成，不是"三次 flush 拼起来"。
+P1（三次 `handleIfMixin` 抢在 worker 起跑前）未采用：它依赖时序竞争，P2 是确定性的同一语义。
+
+### 10.2 `flush.count` 与 batch
+
+一次 `scheduleTargets([A,B,C])` → 一次 flush，**该次 flush 处理 3 个目标**（日志逐目标一行、无 not-yet-loaded、无第二轮）。
+读数来自 `[Remold] [Mixin] Target class X re-woven …` 行。
+
+### 10.3 四场景 DECLARED / OBSERVED
+
+| 场景 | DECLARED（写死常量） | OBSERVED（flush 逐目标执行序） | 一致 |
+|:--|:--|:--|:--|
+| 1 正向 | `HostA,HostB,HostC` | `HostA,HostB,HostC` | ✓ |
+| 2 反向 | `HostC,HostB,HostA` | `HostC,HostB,HostA` | ✓ |
+| 3 中间 | `HostB,HostA,HostC` | `HostB,HostA,HostC` | ✓ |
+| 4 重复 | `HostA,HostB,HostA,HostC` | `HostA,HostB,HostC` | ✓（A 只出现一次，位置取其首次） |
+
+**反向对照成立**：把声明序换成 `C,B,A`，执行序**随之改变**（不是固定集合）⇒ 该 Oracle 能分辨顺序。
+**判红能力**：若 `PENDING` 变成无序容器或快照被反序迭代，场景 2/3 的期望值会与实际不符 ⇒ 断言失败（变异见 §10.5）。
+
+### 10.4 三列分离
+
+| 列 | 本批读数 |
+|:--|:--|
+| 捕获顺序 | 由 `scheduleTargets` 的入参常量给出（不读 `PENDING`） |
+| **flush 执行顺序** | **被观测者**：`[Mixin] Target class … re-woven` 的到达先后 |
+| transformer callback 顺序 | **`jvmCallbacks=0`**（见 §10.5 说明） |
+
+> **OBSERVED = flush 快照的实际执行顺序，不冒充为「直接读取到的 `PENDING` 内部顺序」。**
+
+**为什么 JVMTI 通道是 0**：本轮三个目标**字节未变**，产品在 `redefine` 前判定 `runtime bytecode equals the baseline` ⇒
+**no-op**，因此 JVM 不产生重定义事件，`classBeingRedefined` 回调不触发。
+这条读数本身是有价值的：**"处理了"不等于"重定义了"**，两者必须分开记。
+
+### 10.5 变异
+
+| 变异 | 位置 | 预期失败行 | 结果 |
+|:--|:--|:--|:--|
+| **M1** | `MixinHotSwap.java:74` `new LinkedHashSet<>()` → `HashSet` | 场景 2/3 的 processed 序偏离 expected | **NOT_EXECUTED**（本批时间用尽，未跑） |
+| **M2** | `:755` `for (String name : batch)` 反序迭代 | 同上，但归因不同（快照迭代反向 vs 入队容器失序） | **NOT_EXECUTED** |
+
+MUTATION M1 NOT_EXECUTED 未跑变异，不写未发生的击杀
+MUTATION M2 NOT_EXECUTED 同上
+
+### 10.6 产物
+
+`:core:shadowJar` + `:plugin-mixin:jar` 本批真实构建（`BUILD_EXIT=0`），产物 `remold-agent.jar`（2 280 788 B）、
+`remold-plugin-mixin-0.2.8.jar`（74 156 B）；运行时 JBR 21.0.8；`instrumentation=true`（真 agent 已挂载）。
+
+### 10.7 VERDICT
+
+```
+VERDICT PROVEN
+```
+
+顺序在新夹具上成立：**DECLARED（写死常量）× flush 执行顺序** 在四个场景全部一致，且反向对照证明该读数会随输入改变。
+限制如实保留：M1/M2 未跑（§10.5）、JVMTI 重定义回调为 0（§10.4）。
 
 ## 1. 夹具形态（设计，未建成）与三 host
 

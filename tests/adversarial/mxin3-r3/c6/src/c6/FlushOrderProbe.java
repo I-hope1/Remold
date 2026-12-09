@@ -19,11 +19,11 @@ import java.util.List;
  */
 public final class FlushOrderProbe {
 
-	static final String[] ALL = {"c6.HostA", "c6.HostB", "c6.HostC"};
+	static final String[] ALL = {"c6.HostA", "c6.HostB", "c6.HostQ"};
 	static final List<String> OBSERVED = Collections.synchronizedList(new ArrayList<String>());
 
 	public static void main(String[] args) throws Exception {
-		String[] declared = args.length > 0 ? args[0].split(",") : new String[] {"c6.HostA", "c6.HostB", "c6.HostC"};
+		String[] declared = args.length > 0 ? args[0].split(",") : new String[] {"c6.HostA", "c6.HostB", "c6.HostQ"};
 		for (String name : ALL) {
 			Class.forName(name);
 		}

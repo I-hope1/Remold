@@ -79,6 +79,22 @@ rc=$?
 grep -E "^OBS|^PROBLEM|^PROBE" "$B/probe.log" | grep -vE "^OBS platform\.(classLoaderExceptions|transformerExceptions|urls)"
 readings=$(grep -c "^OBS " "$B/probe.log")
 
+if [ "$row" = "named" ]; then
+  # R41H: does a NAMED inner class avoid the random UUID in its generated name? Measured answer: it does not.
+  entry=$(grep -oE '^OBS named\.entry = original=[^ ]+ generated=[^ ]+ uuidSegment=[a-z]+' "$B/probe.log" | grep NestedHandler | head -1)
+  echo "named: ${entry:-<none>}"
+  case "$entry" in
+    *uuidSegment=true*)
+      echo "NOT_CONSTRUCTED: the named inner class also gets a random UUID segment appended"
+      echo "  (InnerClassInfo.getName -> getUniqueReference -> UUID.randomUUID), so the binary name is not stable"
+      echo "  across generations and 'same name, different bytes' cannot hold. ROUTE TERMINATE; see"
+      echo "  docs/adversarial/38-risk41-named-inner.md."
+      exit 4 ;;
+  esac
+  echo "INCONCLUSIVE: no generated entry for the named inner class was observed."
+  exit 4
+fi
+
 if [ "$row" = "dual" ]; then
   # R41G: can the same session hold v1 and v2 of one synthetic class (same binary name, different bytes)?
   # Feasibility is decided by Mixin's own naming: getUniqueReference() appends UUID.randomUUID(), so the name is

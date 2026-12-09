@@ -14,7 +14,7 @@ C2\tBLOCKED 置位/延后清除\tINCONCLUSIVE\tisBlocked=false\t缺合成类闸�
 C3\t同签名不重复评估\tINCONCLUSIVE\tgateRejected=0\t同 C2 前提
 C4\t换候选后同会话自愈\tHELD(layout-gate layer)\treject-then-legal GREEN\tBLOCKED 清除分支未执行
 C5\t被拒轮零部分应用\tHELD\tredefinitions 1/1 + trace 未变\t
-C6\t列表去重保序\tHELD(structural)\tLinkedHashSet :74 + DUP 变异\t无独立顺序读数
+C6\t列表去重保序\tPROVEN\tscheduleTargets 一次入队 + 一次 flush + 四场景 + M1/M2 KILLED（42-… §10/§11；PR #151/#152）\ttransformer callback=0：未证真实 redefine 事件顺序
 C7\t捕获在 reload 成功后\tPARTIAL\treject-only pending.after 空\t快照推进无 Oracle -> INCONCLUSIVE 半句
 C8\t无基线条目要求重启\tINCONCLUSIVE\t:645-646 仅代码\t同风险 41
 DIRSTAMP\twritePluginDirStamp 无 output 且只被 jar 依赖\tFIXED\treject-only exit 3 -> 0\tclasses.dependsOn（不声明 output，理由见 §6）

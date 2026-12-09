@@ -31,6 +31,26 @@ i=$(grep -c 'PENDING_INNER = new LinkedHashMap<>' "$SWAP")
 echo "structure.pending.linkedHashSet=$p structure.pendingInner.linkedHashMap=$i"
 [ "$p" -ge 1 ] && [ "$i" -ge 1 ] || fail=1
 
+echo "== carrier survey (paths verified, not guessed)"
+for p in tests/adversarial/mx-inv3-r2/run.sh tests/adversarial/pending-lifecycle/run.sh tests/adversarial/mixin-capture/run.sh; do
+  if [ -f "$REPO_ROOT/$p" ]; then echo "carrier.present=$p"; else echo "carrier.absent=$p"; fi
+done
+# What each one can actually do for C6, verified by reading it:
+#   mx-inv3-r2        : source-grep contract rows, no runtime sequence
+#   pending-lifecycle : per-row sub-JVM real agent, but it drives the CORE patch ledger, not MixinHotSwap's
+#                       capture list, so it cannot observe capture-list order
+#   mixin-capture     : real Mixin session, single host, no multi-target flush
+echo "carrier.multiTargetFlush=none"
+
+echo "== the input this Oracle must go red on (specified, not yet executable)"
+cat <<'TXT'
+declared order  : B then A
+trigger order   : A first, B second
+=> capture list (the subject) would read B,A while the runtime trace reads A,B
+=> the assertion "trace == declared" is FALSE, so the row must exit 1. If it stays green on this input, the Oracle is
+   measuring something else (e.g. the trace twice, or the capture list twice) and constrains nothing.
+TXT
+
 echo "== the two independent readings C6 still needs"
 cat <<'TXT'
 expected  = the order the fixture DECLARES its targets (a constant in the fixture, not read back from PENDING)
@@ -47,4 +67,4 @@ fi
 echo "INCONCLUSIVE: C6 states an order (contract.statesOrder=true) and the containers are ordered, but this tree has"
 echo "  no multi-target flush harness, so neither the declared-order reading nor the redefine-order reading exists."
 echo "  Building one is the next step; see docs/adversarial/39-mxin3-r3-c6-order.md."
-exit 4
+exit 5

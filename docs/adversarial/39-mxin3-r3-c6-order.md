@@ -8,6 +8,37 @@
 
 `VERDICT INCONCLUSIVE`
 
+## 0. R3A2 修正记录（本批新增，旧结论保留在下方作为历史）
+
+**① 路径笔误（已纠正）**：上一批写「`mxin3-r2` 是空目录」是**我的笔误**——真实目录是 `tests/adversarial/mx-inv3-r2/`
+（带连字符），它存在且有 `run.sh` / `README.md`。**`NOT_CONSTRUCTED` 只能用于「产品/平台机制不提供」，不能用于「我没找到」**，
+所以那条表述本身是错的，本批先核对路径再判定。
+
+**② 真实载体核对（逐个实测，不是照抄）**：
+
+| 载体 | 是否存在 | 对 C6 是否可用 | 原因 |
+|:--|:--|:--|:--|
+| `tests/adversarial/mx-inv3-r2/run.sh` | **存在** | **不可用** | 它是源码 grep 型契约 row，没有运行期序列 |
+| `tests/adversarial/pending-lifecycle/run.sh` | **存在**（每 row 一个子 JVM、真 agent、17 个 row） | **不可用** | 它驱动的是**核心 patch 台账**（`PENDING`/`PENDING_INNER` 之外的 pending 生命周期），**不是 `MixinHotSwap` 的捕获列表**；主体不对 |
+| `tests/adversarial/mixin-capture/run.sh` | **存在** | **不可用** | 真实 Mixin 会话，但**单 host**，没有多目标同轮 flush |
+
+载体读数（`check.sh`）：`carrier.present` 三条全为真、`carrier.multiTargetFlush=none`。
+
+**③ 结论更新：不是路径问题，也不是机制不支持，而是「没有多目标 flush 载体」。**
+产品侧机制是有的——`MixinHotSwap.flushPendingTargets` 逐目标迭代（`:360`/`:509` 提交到 `WORKER`），
+所以 C6 的顺序**可观测**；缺的是**一次 flush 里 ≥3 个目标**的夹具（现有三个载体都做不到）。
+按 BRIEF 的区分：这既不是「机制不支持」（→ 不用 `NOT_CONSTRUCTED`），也不是「找错路径」（→ 路径已核实），
+因此结论仍是 `INCONCLUSIVE`，但理由换成了准确的那一条。
+
+**④ 本 Oracle 在什么输入下会判红（BRIEF 要求的必答行）**：
+
+> **声明顺序 `B, A`；触发顺序 `A` 先、`B` 后。**
+> 此时捕获列表（被测对象）读作 `B, A`，运行轨迹读作 `A, B`，断言 `trace == declared` 为 **false** ⇒ 该 row 必须 **exit 1**。
+> 若在这个输入上仍然是绿的，说明它把轨迹或捕获列表自己跟自己比了一遍，**对 C6 没有任何约束力**。
+
+**⑤ 退出码**：`--only c6` 经 R3B 的派发器得到 **exit 5 + `ROW c6: INCONCLUSIVE`**（派发器把 5 定义为 INCONCLUSIVE、4 定义为
+NOT_CONSTRUCTED）。这里**故意用 5 而不是 4**：机制在、载体缺，属 INCONCLUSIVE；用 4 会把「我没建载体」错记成「机制不支持」。
+
 ## 1. 契约性质判定（引 23 号原文）
 
 `docs/adversarial/23-mx-inv3-state-contract.md` 第 46 行，C6 原文逐字：
@@ -77,13 +108,16 @@
 VERDICT INCONCLUSIVE
 ```
 
+（**本行覆盖 R3A 的同名结论，但结论值没变**：R3A 的理由是"没载体"，其中掺了路径笔误；R3A2 已把理由修正为
+"机制在、多目标载体缺"，并给出可判红的具体输入。旧结论与旧理由保留在 §0 作为历史。）
+
 契约写了顺序（§1），但**两个独立读数都不存在**：本树没有多目标 flush 载体（现有 `tests/adversarial/` 下
 `mxin3-r2` 为空目录，`mixin-capture` 属另一批次 R3B 的写域），因此不能把「容器是 `LinkedHashSet`」当成顺序证据。
 
 ## 8. 未覆盖
 
 - `expected`（声明顺序常量）与 `observed`（redefine 调用次序）两个读数、四个场景、反向对照、两条变异：**全部未执行**。
-- 载体 `tests/adversarial/mxin3-r3/c6/run.sh` 当前只做两件事：核对契约原文措辞、核对矩阵引用的结构事实；两者任一
-  不成立即 **exit 1**（fail-closed），两者都成立但仍无行为读数 ⇒ **exit 4 + `INCONCLUSIVE:`**。
+- 载体 `tests/adversarial/mxin3-r3/c6/check.sh`（派发器要求 `check.sh`）当前只做三件事：核对契约原文措辞、核对矩阵引用的结构事实；任一
+  不成立即 **exit 1**（fail-closed），都成立但仍无行为读数 ⇒ **exit 5 + `INCONCLUSIVE:`**；另有载体核对与判红输入说明。
 - 未触碰 `30-mxin3-r2-contracts.md` 与 `tests/adversarial/mixin-capture/**`（R3B 写域）；未改产品代码。
 - Fabric/NeoForge、JBR 17、Windows 路径：未执行。

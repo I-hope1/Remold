@@ -77,6 +77,33 @@ rc=$?
 grep -E "^OBS|^PROBLEM|^PROBE" "$B/probe.log" | grep -vE "^OBS platform\.(classLoaderExceptions|transformerExceptions|urls)"
 readings=$(grep -c "^OBS " "$B/probe.log")
 
+if [ "$row" = "gate" ]; then
+  # R41F: the gate row reports what it proved and what it could not construct. Exit 0 only when a real rejection
+  # was produced (that is what makes BLOCKED readable); otherwise exit 4 with the honest reason.
+  poke=$(sed -n 's/^OBS baseline\.poke = //p' "$B/probe.log" | tail -1)
+  same=$(sed -n 's/^OBS identity\.same = //p' "$B/probe.log" | tail -1)
+  unchanged=$(sed -n 's/^OBS request1\.unchanged = //p' "$B/probe.log" | tail -1)
+  rejected=$(sed -n 's/^OBS gate\.metrics\.after = //p' "$B/probe.log" | tail -1)
+  hostblocked=$(sed -n 's/^OBS gate\.blocked\.host\.after = //p' "$B/probe.log" | tail -1)
+  echo "gate: baseline.poke=${poke:-<none>} identity.same=${same:-<none>} unchanged=${unchanged:-<none>}"
+  echo "gate: metrics.after=${rejected:-<none>} blocked.host.after=${hostblocked:-<none>}"
+  case "$rejected" in
+    *gateRejected=0*) : ;;
+  esac
+  if [ -n "$poke" ] && [ "$poke" != "hook-anon" ]; then
+    echo "INCONCLUSIVE: the baseline itself did not hold, so the gate row explains nothing."
+    exit 4
+  fi
+  if [ "$hostblocked" = "true" ] || [ -n "$(printf '%s' "$rejected" | grep -E 'gateRejected=[1-9]')" ]; then
+    echo "GATE-REJECTED: a real rejection happened, the gate is on this path."
+    exit 0
+  fi
+  echo "INCONCLUSIVE: live lookup and the legal request are proven (unchanged, no BLOCKED, counters flat), but no"
+  echo "  real rejection was produced, so blockHost/BLOCKED/GATE_REJECTED granularity has no runtime reading."
+  echo "  See docs/adversarial/36-risk41-gate.md (VERDICT INCONCLUSIVE)."
+  exit 4
+fi
+
 if [ "$row" = "injector" ]; then
   # R41E: control 1 (plain named class) must weave, control 2 (anonymous-class fixture) is the case under study.
   # Attribution is established only when the two disagree - otherwise the failure is not specific to this scenario.

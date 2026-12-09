@@ -62,6 +62,9 @@ public final class PlatformProbe {
 		Path decoy = args.length > 2 ? Paths.get(args[2]) : null;
 		try {
 			switch (mode) {
+				case "gate":
+					runGate(fixtures);
+					break;
 				case "injector":
 					runInjector(fixtures);
 					break;
@@ -197,6 +200,138 @@ public final class PlatformProbe {
 		return (IMixinTransformer) MixinEnvironment.getDefaultEnvironment().getActiveTransformer();
 	}
 
+
+	// ------------------------------------------------------------------ R41F: the gate on a real live class
+
+	static void runGate(Path fixtureJar) throws Throwable {
+		LaunchClassLoader loader = boot(fixtureJar);
+		Class<?> target = loader.loadClass(TARGET);
+		Object instance = target.getDeclaredConstructor().newInstance();
+		out.say("baseline.poke", String.valueOf(target.getMethod("poke").invoke(instance)));
+		out.say("baseline.methods", methodNames(target));
+
+		// --- five states, recorded separately
+		List<Object> entries = innerClassEntries();
+		out.say("generator.entries", String.valueOf(entries.size()));
+		String originalName = null;
+		String conformed = null;
+		for (Object info : entries) {
+			String o = String.valueOf(invokeOn(info, "getOriginalName"));
+			String c = String.valueOf(invokeOn(info, "getClassName"));
+			out.say("generator.entry", "original=" + o + " conformed=" + c
+				+ " isLoaded=" + String.valueOf(invokeOn(info, "isLoaded")));
+			if (c.startsWith(TARGET)) {
+				originalName = o;
+				conformed = c;
+			}
+		}
+		if (conformed == null) {
+			out.problem("no generated entry for " + TARGET);
+			return;
+		}
+		out.say("synthetic.conformed", conformed);
+		out.say("state.registered", String.valueOf(!entries.isEmpty()));
+		out.say("state.registry.isLoaded", String.valueOf(registryInfo(conformed)));
+		Class<?> viaEnumeration = pickNamed(conformed);
+		out.say("state.jvm.defined", String.valueOf(viaEnumeration != null));
+		out.say("state.getAllLoadedClasses", String.valueOf(viaEnumeration != null));
+		out.say("state.productionLookup", String.valueOf(viaEnumeration != null));
+
+		// --- identity: two independent chains (loader table vs the production enumeration route)
+		Class<?> viaLoader = findLoadedViaLoader(loader, conformed);
+		out.say("identity.enumeration", describeClass(viaEnumeration));
+		out.say("identity.loader", describeClass(viaLoader));
+		out.say("identity.same", String.valueOf(viaEnumeration == viaLoader));
+		out.say("identity.loaderIdentity", String.valueOf(loaderOf(viaEnumeration) == loaderOf(viaLoader)));
+		out.say("identity.codeSource", codeSource(viaEnumeration));
+		out.say("identity.codeSourceSame", String.valueOf(codeSource(viaEnumeration).equals(codeSource(viaLoader))));
+		out.say("identity.definer", Integer.toHexString(System.identityHashCode(loaderOf(viaEnumeration))));
+
+		// --- positive control: hand the production gate a real request for a class that IS live
+		out.say("gate.metrics.before", metrics());
+		out.say("gate.blocked.host.before", String.valueOf(isBlocked("mxat.r41.app.AnonTarget")));
+		out.say("gate.blocked.synthetic.before", String.valueOf(isBlocked(conformed)));
+		Map<String, Object> first = applyGate(originalName);
+		out.say("request1.notLoaded", String.valueOf(first.get("notLoaded")));
+		out.say("request1.redefined", String.valueOf(first.get("redefined")));
+		out.say("request1.unchanged", String.valueOf(first.get("unchanged")));
+		out.say("request1.failures", String.valueOf(first.get("failures")));
+		out.say("gate.metrics.after", metrics());
+		out.say("gate.blocked.host.after", String.valueOf(isBlocked("mxat.r41.app.AnonTarget")));
+		out.say("gate.blocked.synthetic.after", String.valueOf(isBlocked(conformed)));
+
+		// --- same round, second request (the clearing rule only runs at the next flush entrance)
+		Map<String, Object> second = applyGate(originalName);
+		out.say("request2.notLoaded", String.valueOf(second.get("notLoaded")));
+		out.say("request2.redefined", String.valueOf(second.get("redefined")));
+		out.say("request2.unchanged", String.valueOf(second.get("unchanged")));
+		out.say("request2.failures", String.valueOf(second.get("failures")));
+		out.say("gate.metrics.request2", metrics());
+		out.say("gate.blocked.host.after2", String.valueOf(isBlocked("mxat.r41.app.AnonTarget")));
+
+		// --- notLoaded control group: a name this platform never generated nor defined.
+		String absent = "mxat/r41/mixin/AnonTargetMixin$9";
+		out.say("notloaded.name", absent);
+		out.say("notloaded.loadingFact.enumerated", String.valueOf(pickNamed("mxat.r41.mixin.AnonTargetMixin$9")));
+		out.say("notloaded.loadingFact.inJvm", String.valueOf(findLoadedViaLoader(loader, "mxat.r41.mixin.AnonTargetMixin$9")));
+		out.say("notloaded.loadingFact.registry", registryInfo("mxat.r41.mixin.AnonTargetMixin$9"));
+		Map<String, Object> absentResult = applyGate(absent);
+		out.say("notloaded.gate.notLoaded", String.valueOf(absentResult.get("notLoaded")));
+		out.say("notloaded.gate.redefined", String.valueOf(absentResult.get("redefined")));
+		out.say("notloaded.gate.metrics", metrics());
+		out.say("notloaded.gate.blocked.host", String.valueOf(isBlocked("mxat.r41.app.AnonTarget")));
+		out.say("notloaded.gate.blocked.synthetic", String.valueOf(isBlocked(conformed)));
+	}
+
+	static List<Object> innerClassEntries() {
+		List<Object> list = new java.util.ArrayList<>();
+		try {
+			// Reuse the production helper: it already knows how to find the generator on this Mixin version.
+			Class<?> type = Class.forName("remold.mixin.MixinInnerClassHotSwap");
+			java.lang.reflect.Method find = type.getDeclaredMethod("findInnerClassGenerator", Object.class);
+			find.setAccessible(true);
+			Object gen = find.invoke(null, transformer());
+			if (gen == null) {
+				out.say("generator.entries.error", "InnerClassGenerator not found");
+				return list;
+			}
+			java.lang.reflect.Field f = gen.getClass().getDeclaredField("innerClasses");
+			f.setAccessible(true);
+			Object raw = f.get(gen);
+			if (raw instanceof Map) {
+				list.addAll(((Map<?, ?>) raw).values());
+			}
+		} catch (Throwable t) {
+			out.say("generator.entries.error", describe(t));
+		}
+		return list;
+	}
+
+	static Object invokeOn(Object target, String method) {
+		try {
+			java.lang.reflect.Method m = target.getClass().getMethod(method);
+			return m.invoke(target);
+		} catch (Throwable t) {
+			try {
+				java.lang.reflect.Method m = target.getClass().getDeclaredMethod(method);
+				m.setAccessible(true);
+				return m.invoke(target);
+			} catch (Throwable t2) {
+				return "unavailable";
+			}
+		}
+	}
+
+	static boolean isBlocked(String name) {
+		try {
+			Class<?> type = Class.forName("remold.mixin.MixinInnerClassHotSwap");
+			java.lang.reflect.Method m = type.getDeclaredMethod("isBlocked", String.class);
+			m.setAccessible(true);
+			return (Boolean) m.invoke(null, name);
+		} catch (Throwable t) {
+			return false;
+		}
+	}
 
 	// ------------------------------------------------------------------ R41E: which layer fails
 

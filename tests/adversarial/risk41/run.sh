@@ -69,13 +69,29 @@ XML
 (cd "$B/fixture" && jar cfm "$B/fixtures.jar" MANIFEST.MF .)
 echo "fixtures: $(unzip -l "$B/fixtures.jar" | grep -c class) class(es)"
 row="${ONLY:-main}"
+probe_row="$row"
+[ "$row" = "dual" ] && probe_row="gate"   # dual reuses the gate probe's readings as its evidence base
 
 echo "== platform probe: $row"
-"$JAVA" -Dlog4j2.configurationFile="$B/log4j2.xml" -Dr41d.dir="$B/stages" -javaagent:"$CORE" -cp "$B/probe-classes:$CP" mxat.r41.PlatformProbe "$row" "$B/fixtures.jar" "$B/decoy.jar" \
+"$JAVA" -Dlog4j2.configurationFile="$B/log4j2.xml" -Dr41d.dir="$B/stages" -javaagent:"$CORE" -cp "$B/probe-classes:$CP" mxat.r41.PlatformProbe "$probe_row" "$B/fixtures.jar" "$B/decoy.jar" \
   > "$B/probe.log" 2>&1
 rc=$?
 grep -E "^OBS|^PROBLEM|^PROBE" "$B/probe.log" | grep -vE "^OBS platform\.(classLoaderExceptions|transformerExceptions|urls)"
 readings=$(grep -c "^OBS " "$B/probe.log")
+
+if [ "$row" = "dual" ]; then
+  # R41G: can the same session hold v1 and v2 of one synthetic class (same binary name, different bytes)?
+  # Feasibility is decided by Mixin's own naming: getUniqueReference() appends UUID.randomUUID(), so the name is
+  # random per generation and the pair cannot exist. This row reports that instead of building a look-alike.
+  v1=$(sed -n 's/^OBS synthetic\.conformed = //p' "$B/probe.log" | tail -1)
+  ftc=$(sed -n 's/^OBS gate\.metrics\.after = //p' "$B/probe.log" | grep -oE 'fieldTableChanged=[0-9]+' | tail -1)
+  gr=$(sed -n 's/^OBS gate\.metrics\.after = //p' "$B/probe.log" | grep -oE 'gateRejected=[0-9]+' | tail -1)
+  echo "dual: v1=${v1:-<none>} ${ftc:-fieldTableChanged=?} ${gr:-gateRejected=?}"
+  echo "INCONCLUSIVE: the anonymous class name ends in UUID.randomUUID() (InnerClassGenerator.getUniqueReference),"
+  echo "  so 'same binary name, different bytes' cannot be produced in this session; v2 is NOT_CONSTRUCTED and the"
+  echo "  rejection face keeps no runtime reading. See docs/adversarial/37-risk41-dual-mixin.md."
+  exit 4
+fi
 
 if [ "$row" = "gate" ]; then
   # R41F: the gate row reports what it proved and what it could not construct. Exit 0 only when a real rejection

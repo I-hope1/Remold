@@ -31,6 +31,12 @@ i=$(grep -c 'PENDING_INNER = new LinkedHashMap<>' "$SWAP")
 echo "structure.pending.linkedHashSet=$p structure.pendingInner.linkedHashMap=$i"
 [ "$p" -ge 1 ] && [ "$i" -ge 1 ] || fail=1
 
+echo "== the product entry that enqueues targets (verified, not guessed)"
+SWAP0="$REPO_ROOT/plugin-mixin/src/remold/mixin/MixinHotSwap.java"
+entry=$(grep -c 'public static boolean handleIfMixin' "$SWAP0")
+echo "product.enqueueEntry.handleIfMixin=$entry"
+[ "$entry" -ge 1 ] || { echo "ASSERTION FAILED: the enqueue entry moved; re-derive the fixture driver."; exit 1; }
+
 echo "== does the execution order equal the capture-list order?"
 SWAP2="$REPO_ROOT/plugin-mixin/src/remold/mixin/MixinHotSwap.java"
 snap=$(grep -c 'batch = new ArrayList<>(PENDING)' "$SWAP2")

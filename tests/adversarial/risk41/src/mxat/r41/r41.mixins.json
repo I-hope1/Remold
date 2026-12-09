@@ -3,6 +3,6 @@
   "minVersion": "0.8",
   "package": "mxat.r41.mixin",
   "compatibilityLevel": "JAVA_11",
-  "mixins": ["AnonTargetMixin", "PlainTargetMixin"],
+  "mixins": ["AnonTargetMixin", "PlainTargetMixin", "NamedTargetMixin"],
   "injectors": { "defaultRequire": 1 }
 }

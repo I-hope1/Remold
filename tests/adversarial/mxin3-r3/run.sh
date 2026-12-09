@@ -4,7 +4,7 @@
 # Usage: run.sh [--list] [--only <row>]
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
-ROWS="c7"
+ROWS="c7 c6"
 
 case "${1:-}" in
 	--list) printf '%s\n' $ROWS; exit 0 ;;

@@ -4,7 +4,7 @@
 # Usage: run.sh [--list] [--only <row>]
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
-ROWS="c7 c6"
+ROWS="c7 c6 m7"
 
 case "${1:-}" in
 	--list) printf '%s\n' $ROWS; exit 0 ;;
@@ -25,7 +25,7 @@ for row in $ROWS; do
 	case $rc in
 		0) echo "ROW $row: PROVEN" ;;
 		4) echo "ROW $row: NOT_CONSTRUCTED"; [ "$worst" -lt 4 ] && worst=4 ;;
-		5) echo "ROW $row: INCONCLUSIVE"; [ "$worst" -lt 3 ] && worst=5 ;;
+		5) echo "ROW $row: INCONCLUSIVE"; [ "$worst" -eq 0 ] && worst=5 ;;
 		*) echo "ROW $row: FAILED (rc=$rc)"; worst=1 ;;
 	esac
 done

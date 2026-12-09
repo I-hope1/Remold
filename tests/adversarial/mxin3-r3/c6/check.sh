@@ -28,8 +28,8 @@ JAVAC=/opt/idea/jbr/bin/javac
 JAVA=/opt/idea/jbr/bin/java
 "$JAVAC" -nowarn -d "$B/classes" -cp "$CP" "$C6"/src/c6/*.java || { echo "ASSERTION FAILED: fixture does not compile"; exit 1; }
 
-declare -a SPECS=("c6.HostA,c6.HostB,c6.HostC" "c6.HostC,c6.HostB,c6.HostA" "c6.HostB,c6.HostA,c6.HostC" "c6.HostA,c6.HostB,c6.HostA,c6.HostC")
-declare -a EXPECT=("c6.HostA,c6.HostB,c6.HostC" "c6.HostC,c6.HostB,c6.HostA" "c6.HostB,c6.HostA,c6.HostC" "c6.HostA,c6.HostB,c6.HostC")
+declare -a SPECS=("c6.HostA,c6.HostB,c6.HostQ" "c6.HostQ,c6.HostB,c6.HostA" "c6.HostB,c6.HostA,c6.HostQ" "c6.HostA,c6.HostB,c6.HostA,c6.HostQ")
+declare -a EXPECT=("c6.HostA,c6.HostB,c6.HostQ" "c6.HostQ,c6.HostB,c6.HostA" "c6.HostB,c6.HostA,c6.HostQ" "c6.HostA,c6.HostB,c6.HostQ")
 
 fail=0
 for i in "${!SPECS[@]}"; do

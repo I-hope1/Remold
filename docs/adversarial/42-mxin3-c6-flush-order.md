@@ -53,8 +53,7 @@ P1（三次 `handleIfMixin` 抢在 worker 起跑前）未采用：它依赖时�
 | **M1** | `MixinHotSwap.java:74` `new LinkedHashSet<>()` → `HashSet` | 场景 2/3 的 processed 序偏离 expected | **NOT_EXECUTED**（本批时间用尽，未跑） |
 | **M2** | `:755` `for (String name : batch)` 反序迭代 | 同上，但归因不同（快照迭代反向 vs 入队容器失序） | **NOT_EXECUTED** |
 
-MUTATION M1 NOT_EXECUTED 未跑变异，不写未发生的击杀
-MUTATION M2 NOT_EXECUTED 同上
+（§10 写作时未跑变异；C6MUT 批次已补跑，**以 §11 的两行 `MUTATION` 为准**。）
 
 ### 10.6 产物
 
@@ -69,6 +68,50 @@ VERDICT PROVEN
 
 顺序在新夹具上成立：**DECLARED（写死常量）× flush 执行顺序** 在四个场景全部一致，且反向对照证明该读数会随输入改变。
 限制如实保留：M1/M2 未跑（§10.5）、JVMTI 重定义回调为 0（§10.4）。
+
+
+## 11. 变异实测（C6MUT）
+
+**先做夹具修正再变异**：`c6.HostA/HostB/HostC` 三名的 `HashSet` 迭代序**恰好等于插入序**（实测
+`[HostA,HostB,HostC] -> hashset [HostA,HostB,HostC]`），此时把有序容器换成无序容器**观察序不变** ⇒ 会得到**假绿**。
+按判据先把 `HostC` 改名为 `HostQ`（夹具修正，**不是**改预期）：`HashSet` 序变为 `HostA,HostQ,HostB`，与三个场景的声明序都不同。
+改名前基线绿、改名后基线绿（`RESULT PASS`，四场景全一致）。
+
+### M1：有序容器 → 无序容器
+
+- 位置：`plugin-mixin/src/remold/mixin/MixinHotSwap.java:74`，`private static final Set<String> PENDING = new LinkedHashSet<>();`
+  → `new java.util.HashSet<>()`
+- 变异前基线：**绿**（`RESULT PASS`，四场景一致）
+- 变异后：**红**，三条断言失败行：
+  - `scenario 1 processed order 'c6.HostA,c6.HostQ,c6.HostB' != expected 'c6.HostA,c6.HostB,c6.HostQ'`
+  - `scenario 2 processed order 'c6.HostQ,c6.HostA,c6.HostB' != expected 'c6.HostQ,c6.HostB,c6.HostA'`
+  - `scenario 3 processed order 'c6.HostA,c6.HostQ,c6.HostB' != expected 'c6.HostB,c6.HostA,c6.HostQ'`
+- 证据：`mut-20261209154438-1fe8`（`killed`，1/1，恢复 OK）
+
+MUTATION M1 KILLED 容器换成无序后 processed 序变成 HashSet 序（HostA,HostQ,HostB），与三个场景的声明序全部不符；改名前曾因 hash 序恰好等于插入序而不可能变红，故先做了夹具改名（证据 mut-20261209154438-1fe8）
+
+### M2：快照反序迭代
+
+- 位置：`MixinHotSwap.java:755`，`for (String name : batch) {` → `for (int reverseIndex = batch.size() - 1; reverseIndex >= 0; reverseIndex--) { String name = batch.get(reverseIndex);`
+- 变异前基线：**绿**
+- 变异后：**红**，三条断言失败行：
+  - `scenario 1 processed order 'c6.HostQ,c6.HostB,c6.HostA' != expected 'c6.HostA,c6.HostB,c6.HostQ'`
+  - `scenario 2 processed order 'c6.HostA,c6.HostB,c6.HostQ' != expected 'c6.HostQ,c6.HostB,c6.HostA'`
+  - `scenario 3 processed order 'c6.HostQ,c6.HostA,c6.HostB' != expected 'c6.HostB,c6.HostA,c6.HostQ'`
+- 证据：`mut-20261209154739-0dc8`（`killed`，1/1，恢复 OK）
+
+MUTATION M2 KILLED 快照反序后 processed 序整体倒转、与声明序全部不符（证据 mut-20261209154739-0dc8）
+
+### 两条变异各证明什么（必须分开写）
+
+- **M2 证明的是「断言确实在看顺序」**：反序迭代必然让 observed 与 declared 不一致；它说明夹具不是只在数个数。
+- **M1 证明的是「捕获容器的有序性对 C6 是必要的」**：换成无序容器后顺序不再跟随插入序。
+- **两条都 NOT 等于「产品保证了顺序」**：产品保证来自契约（23 号 C6 原文）与 §10 的四场景读数；变异只证明
+  **测试能发现顺序被破坏**，两者不可互相替代。
+
+### 恢复
+
+两条变异均由 `battle_mutation` 按原字节恢复；跑完 `git diff --name-only | grep -cE '^(core/src|plugin-mixin/src)'` = **0**（产品代码零残留改动）。
 
 ## 1. 夹具形态（设计，未建成）与三 host
 

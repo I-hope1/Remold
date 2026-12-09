@@ -31,6 +31,18 @@ i=$(grep -c 'PENDING_INNER = new LinkedHashMap<>' "$SWAP")
 echo "structure.pending.linkedHashSet=$p structure.pendingInner.linkedHashMap=$i"
 [ "$p" -ge 1 ] && [ "$i" -ge 1 ] || fail=1
 
+echo "== does the execution order equal the capture-list order?"
+SWAP2="$REPO_ROOT/plugin-mixin/src/remold/mixin/MixinHotSwap.java"
+snap=$(grep -c 'batch = new ArrayList<>(PENDING)' "$SWAP2")
+loop=$(grep -c 'for (String name : batch)' "$SWAP2")
+echo "flush.snapshotFromPending=$snap flush.executesSnapshot=$loop"
+if [ "$snap" -ge 1 ] && [ "$loop" -ge 1 ]; then
+  echo "flush.orderRelation=identical(the loop iterates a copy of the captured list, so the two orders cannot diverge)"
+else
+  echo "flush.orderRelation=changed(the loop no longer iterates the snapshot; re-derive the oracle)"
+  exit 1
+fi
+
 echo "== carrier survey (paths verified, not guessed)"
 for p in tests/adversarial/mx-inv3-r2/run.sh tests/adversarial/pending-lifecycle/run.sh tests/adversarial/mixin-capture/run.sh; do
   if [ -f "$REPO_ROOT/$p" ]; then echo "carrier.present=$p"; else echo "carrier.absent=$p"; fi

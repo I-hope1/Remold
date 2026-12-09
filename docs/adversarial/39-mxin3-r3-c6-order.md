@@ -39,6 +39,39 @@
 **⑤ 退出码**：`--only c6` 经 R3B 的派发器得到 **exit 5 + `ROW c6: INCONCLUSIVE`**（派发器把 5 定义为 INCONCLUSIVE、4 定义为
 NOT_CONSTRUCTED）。这里**故意用 5 而不是 4**：机制在、载体缺，属 INCONCLUSIVE；用 4 会把「我没建载体」错记成「机制不支持」。
 
+## 0b. R3A3 止损读数：捕获列表顺序与执行顺序**不会**分歧（源码依据）
+
+`MixinHotSwap.flushPendingTargets` 的实现顺序（逐字读，不是推断）：
+
+```
+synchronized (PENDING_LOCK) {
+    batch = new ArrayList<>(PENDING);          // ← 快照，保留 LinkedHashSet 的首次出现顺序
+    PENDING.clear();
+    …
+}
+…
+for (Class<?> candidate : inst.getAllLoadedClasses()) { … loaded.putIfAbsent(…) }   // ← 只建查找表，不决定顺序
+…
+for (String name : batch) {                    // ← 真正的执行循环：迭代的就是那份快照
+```
+
+**判定**：执行顺序**就是**捕获列表顺序——`for (String name : batch)` 迭代的是 `new ArrayList<>(PENDING)` 的副本，
+中间那段 `getAllLoadedClasses()` 只往 `HashMap loaded` 里填查找表，**不参与执行次序**。
+
+⇒ **「捕获列表顺序」与「执行顺序」在本实现里不可能分歧。**
+⇒ 因此「把执行顺序当作捕获列表的独立 Oracle」在结构上是**自比较**（一个 list 与它自己的副本比），不构成独立性。
+⇒ C6 真正可检验的命题是：**首次出现顺序（捕获）是否等于夹具声明的触发顺序**，其中
+  - expected = 夹具**写死的触发顺序常量**（不是配置里的声明次序，也不是从 `PENDING` 读回来的）；
+  - observed = 逐目标 redefine 的实际调用次序（因为执行循环就是迭代快照，它**是**捕获顺序的忠实投影）；
+  - 捕获列表本身是被测对象：若 `PENDING` 换成无序容器，observed 会偏离 expected ⇒ 该断言能判红。
+
+**这条读数改变了什么**：它否掉了「两个顺序可能分歧」这个假设（本来可能是 Oracle 不存在的原因），
+但没有否掉 Oracle 本身——只要 expected 取自**夹具写死的触发顺序**，断言就有约束力。
+缺的仍然是那个夹具（≥3 host、一次 flush）。
+
+**判红输入（本批未执行，如实记）**：夹具触发 `A` 先、`B` 后，而期望常量写成 `B, A` ⇒ observed `A, B` ≠ expected `B, A` ⇒ **必须 exit 1**。
+在真实夹具里这条等价于「把 `PENDING` 换成 `HashSet` 后 observed 偏离 expected」。
+
 ## 1. 契约性质判定（引 23 号原文）
 
 `docs/adversarial/23-mx-inv3-state-contract.md` 第 46 行，C6 原文逐字：

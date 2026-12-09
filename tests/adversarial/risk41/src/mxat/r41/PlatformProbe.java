@@ -62,6 +62,9 @@ public final class PlatformProbe {
 		Path decoy = args.length > 2 ? Paths.get(args[2]) : null;
 		try {
 			switch (mode) {
+				case "named":
+					runNamed(fixtures);
+					break;
 				case "gate":
 					runGate(fixtures);
 					break;
@@ -200,6 +203,38 @@ public final class PlatformProbe {
 		return (IMixinTransformer) MixinEnvironment.getDefaultEnvironment().getActiveTransformer();
 	}
 
+
+	// ------------------------------------------------------------------ R41H: named inner class route
+
+	/** Loads the named-inner-class fixture and reads what Mixin actually named the generated class. */
+	static void runNamed(Path fixtureJar) throws Throwable {
+		LaunchClassLoader loader = boot(fixtureJar);
+		out.say("session.identity", String.valueOf(System.identityHashCode(MixinEnvironment.getDefaultEnvironment())));
+		Class<?> target = loader.loadClass("mxat.r41.app.NamedTarget");
+		Object instance = target.getDeclaredConstructor().newInstance();
+		out.say("named.poke", String.valueOf(target.getMethod("poke").invoke(instance)));
+		out.say("named.methods", methodNames(target));
+		List<Object> entries = innerClassEntries();
+		out.say("named.entries", String.valueOf(entries.size()));
+		for (Object info : entries) {
+			String o = String.valueOf(invokeOn(info, "getOriginalName"));
+			String c = String.valueOf(invokeOn(info, "getClassName"));
+			out.say("named.entry", "original=" + o + " generated=" + c
+				+ " uuidSegment=" + hasUuidSegment(c) + " isLoaded=" + String.valueOf(invokeOn(info, "isLoaded")));
+		}
+		out.say("named.loaded.classes", generatedNames(loader).toString());
+		out.say("named.note", "same InnerClassInfo keeps its name (getName caches it); a new one gets a new UUID");
+	}
+
+	/** True when the last segment of a generated name looks like the 32-hex UUID that Mixin appends. */
+	static boolean hasUuidSegment(String name) {
+		int i = name.lastIndexOf('$');
+		if (i < 0) {
+			return false;
+		}
+		String tail = name.substring(i + 1);
+		return tail.matches("[0-9a-f]{32}");
+	}
 
 	// ------------------------------------------------------------------ R41F: the gate on a real live class
 

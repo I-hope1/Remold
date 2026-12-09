@@ -107,3 +107,4 @@
 | [`BATTLE-20261209122449-d381-ANALYSIS.md`](BATTLE-20261209122449-d381-ANALYSIS.md) | 战报 · 战役 battle-20261209122449-d381（RISK-41H：具名内部类同样随机 UUID ⇒ INFEASIBLE／ROUTE TERMINATE） | `battle_audit` **PASS** · 已结案 · 证据 5 条 |
 | [`BATTLE-20261209125037-89f8-ANALYSIS.md`](BATTLE-20261209125037-89f8-ANALYSIS.md) | 战报 · 战役 battle-20261209125037-89f8（MX-INV-3-R3：C6 INCONCLUSIVE／C7 NOT_CONSTRUCTED／M7 会话机制根本不存在） | `battle_audit` **PASS** · 已结案 · 证据 27 条（作废 1） |
 | [`BATTLE-20261209133446-167d-ANALYSIS.md`](BATTLE-20261209133446-167d-ANALYSIS.md) | 战报 · 战役 battle-20261209133446-167d（C6 仍 INCONCLUSIVE：三块前提已确认，卡在「捕获须全部早于 PENDING 取走」的同步窗口） | `battle_audit` **PASS** · 已结案 · 证据 9 条 |
+| [`BATTLE-20261209153240-b4cf-ANALYSIS.md`](BATTLE-20261209153240-b4cf-ANALYSIS.md) | 战报 · 战役 battle-20261209153240-b4cf（**C6 关闭**：四场景 + 反向对照 + M1/M2 双变异 KILLED） | `battle_audit` **PASS** · 已结案 · 证据 10 条 · 变异 2/2 |

@@ -233,3 +233,42 @@ VERDICT INCONCLUSIVE
 bash tests/adversarial/mxin3-r3/run.sh --only c6     # 本轮退出码 5（INCONCLUSIVE）
 bash tests/adversarial/mxin3-r3/run.sh --list
 ```
+
+## 12. 载体缺陷：产物选择踩到 `-sources.jar`（红 → 绿，已修）
+
+合流到 `main` 后复跑，`--only c6` **由绿转红**，`probe_exit=1`、`ClassNotFoundException: remold.mixin.MixinHotSwap`。
+
+**成因（不是产品问题，是载体选错了产物）**：`check.sh` 用
+
+```sh
+PLUGIN=$(ls "$REPO_ROOT"/plugin-mixin/build/libs/remold-plugin-mixin-*.jar | head -1)
+```
+
+而该目录在跑过 `check` 之后**同时存在** `remold-plugin-mixin-0.2.8.jar` 与 `remold-plugin-mixin-0.2.8-sources.jar`。
+按字典序 `-` (0x2d) < `.` (0x2e)，所以 `…-sources.jar` **排在前面被选中** ⇒ classpath 上放的是**源码包**，
+里面没有 `remold.mixin.MixinHotSwap` ⇒ 探针在 `Class.forName` 处崩溃。
+
+批次 worktree 里只构建了 `:plugin-mixin:jar`（没建 sources），目录下只有一个 jar，所以**当时是绿的**；
+到了 `main`（`check` 会同时产出 sources jar）就变红。**这正是「本地绿、合流后红」的典型形态。**
+
+**修法**（两处，均在 `tests/adversarial/mxin3-r3/c6/check.sh`）：
+
+1. 选产物时显式排除源码包：`… | grep -v -- '-sources' | head -1`；
+2. **fail-closed 兜底**：若选中的 jar 里没有 `remold/mixin/MixinHotSwap.class`，打印
+   `NOT_BUILT: … (harness problem, not an assertion)` 并 **exit 5** —— 这是**装置问题**，不是断言失败，
+   不能被记成 exit 1。
+
+**修后读数（`main` 上复跑，四场景全绿）**：
+
+| 场景 | declared | processed | match |
+|:--|:--|:--|:--|
+| 1 | `A,B,Q` | `A,B,Q` | ✓ |
+| 2 | `Q,B,A` | `Q,B,A` | ✓ |
+| 3 | `B,A,Q` | `B,A,Q` | ✓ |
+| 4 | `A,B,A,Q` | `A,B,Q`（去重，取首次位置） | ✓ |
+
+`ROW c6: PROVEN` / `RESULT PASS` / exit 0。
+
+**教训（可复用）**：`ls <glob> | head -1` 选构建产物时，**必须显式排除 `-sources`/`-javadoc`**，
+并在载入前**校验目标类确实在包里**；否则「装置缺失」会伪装成「断言失败」，或更糟——伪装成绿色基线。
+

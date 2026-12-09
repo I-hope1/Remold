@@ -103,3 +103,4 @@
 | [`BATTLE-20261205103752-2137-ANALYSIS.md`](BATTLE-20261205103752-2137-ANALYSIS.md) | 战报 · 战役 battle-20261205103752-2137（RISK-41D：逐阶段字节归因 → VERDICT ATTRIBUTED: A，变化落在 Mixin stage 内部） | `battle_audit` **PASS** · 已结案 · 证据 10 条 |
 | [`BATTLE-20261205110213-936b-ANALYSIS.md`](BATTLE-20261205110213-936b-ANALYSIS.md) | 战报 · 战役 battle-20261205110213-936b（RISK-41E：Mixin 判 Unsupported，根因是 NESTING 需 JAVA_11；载体修复后合成类出现） | `battle_audit` **PASS** · 已结案 · 证据 4 条 |
 | [`BATTLE-20261209111853-464f-ANALYSIS.md`](BATTLE-20261209111853-464f-ANALYSIS.md) | 战报 · 战役 battle-20261209111853-464f（RISK-41F：生产代码找到真实合成类并证明同一对象；真实拒绝 NOT_CONSTRUCTED） | `battle_audit` **PASS** · 已结案 · 证据 10 条 |
+| [`BATTLE-20261209114012-645c-ANALYSIS.md`](BATTLE-20261209114012-645c-ANALYSIS.md) | 战报 · 战役 battle-20261209114012-645c（RISK-41G：合成类名含随机 UUID ⇒ 同会话 v1/v2 结构上不可兼得） | `battle_audit` **PASS** · 已结案 · 证据 4 条 |

@@ -97,6 +97,16 @@ dependencies {
 def buildStampEntry = 'META-INF/remold-build-stamp'
 def buildStampClasses = ['remold/RemoldAgent.class', 'remold/ref/InitFix.class']
 
+// Every entry of a reproducible archive carries ONE fixed timestamp. `preserveFileTimestamps = false`
+// governs only the entries the archive task itself writes; `writeStampIntoJar` rewrites the finished
+// archive a second time (the stamp's post-relocation hashes can only be computed once the archive
+// exists), and `new ZipEntry(name)` leaves the time unset, which makes the stream stamp "now" onto
+// every entry again. Both writers therefore take the same constant, and it is expressed as a local
+// date-time rather than an epoch millisecond value so the recorded bytes do not depend on the build
+// machine's timezone (ZIP stores DOS local time, i.e. it has no timezone field to be consistent in).
+// 1980-02-01 is the value Gradle itself uses when `preserveFileTimestamps = false`.
+def reproducibleEntryTime = java.time.LocalDateTime.of(1980, 2, 1, 0, 0, 0)
+
 // Single source of truth for the product ids written into every artefact's build stamp. The plugin
 // module reads this same map through the root project instead of hardcoding a second literal: two
 // independent literals drift eventually, and the judge would then report two artefacts produced by
@@ -186,11 +196,25 @@ def writeStampIntoJar = { File jarFile ->
 		try {
 			zip.entries().each { entry ->
 				if (entry.name == buildStampEntry) return
-				out.putNextEntry(new java.util.zip.ZipEntry(entry.name))
+				def copy = new java.util.zip.ZipEntry(entry.name)
+				// The rewrite must not undo the archive task's reproducibility settings: a fixed time
+				// (otherwise every entry gets "now" stamped on it) and the original storage method
+				// (re-deflating every entry would make the compressed bytes a function of the stream's
+				// default level instead of the input - "same content, different compression").
+				copy.setTimeLocal(reproducibleEntryTime)
+				if (entry.method == java.util.zip.ZipEntry.STORED) {
+					copy.setMethod(java.util.zip.ZipEntry.STORED)
+					copy.setSize(entry.size)
+					copy.setCompressedSize(entry.compressedSize)
+					copy.setCrc(entry.crc)
+				}
+				out.putNextEntry(copy)
 				if (!entry.directory) out.write(zip.getInputStream(entry).bytes)
 				out.closeEntry()
 			}
-			out.putNextEntry(new java.util.zip.ZipEntry(buildStampEntry))
+			def stampEntry = new java.util.zip.ZipEntry(buildStampEntry)
+			stampEntry.setTimeLocal(reproducibleEntryTime)
+			out.putNextEntry(stampEntry)
 			out.write(stampTextFor('jar', jarFile).getBytes('UTF-8'))
 			out.closeEntry()
 		} finally {
@@ -205,6 +229,17 @@ def writeStampIntoJar = { File jarFile ->
 
 shadowJar {
 	archiveFileName.set('remold-agent.jar')
+	// Byte identity of the shipped product, stated explicitly instead of inherited: two builds of the
+	// same inputs must produce the same file, otherwise "which agent jar is deployed" cannot be
+	// answered by a hash. `preserveFileTimestamps = false` pins every entry to one timestamp (the
+	// source files' mtimes would otherwise be the build clock for each round), and
+	// `reproducibleFileOrder = true` pins entry order to the sorted names instead of the file-system
+	// traversal order. Both are written out rather than relied on as defaults, because the default of
+	// `reproducibleFileOrder` has changed across Gradle lines and an implicit default is exactly how
+	// this drifted in the first place. The stamp writer below repeats the timestamp part, because it
+	// rewrites the whole archive after relocation.
+	preserveFileTimestamps = false
+	reproducibleFileOrder = true
 	manifest {
 		attributes(
 				'Agent-Class': 'remold.AgentBootstrap',

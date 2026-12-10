@@ -112,4 +112,5 @@
 | [`BATTLE-20261210030500-9057-ANALYSIS.md`](BATTLE-20261210030500-9057-ANALYSIS.md) | 战报 · 战役 battle-20261210030500-9057（**agent JAR 不可复现已归因**：ZIP 元数据层 `date_time`，内容 606/606 条目零差异） | `battle_audit` **PASS** · 已结案 · 证据 6 条 |
 | [`BATTLE-20261210042220-a70f-ANALYSIS.md`](BATTLE-20261210042220-a70f-ANALYSIS.md) | 战报 · 战役 battle-20261210042220-a70f（R41I 只读审计：**Fabric/ModLauncher 均 `D`/UNKNOWN**，命名在 Mixin、平台只改定义路径） | `battle_audit` **PASS** · 已结案 · 证据 5 条 |
 | [`BATTLE-20261210045634-c28a-ANALYSIS.md`](BATTLE-20261210045634-c28a-ANALYSIS.md) | 战报 · 战役 battle-20261210045634-c28a（P0.5 三态语义 + agent-jar-repro 条件接线） | `battle_audit` **PASS** · 已结案 · 证据 38 条（作废 1） · 变异 1/2+8 人工 |
+| [`BATTLE-20261210155057-69a0-ANALYSIS.md`](BATTLE-20261210155057-69a0-ANALYSIS.md) | 战报 · 战役 battle-20261210155057-69a0（v0.3.0 版本坐标 + CHANGELOG + release notes；未建 tag 未发布） | `battle_audit` **PASS** · 已结案 · 证据 11 条（作废 1） |
 | [`BATTLE-20261210162204-3a11-ANALYSIS.md`](BATTLE-20261210162204-3a11-ANALYSIS.md) | 战报 · 战役 battle-20261210162204-3a11（CI-BUILD-X03：release.yml 可复现性阻断门 + 产物同源 + prerelease 隔离） | `battle_audit` **PASS** · 已结案 · 证据 13 条（作废 1） · 变异 3/3 |

@@ -17,3 +17,6 @@ core/libs/tool.lib
 .sources/
 /deploy.bat
 tests/classes/
+__pycache__/
+**/__pycache__/
+*.pyc

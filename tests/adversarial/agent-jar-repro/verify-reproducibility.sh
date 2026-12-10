@@ -22,6 +22,14 @@
 #              the task that actually writes remold-agent.jar rather than from grepping the build file.
 #
 # Exit 0 only when every round is byte-identical (and, with BASELINE set, entry content is unchanged).
+#
+# Evidence written into <outdir> (this is what the CI job uploads and the release record cites):
+#   environment.txt       the fingerprint the readings are only comparable under
+#   r*/agent.jar etc.     one copy per round, taken before the next round can overwrite it
+#   comparison.txt        entry-by-entry comparison (compare_archives.py)
+#   record.txt            validated SHA, per-round whole SHA-256, per-entry content hash set, ZIP
+#                         timestamps, entry order, compression metadata (record.py)
+#   entry-content.tsv     the canonical `sha256<TAB>entry` manifest of round 1
 set -u
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 OUT=${1:?usage: verify-reproducibility.sh <outdir> [rounds]}
@@ -49,7 +57,7 @@ cd "$ROOT" || exit 2
 	echo "gradle=$("$ROOT/gradlew" --version 2>/dev/null | sed -n 's/^Gradle //p')"
 	echo "os=$(uname -srsm)"
 	echo "locale.LANG=${LANG:-unset} LC_ALL=${LC_ALL:-unset} TZ=${TZ:-unset}"
-	echo "tasks=:core:shadowJar :plugin-mixin:jar --rerun-tasks"
+	echo "tasks=:core:shadowJar :plugin-mixin:jar --rerun-tasks --no-build-cache"
 	echo "agent.jar=$AGENT_JAR"
 	echo "plugin.jar=$PLUGIN_JAR"
 	echo "rounds=$ROUNDS"
@@ -79,7 +87,9 @@ fail=0
 for _ in $(seq 1 "$ROUNDS"); do
 	r="r$(( $(ls -d "$OUT"/r[0-9]* 2>/dev/null | wc -l) + 1 ))"
 	mkdir -p "$OUT/$r"
-	args=(:core:shadowJar :plugin-mixin:jar --rerun-tasks --console=plain -q)
+	# --no-build-cache as well as --rerun-tasks: a build-cache hit would hand back a previously
+	# built jar, and three cache restores of the same entry look exactly like three identical builds.
+	args=(:core:shadowJar :plugin-mixin:jar --rerun-tasks --no-build-cache --console=plain -q)
 	[ -n "$INIT_SCRIPT" ] && args+=(--init-script "$INIT_SCRIPT")
 	"$ROOT/gradlew" "${args[@]}" > "$OUT/$r/build.log" 2>&1
 	rc=$?
@@ -123,4 +133,20 @@ python3 "$HERE/compare_archives.py" --dirs "${ROUND_DIRS[@]}" "${baseline_args[@
 rc=${PIPESTATUS[0]}
 echo "comparison_rc=$rc" >> "$OUT/facts.txt"
 [ "$rc" -eq 0 ] || fail=1
+
+# The record is the part that outlives the run: validated commit, per-round whole-archive SHA-256,
+# per-entry content hashes (written to entry-content.tsv), distinct ZIP timestamps, entry order and
+# compression metadata. It re-derives the same verdict from the archives, so it cannot claim a
+# stability the bytes do not support; a non-zero exit here is a failure, not a note.
+python3 "$HERE/record.py" --dirs "${ROUND_DIRS[@]}" \
+	--sha "$(git rev-parse HEAD)" \
+	--entries "$OUT/entry-content.tsv" | tee "$OUT/record.txt"
+record_rc=${PIPESTATUS[0]}
+echo "record_rc=$record_rc" >> "$OUT/facts.txt"
+if [ "$record_rc" -eq 1 ]; then
+	fail=1
+elif [ "$record_rc" -ne 0 ]; then
+	echo "FAIL: could not record the readings (record.py rc=$record_rc); the evidence cannot be produced"
+	exit 2
+fi
 exit "$fail"

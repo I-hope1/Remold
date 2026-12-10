@@ -298,6 +298,10 @@ def wiring_suite(wiring):
     mutate("audit rejects a verdict step that is not always()",
            lambda t: t.replace("if: always()", "if: success()"))
     mutate("audit rejects deleting the job", lambda t: t.replace("  agent-jar-repro:\n", "  agent-jar-nope:\n", 1))
+    mutate("audit rejects a scope value the script's argparse would refuse",
+           lambda t: t.replace("status=channel", "status=bogus", 1))
+    mutate("audit rejects a scope call whose variable is never assigned",
+           lambda t: t.replace('--status "$status"', '--status "$decision"', 1))
     mutate("audit rejects a missing nightly channel",
            lambda t: t.replace("  schedule:\n    - cron: '0 18 * * *'\n", "", 1))
 
@@ -380,6 +384,20 @@ def release_gate_suite():
         case("release judge refuses an empty expected commit", rc == 2, "rc=%d" % rc)
 
     text = open(gate, encoding="utf-8").read()
+    with tempfile.TemporaryDirectory() as tmp:
+        empty = os.path.join(tmp, "empty.txt")
+        open(empty, "w", encoding="utf-8").close()
+        out = os.path.join(tmp, "out.txt")
+        proc = subprocess.run(
+            ["python3", os.path.join(HERE, "scope.py"), "--event", "push", "--status", "channel",
+             "--files-file", empty, "--github-output", out],
+            capture_output=True, text=True)
+        case("scope CLI accepts the value the workflow passes on a push (status=channel)",
+             proc.returncode == 0 and "SCOPE-DECISION IN-SCOPE" in proc.stdout,
+             "rc=%d %s" % (proc.returncode, (proc.stderr or proc.stdout)[-160:]))
+        case("a push channel decision is recorded as requiring the full verification",
+             os.path.exists(out) and "full_required=true" in open(out, encoding="utf-8").read())
+
     case("release gate runs the shared judge instead of its own copy",
          "judge-release-evidence.sh" in text)
     case("release gate keeps the round failure distinct from a stable archive",
@@ -401,7 +419,7 @@ def main():
         for name in FAILURES:
             print("SELFTEST FAILED-CASE %s" % name)
         return 1
-    print("SELFTEST PASS (%d cases: scope decision, record layers, fail-closed verdict, CI wiring, release judge)"
+    print("SELFTEST PASS (%d cases: scope decision, record layers, fail-closed verdict, CI wiring, release judge, push channel)"
           % CASES[0])
     return 0
 

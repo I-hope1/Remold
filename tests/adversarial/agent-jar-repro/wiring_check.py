@@ -46,6 +46,62 @@ def block(lines, key, indent=2):
     return []
 
 
+_ASSIGN_RE = re.compile(r"^\s*([a-z_]+)=(\S+)\s*$", re.M)
+_FLAG_VAR_RE = re.compile(r"--([a-z0-9-]+)\s+\"?\$(\{?)([a-z_]+)\}?\"?")
+
+
+def _choices(script, flag):
+    """The accepted values of one argparse option, read out of the script that declares it."""
+    try:
+        with open(script, encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError:
+        return None
+    pattern = re.compile(r'"--%s"[^)]*?choices=\(([^)]*)\)' % re.escape(flag), re.S)
+    found = pattern.search(text)
+    if not found:
+        return None
+    return {item.strip().strip('",') for item in found.group(1).split(",") if item.strip().strip('",')}
+
+
+def flag_contract_violations(job_text):
+    """Values the workflow hands to a script's argparse must be values that script accepts.
+
+    The workflow passes `--status "$status"` and sets `status=channel`. Checking the flag's literal text
+    would therefore check nothing, so this follows the variable: every assignment to that name in the job
+    body must be an accepted choice. That is exactly the defect it exists for - `channel` was assigned in
+    the workflow and unknown to the script, so the step died on the one branch a PR never takes.
+    """
+    import os
+    here = os.path.dirname(os.path.abspath(__file__))
+    owning = {"status": os.path.join(here, "scope.py")}
+    violations = []
+    seen = set()
+    for flag, _brace, variable in _FLAG_VAR_RE.findall(job_text):
+        if flag not in owning:
+            continue
+        accepted = _choices(owning[flag], flag)
+        if accepted is None:
+            violations.append("%s: cannot read the accepted values of --%s from %s, so the workflow's "
+                              "use of it is unverified"
+                              % (JOB, flag, os.path.basename(owning[flag])))
+            continue
+        values = {value for name, value in _ASSIGN_RE.findall(job_text) if name == variable}
+        if not values:
+            violations.append("%s: passes --%s $%s but never assigns %s, so the value cannot be checked"
+                              % (JOB, flag, variable, variable))
+        for value in sorted(values - accepted):
+            key = (flag, value)
+            if key in seen:
+                continue
+            seen.add(key)
+            violations.append("%s: assigns %s=%s and passes it to --%s, but %s only accepts %s; argparse "
+                              "exits 2, the step writes no decision line, and the verdict then fails on "
+                              "the channel that takes this branch"
+                              % (JOB, variable, value, flag, os.path.basename(owning[flag]), sorted(accepted)))
+    return violations
+
+
 def check(text):
     lines = text.splitlines()
     violations = []
@@ -121,6 +177,12 @@ def check(text):
     dispatch = block(lines, "workflow_dispatch")
     if dispatch == []:
         violations.append("on.workflow_dispatch: the manual channel must stay (independent execution)")
+
+    # 7. the flags the workflow passes must be flags the scripts accept. This is not hypothetical: the
+    #    scope step passed `--status channel`, scope.py only knew `diff|unknown`, argparse exited 2, the
+    #    step wrote no SCOPE-DECISION line, and every push to main went red while every PR stayed green -
+    #    because a PR never takes that branch. Text that runs is a contract; text that does not is a hope.
+    violations.extend(flag_contract_violations(joined))
     return violations
 
 

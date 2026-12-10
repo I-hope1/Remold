@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.3.0] - 2026-12-10
+
+版本坐标升至 `0.3.0`（`gradle.properties`，模板/示例/README 同步）。详见 [`docs/releases/v0.3.0.md`](docs/releases/v0.3.0.md)：产物身份 build-stamp、读者扫描可证性（风险 42/43）、CI 分层、Mixin 归因修复、对抗载体接入产物门。本轮不建 tag、不发布。
 - **Fixed**：读者扫描宣布"没有读者"时，**类文件枚举可能根本没走完**。`RemovedMemberScanner.collectClassFiles` 用
   `Files.walk` 灌读者宇宙，外层 `catch` 与单文件 `readAllBytes` 的 `catch` 都只留一行警告、不参与可证性判据：
   把类根下一个子目录置成不可枚举后，整棵子树被静默丢掉（`post` 只剩批次类），`coverage provable` 仍为 `true`、

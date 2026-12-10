@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.3.0] - 2026-12-10
+
+版本坐标升至 `0.3.0`（`gradle.properties`，模板/示例/README 同步）。详见 [`docs/releases/v0.3.0.md`](docs/releases/v0.3.0.md)：产物身份 build-stamp、读者扫描可证性（风险 42/43）、CI 分层、Mixin 归因修复、对抗载体接入产物门。本轮不建 tag、不发布。
 - **Fixed**：读者扫描宣布"没有读者"时，**类文件枚举可能根本没走完**。`RemovedMemberScanner.collectClassFiles` 用
   `Files.walk` 灌读者宇宙，外层 `catch` 与单文件 `readAllBytes` 的 `catch` 都只留一行警告、不参与可证性判据：
   把类根下一个子目录置成不可枚举后，整棵子树被静默丢掉（`post` 只剩批次类），`coverage provable` 仍为 `true`、
@@ -1144,6 +1148,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `LambdaBridgeAlignTest.retainedBodyKeepsOldBodyEvenWhenNestedLambdaWasUpdated`。
   **真机验收（2026-11-13，JBR 21.0.9，与 S37 同轮）**：`PASS=55 / KNOWN-GAP=8 / FAIL=0`，V2 S01 / S23
   不再返回 `null`（保留旧体）。
+
+## [0.3.0] - 2026-12-10
+
+### Summary
+目标捕获与处理顺序的独立验证（C6）、发行 agent JAR 的字节可复现性、以及 P0.5 探针的三态结果。
+三项都是**验证能力**的改进，不改动产品字节语义。
+
+### Added
+- **C6：目标捕获与处理顺序验证（PROVEN）** —— 三个真实 host 在一次 `scheduleTargets(List)` 批量入队后，
+  由**一次** `WORKER.execute(flushPendingTargets)` 处理；四场景（`A,B,Q` / `Q,B,A` / `B,A,Q` / `A,B,A,Q`）
+  的声明顺序与实际处理顺序逐项一致，重复目标保留**首次出现位置**。变异 M1（`LinkedHashSet`→`HashSet`）
+  与 M2（快照反序迭代）**均 KILLED**。**范围严格限定**为捕获列表去重保序与 flush 快照处理顺序：
+  该轮 `transformer callback = 0`（目标字节未变 ⇒ no-op），**未**验证 JVMTI redefine 或真实重定义事件顺序。
+  见 `docs/adversarial/42-mxin3-c6-flush-order.md`、
+  `docs/adversarial/43-mxin3-ledger-review.md`。
+- **发行 agent JAR 字节可复现** —— `:core:shadowJar` 显式钉住 `preserveFileTimestamps=false` 与
+  `reproducibleFileOrder=true`，且 `writeStampIntoJar` 重写归档时给每个条目（含 stamp 条目）设置固定时间
+  `1980-02-01T00:00` 并保留原压缩方式。此前漂移的真正写入者是该 `doLast` 重写（`new ZipEntry(name)` 既不设
+  时间也不保留 method），不是归档任务的 mtime 默认值。**验证范围**：Gradle 9.7.1 + Temurin 25.0.5 +
+  Linux-aarch64，同一受控环境三轮整包 SHA-256 一致（`7eb9745e…` ×3）且 605 个内容条目与修复前逐字节相同。
+  **不宣称**跨 JDK / Gradle 版本的字节一致性。
+  `docs/adversarial/45-agent-jar-repro.md`、`46-plugin-jar-repro.md`、`47-agent-jar-repro-fix.md`
+- **P0.5 探针三态结果（载体层）** —— `:tests:twoPhaseProbe` 现在区分 `PASS=0 / FAIL=1 / INCONCLUSIVE=2`，
+  优先级 `FAIL > INCONCLUSIVE > PASS`；JIT tier-4 前置未达时输出
+  `INCONCLUSIVE reason=jit-tier4-not-reached`，附实际采样数、协议口径与运行环境，且**不执行也不宣称已执行**
+  依赖 tier-4 的断言。**GitHub CI 的 Checks 结论层仍为红/绿二态**，三态目前只体现在日志与退出码上。
+  `docs/adversarial/50-p05-tier4-inconclusive.md`
+- **agent-jar-repro 针对性门禁** —— `ci.yml` 内新增可选执行 job（**不用 workflow-level `paths` filter**），
+  构建输入变化时才真跑三轮重建，不相关 PR 记录 `NOT-IN-SCOPE`；`docs/adversarial/51-agent-jar-repro-ci.md`
+
+### Changed
+- 版本坐标统一为 `0.3.0`（`gradle.properties`、两个模板的 `remold.version`、README / README_EN /
+  `gradle-plugin/README.md` 的插件版本示例与 fallback）。`v0.2.8` 与预发布 tag `v0.3.0-load-frontier`
+  的历史身份不改写、不移动。
+
+### Verification scope and known limitations
+- **M7（跨进程会话身份）**：产品**不存在**该机制（`bootCount` 0 处、会话状态全为进程内静态、mixin 源零
+  持久化/IPC、`session` 仅出现在 2 条告警字符串中）。状态为**需求待决**，不是"已通过"。
+- **C7（拒绝后不推进快照）**：`NOT_CONSTRUCTED` —— 快照身份已定死为 `MixinHotSwap.LAST_RELOADED_BYTES`，
+  但缺少真实活的 Mixin transformer / `Reloaded` 状态，**不能**包装成"宿主环境已验证"。
+- **风险 41 整体仍 OPEN**：`live` 查找与 `Class` identity 可达性已证（子能力），但真实拒绝、`blockHost`、
+  `BLOCKED` 生命周期、`GATE_REJECTED` 均无运行期证据。逐项边界：LaunchWrapper 匿名类同名异字节
+  = 结构性不可行、具名类 = TERMINATED（R41H）、Fabric fork（`net.fabricmc:sponge-mixin:0.13.4+mixin.0.8.5`）
+  = verdict **B**（命名仍用随机 UUID，仅改定义/映射路径）、ModLauncher = UNKNOWN（无 artifact，
+  且本身不含 Mixin 生成器）。**风险 41 未关闭。**
+- **X1 的 `[SKIP]` 早退路径仍 OPEN**：`P05Agent`/`LibTool` 不可用时载体仍 `exit 0`，与"探测跑了但前置未达"
+  是不同语义，本轮未覆盖。X1 两条关键变异因 `battle_mutation` 对 `tests/**` 三通道全拒，为手工施加 +
+  `battle_probe` 取证，属 **ACCEPTED_DEBT**，不等价于自动 mutation pipeline 通过。
+- **Workflow Checks 尚无独立的 INCONCLUSIVE 结论**：`INCONCLUSIVE` 在 GitHub job 结论上仍表现为红。
+- **`release.yml` 的可复现性发布阻断门尚未接入**（CI-BUILD-X03，发布前置条件）。
 
 ## [0.2.8] - 2026-11-12
 

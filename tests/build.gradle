@@ -1046,6 +1046,49 @@ dcevmProbe("p05Probe", "P05Probe",
 dcevmProbe("twoPhaseProbe", "TwoPhaseProbe",
 	"两阶段编排端到端探针 (TwoPhaseProbe)：阶段 A → redefine → 阶段 B 补丁 → 阶段 C redefine")
 
+// P0.5 载体的三态退出码契约：0=PASS / 1=FAIL（行为断言失败，不得降级）/ 2=INCONCLUSIVE（前置未达）。
+// JavaExec 默认只把非零折成"任务失败"，日志里读不出是哪一态；这里把载体**自己声明的退出码**翻译成一条
+// 显式状态行，并让 FAIL 与 INCONCLUSIVE 带着不同的原因失败：两者都不许变绿，但 CI 日志必须能区分
+// "真的坏了"与"这一轮没测到"，任何其它退出码（被 kill、崩溃）另记为 PROBE-ERROR 而不是 P0.5 判定。
+// 载体源码里的同一声明见 tests/src/TwoPhaseProbe.java 的 EXIT_PASS / EXIT_FAIL / EXIT_INCONCLUSIVE。
+tasks.named("twoPhaseProbe", JavaExec) {
+	ignoreExitValue = true
+	doLast {
+		def outcome = executionResult
+		int code = outcome instanceof Provider
+			? ((Number) ((Provider) outcome).get().exitValue).intValue()
+			: ((org.gradle.process.ExecResult) outcome).exitValue
+		String status
+		String meaning
+		switch (code) {
+			case 0:
+				status = "PASS"
+				meaning = "every executed assertion passed and every precondition was met"
+				break
+			case 1:
+				status = "FAIL"
+				meaning = "a behaviour assertion failed (a real defect, never downgraded)"
+				break
+			case 2:
+				status = "INCONCLUSIVE"
+				meaning = "a precondition was not met inside its bounded protocol, so the assertions that " +
+					"depend on it never ran; this is neither a pass nor a behaviour failure"
+				break
+			default:
+				status = "PROBE-ERROR"
+				meaning = "the probe died or was killed before reporting a verdict (harness error, not a P0.5 verdict)"
+				break
+		}
+		logger.lifecycle("[${name}] P0.5 status=${status} probe-exit=${code} " +
+			"(declared contract: 0=PASS, 1=FAIL, 2=INCONCLUSIVE; anything else=harness error) — ${meaning}")
+		if (code != 0) {
+			throw new GradleException("[${name}] P0.5 status=${status}: the probe exited ${code} — ${meaning}. " +
+				"See the 'P0.5 status=' line and the probe log above; do not read a non-zero exit as either " +
+				"state without that line.")
+		}
+	}
+}
+
 dcevmProbe("crossClassInitFixProbe", "CrossClassInitFixProbe",
 	"Cross-class InitFix ordering and failure propagation on DCEVM")
 

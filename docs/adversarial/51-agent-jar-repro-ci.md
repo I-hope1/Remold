@@ -63,15 +63,19 @@ IN-SCOPE reason=build-input-change event=pull_request changed_files=8 matched=ci
 `verify-reproducibility.sh` 在每轮 `--rerun-tasks --no-build-cache` 之后把产物复制出仓库，然后写
 `comparison.txt`（`compare_archives.py`，逐条目对账）与 `record.txt`（`record.py`，发布记录）：
 
-| 记录项 | 来源 | 本机实测读数（HEAD `47fa99b`，三轮，见 §5） |
+| 记录项 | 来源 | 本机实测读数（HEAD `f3ef881`，三轮，见 §5） |
 |:--|:--|:--|
-| `VALIDATED-SHA` | 每轮构建前 `git rev-parse HEAD` | `47fa99b42e850684afeeb1a5786d737f59c17d6e` |
+| `VALIDATED-SHA` | 每轮构建前 `git rev-parse HEAD` | `f3ef8818f4ff455b04e8e2b6d16797b75b6fa666` |
 | `ROUNDS` | 实际轮数 | `3` |
-| 每轮整包 SHA-256 | `sha256(agent.jar)` | `a7fa47c0…96f` ×3 |
-| 逐条目内容哈希 | `sha256(decompressed entry)`，有序对集合的摘要 + `entry-content.tsv` 明细 | `content_hash_set=7b587f85…bfe1` ×3，606 条目 |
+| 每轮整包 SHA-256 | `sha256(agent.jar)` | `8222b90b…757` ×3 |
+| 逐条目内容哈希 | `sha256(decompressed entry)`，有序对集合的摘要 + `entry-content.tsv` 明细 | `content_hash_set=9e1fc85b…4aea` ×3，606 条目 |
 | ZIP timestamp | 每个条目的 `date_time` | `ZIP-TIMESTAMP-VALUES 1 (1980-02-01T00:00:00)`、`differing entries: 0` |
 | 条目顺序 | 条目名序列 | `ENTRY-ORDER-SAME yes` |
 | compression metadata | `compress_type` / `CRC` / `compress_size` / `flag_bits` | 四个字段各 `0` 差异条目 |
+
+整包 SHA 绑定 HEAD 是设计行为（`stamp.git.sha/short/dirty` 属 provenance，见
+[`47-agent-jar-repro-fix.md`](47-agent-jar-repro-fix.md) §3）；跨 HEAD 复算得到不同整包 SHA 不构成漂移，
+"内容未变"看的是逐条目解压内容哈希。
 
 `--no-build-cache` 是本批新增的一半判据：`--rerun-tasks` 只关掉 UP-TO-DATE，**不关 build cache**，
 而"三次都从缓存还原同一个归档"与"三次真的构建出同一个归档"读数完全一样。
@@ -81,8 +85,8 @@ IN-SCOPE reason=build-input-change event=pull_request changed_files=8 matched=ci
 | 步骤 | 命令 | 读数 |
 |:--|:--|:--|
 | 判定逻辑自测 | `python3 tests/adversarial/agent-jar-repro/selftest.py` | `SELFTEST PASS (46 cases …)`，exit 0 |
-| 三轮强制重建 | `bash tests/adversarial/agent-jar-repro/verify-reproducibility.sh /tmp/x2-jarrepro3 3` | exit 0，`RESULT PASS`，17.7 s |
-| verdict：IN-SCOPE 分支 | `verdict.py --evidence <scope.txt + record.txt> --head 47fa99b… --rounds 3` | `VERDICT PASS verdict=in-scope rounds=3`，exit 0 |
+| 三轮强制重建 | `bash tests/adversarial/agent-jar-repro/verify-reproducibility.sh /tmp/x2-final 3` | exit 0，`RESULT PASS`，16.7 s |
+| verdict：IN-SCOPE 分支 | `verdict.py --evidence /tmp/x2-final --head f3ef881… --rounds 3` | `VERDICT PASS verdict=in-scope rounds=3`，exit 0 |
 | verdict：NOT-IN-SCOPE 分支 | 同上，证据目录只有 `scope.txt` | `VERDICT PASS verdict=not-in-scope …`，exit 0 |
 | verdict：fail-closed | 同 IN-SCOPE，但删掉 `record.txt` | `VERDICT FAIL` + `::error::… left no record.txt`，exit 1 |
 | 既有 CI 结构门 | `python3 .github/workflows/verify-ci-gate.py` | `CI GATE OK`（23 条负对照仍全部被拒，required context 名字未动） |

@@ -78,7 +78,8 @@ def classify(path):
 def decide(event, status, changed):
     """
     event   github.event_name ('pull_request' or anything else)
-    status  'diff' when the file list is trustworthy, 'unknown' when it is not (fail-closed)
+    status  'diff' when the file list is trustworthy, 'unknown' when it is not (fail-closed),
+            'channel' for an event with no path diff (only reached from the CLI spelling)
     changed iterable of repository-relative paths (git diff --name-only output)
     """
     files = [line.strip() for line in changed if line and line.strip()]
@@ -104,8 +105,10 @@ def decide(event, status, changed):
 def main(argv):
     ap = argparse.ArgumentParser(description="agent-jar-repro scope decision")
     ap.add_argument("--event", required=True, help="github.event_name")
-    ap.add_argument("--status", choices=("diff", "unknown"), default="diff",
-                    help="'unknown' means the changed-file list cannot be trusted (fail-closed)")
+    ap.add_argument("--status", choices=("diff", "unknown", "channel"), default="diff",
+                    help="'unknown' means the changed-file list cannot be trusted (fail-closed); "
+                         "'channel' means the event has no path diff at all (push/schedule/dispatch), "
+                         "which the workflow passes and decide() maps to an unconditional IN-SCOPE")
     ap.add_argument("--files-file", default=None,
                     help="file with one changed path per line ('-' = stdin); absent means empty list")
     ap.add_argument("--github-output", default=None,

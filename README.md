@@ -51,7 +51,7 @@ git clone https://github.com/I-hope1/Remold && cd Remold
 插件已发布到 **Gradle Plugin Portal**，不需要任何额外仓库（也不需要 JitPack）：
 
 ```groovy
-plugins { id 'io.github.i-hope1.remold' version '0.2.8' }
+plugins { id 'io.github.i-hope1.remold' version '0.3.0' }
 ```
 
 无论用哪种方式引入插件，配置入口都是同一个 `remold { }` 扩展：
@@ -69,7 +69,7 @@ remold {
 }
 ```
 
-Kotlin DSL（`build.gradle.kts`）写法一致：`plugins { id("io.github.i-hope1.remold") version "0.2.8" }`，`remold { }` 就是插件生成的类型安全访问器；完整配置项见 [`gradle-plugin/README.md`](gradle-plugin/README.md)。
+Kotlin DSL（`build.gradle.kts`）写法一致：`plugins { id("io.github.i-hope1.remold") version "0.3.0" }`，`remold { }` 就是插件生成的类型安全访问器；完整配置项见 [`gradle-plugin/README.md`](gradle-plugin/README.md)。
 
 <details>
 <summary><sub>不推荐：跳过插件解析，直接 apply 远程脚本插件（脚本只是二进制插件的薄壳，<code>apply from</code> 到 <code>v&lt;version&gt;</code> 等价于上面的 <code>plugins { }</code> 声明）</sub></summary>
@@ -77,7 +77,7 @@ Kotlin DSL（`build.gradle.kts`）写法一致：`plugins { id("io.github.i-hope
 > URL 必须锁到具体版本的 tag（不要写 `main`），保证构建插件与 agent 版本一致；离线环境可用 `-Premold.pluginJar=<path>` 指定本地插件 jar。
 
 ```groovy
-def remoldRef = (findProperty('remold.version') ?: '0.2.8')
+def remoldRef = (findProperty('remold.version') ?: '0.3.0')
 apply from: "https://raw.githubusercontent.com/I-hope1/Remold/v${remoldRef}/remold.gradle"
 ```
 
@@ -172,7 +172,7 @@ apply from: "https://raw.githubusercontent.com/I-hope1/Remold/v${remoldRef}/remo
 
 ```groovy
 repositories { maven { url 'https://jitpack.io' } }
-dependencies { compileOnly 'com.github.I-hope1.Remold:api:v0.2.8' }
+dependencies { compileOnly 'com.github.I-hope1.Remold:api:v0.3.0' }
 ```
 
 ```java

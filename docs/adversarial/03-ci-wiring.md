@@ -63,8 +63,19 @@ javac 版本的函数）与已构建的 agent JAR（`dependsOn :core:shadowJar`�
 
 - 四条门全部 `--strict`（reject / soak）或默认严格（concurrency / runtime-matrix）：脚本内部按业务终局
   与退出码判红，**CI 不 grep 日志**（C1：拒绝必须可报告且可机读）。
-- `--strict` 把已知缺陷（`KNOWN-DEFECT`）从"大声报告"提升为 FAIL；`FINDING` 行（畸形输入导致的 VM 级
-  拒绝/崩溃）是读数，不计入失败计数。
+- `--strict` 的语义**按载体分三类**（出厂口径，见 `44-strict-exit-investigation.md` §9 的实测）：
+  - **A 类：strict 会把「前置缺失 / 已登记缺陷」提升为失败** —— `initfix-heap`、`txcrit`
+    （`[ "$STRICT" -eq 1 ] && exit 1`）、`plugin-stamp`（`skipped != 0` ⇒ `exit 1`）、
+    `reject`（`KNOWN_DEFECT` 计入 FAIL）。这类载体里 `--strict` **确实改变退出码**。
+  - **B 类：strict 不改变退出码，判定结果始终由 `worst` 聚合给出** —— `pending-lifecycle`、`anon-bulk`、
+    `agent-freshness`、`mixin-at`、`mixin-capture`、`initfix-batch`（两条出口都是 `exit "$worst"`）。
+    这类载体**带不带 `--strict` 都是同一个码**，双向失配（声明红但实测绿、或反之）本来就判红。
+  - **无 strict 分支**：`anon-ambiguity`、`initfix-cas`、`r42-reader-coverage` —— 接受该参数但不据其改变出口。
+- **`--strict` 的 `exit 0` 不得当作"所有断言均已执行"的证明。** 实测（`txcrit`，`JBR_HOME=/nonexistent`）：
+  `--strict` 返回 `1`、非 strict 返回 `2` —— 出口码这时反映的是**环境是否齐备**，不是断言是否被比较过。
+  前置条件齐备后同一个脚本自行回到 `0`。
+- `FINDING` 行（畸形输入导致的 VM 级拒绝/崩溃）是读数，不计入失败计数。
+- 尚未做「翻声明破坏对照」的其余八个带 `--strict` 载体，其判定有效性**保持未验证**，不得据 A/B 分类外推。
 - 失败/成功都上传 `tests/adversarial/*/build/logs`（artifact `adversarial-logs`），现场不被 CI 日志截断。
 
 ## 5. 边界

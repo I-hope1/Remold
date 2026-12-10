@@ -51,7 +51,7 @@ git clone https://github.com/I-hope1/Remold && cd Remold
 The plugin is published to the **Gradle Plugin Portal**, so no extra repository is needed (JitPack included):
 
 ```groovy
-plugins { id 'io.github.i-hope1.remold' version '0.2.8' }
+plugins { id 'io.github.i-hope1.remold' version '0.3.0' }
 ```
 
 Whichever way the plugin is applied, configuration goes through the same `remold { }` extension:
@@ -69,7 +69,7 @@ remold {
 }
 ```
 
-The Kotlin DSL (`build.gradle.kts`) is the same: `plugins { id("io.github.i-hope1.remold") version "0.2.8" }`, with `remold { }` as the generated type-safe accessor; see [`gradle-plugin/README.md`](gradle-plugin/README.md) for every option.
+The Kotlin DSL (`build.gradle.kts`) is the same: `plugins { id("io.github.i-hope1.remold") version "0.3.0" }`, with `remold { }` as the generated type-safe accessor; see [`gradle-plugin/README.md`](gradle-plugin/README.md) for every option.
 
 <details>
 <summary><sub>Not recommended: skip plugin resolution and apply the remote script plugin directly (the script is a thin shim for the binary plugin; <code>apply from</code> of <code>v&lt;version&gt;</code> is equivalent to the <code>plugins { }</code> declaration above)</sub></summary>
@@ -77,7 +77,7 @@ The Kotlin DSL (`build.gradle.kts`) is the same: `plugins { id("io.github.i-hope
 > Pin the URL to a concrete version tag (never `main`) so the build plugin and the agent stay on the same version; offline builds can point at a local plugin jar with `-Premold.pluginJar=<path>`.
 
 ```groovy
-def remoldRef = (findProperty('remold.version') ?: '0.2.8')
+def remoldRef = (findProperty('remold.version') ?: '0.3.0')
 apply from: "https://raw.githubusercontent.com/I-hope1/Remold/v${remoldRef}/remold.gradle"
 ```
 
@@ -172,7 +172,7 @@ With automatic hot reload alone, business code needs no Remold dependency at all
 
 ```groovy
 repositories { maven { url 'https://jitpack.io' } }
-dependencies { compileOnly 'com.github.I-hope1.Remold:api:v0.2.8' }
+dependencies { compileOnly 'com.github.I-hope1.Remold:api:v0.3.0' }
 ```
 
 ```java

@@ -28,7 +28,7 @@ Full English guide, demos and safety model: **[README_EN.md](https://github.com/
 
 ```kotlin
 plugins {
-    id("io.github.i-hope1.remold") version "0.2.8"
+    id("io.github.i-hope1.remold") version "0.3.0"
 }
 ```
 
@@ -64,14 +64,14 @@ The repository ships `remold.gradle` / `remold.gradle.kts` as thin shims that ap
 They are also bundled inside the plugin jar under `remold/`, so offline users can extract them.
 
 ```groovy
-apply from: "https://raw.githubusercontent.com/I-hope1/Remold/v0.2.8/remold.gradle"
+apply from: "https://raw.githubusercontent.com/I-hope1/Remold/v0.3.0/remold.gradle"
 ```
 
 ## Configuring
 
 ```groovy
 remold {
-    version = "0.2.8"            // agent version to resolve (or gradle.properties: remold.version)
+    version = "0.3.0"            // agent version to resolve (or gradle.properties: remold.version)
     // agentJar   = "libs/remold-agent.jar"   // use a local agent jar instead of downloading one
     // jbrPath    = "/path/to/jbr"            // JBR home (default: JBR_HOME env / jbr.home system property)
     // mainClass  = "your.package.Main"       // inferred when the application plugin is applied
@@ -112,7 +112,7 @@ When your build already defines its own launch or test task (e.g. `application`'
 
 ```kotlin
 remold {
-    version = "0.2.8"
+    version = "0.3.0"
     attach(tasks.named("run"))
     attach("test")
 }

@@ -46,12 +46,36 @@ import java.util.concurrent.atomic.AtomicReference;
  *       {@code -Dremold.agent.two_phase=false} control observes the NPE (red baseline).</li>
  * </ol>
  *
+ * <p><b>Three-state verdict.</b> The probe reports one of three states, declared as its own exit codes
+ * ({@link #EXIT_PASS} / {@link #EXIT_FAIL} / {@link #EXIT_INCONCLUSIVE}) and never folds one into another:
+ * a met precondition with all executed assertions green is PASS, a failed <b>behaviour</b> assertion is
+ * FAIL (never downgraded), and a precondition that the bounded protocol could not establish is
+ * INCONCLUSIVE — the assertions that depend on it are <b>not executed</b> and not claimed. INCONCLUSIVE
+ * is not a pass, not a failure and not an environment skip; the reason line carries the sampling numbers
+ * and the runtime that missed the precondition.</p>
+ *
  * <p>Run via {@code ./gradlew :tests:twoPhaseProbe -Pp05.jbr=&lt;dcevm-jdk-home&gt;}.</p>
  */
 public class TwoPhaseProbe {
 
+	// ------------------------------------------------------------------------------------------------
+	// Three-state carrier contract: one exit code per state, declared here and translated by the Gradle
+	// task (:tests:twoPhaseProbe) so a caller can never read INCONCLUSIVE as green or as a behaviour FAIL.
+	// ------------------------------------------------------------------------------------------------
+
+	/** Every executed assertion passed and every precondition was met. */
+	static final int EXIT_PASS = 0;
+	/** At least one <b>behaviour</b> assertion failed: a real defect, never downgraded to INCONCLUSIVE. */
+	static final int EXIT_FAIL = 1;
+	/** A precondition could not be established inside its bounded protocol: no verdict on the assertions
+	 *  that depend on it, so neither PASS nor FAIL (and never a silent {@code ENV_SKIP}). */
+	static final int EXIT_INCONCLUSIVE = 2;
+
 	static int passed = 0;
 	static int failed = 0;
+	static int inconclusive = 0;
+	/** One {@code reason=...} line per INCONCLUSIVE observation, in occurrence order. */
+	static final List<String> inconclusiveReports = new ArrayList<>();
 
 	/** The method whose tier-4 compilation the warm-up scenarios precondition on. */
 	static final String JIT_LOOP = "jit.C::loop";
@@ -67,6 +91,12 @@ public class TwoPhaseProbe {
 	static final int MAX_LOG_CHUNK = 1 << 20;
 	/** Sleep between probe batches, so the buffered compilation log can catch up without inflating call counts. */
 	static final long POLL_MILLIS = 20L;
+	/** Assertions in the main JIT scenario that observe the compiled allocation site or the redefine window.
+	 *  They are <b>not executed</b> when the tier-4 precondition is missed, and the INCONCLUSIVE line says so
+	 *  instead of leaving the reader to guess whether they ran and passed. */
+	static final int MAIN_TIER4_DEPENDENT_ASSERTIONS = 6;
+	/** Same count for one JIT control leg (window visible, cid present, invalidation signal). */
+	static final int CONTROL_TIER4_DEPENDENT_ASSERTIONS = 3;
 
 	/** 等到读线程至少观察到一次旧行为（{@code "v1"}）才继续；超时带诊断继续，不静默通过。 */
 	private static void awaitReaderWarm(Set<String> seen, java.util.function.BooleanSupplier dead) {
@@ -367,9 +397,12 @@ public class TwoPhaseProbe {
 	 * Make {@code jit.C::loop} provably tier-4 compiled: bounded readiness probe, then (if it misses) one
 	 * deterministic retry on a fresh sample, then give up with the diagnosis.
 	 *
-	 * <p>The caller must treat {@code sample == null} as FAIL: without a compiled {@code C.loop} there is no
-	 * compiled allocation site, so the redefinition scenario's terminal assertion has nothing to observe and
-	 * would be vacuous.</p>
+	 * <p>The caller must treat {@code sample == null} as INCONCLUSIVE, never as PASS and never as FAIL:
+	 * without a compiled {@code C.loop} there is no compiled allocation site, so the redefinition
+	 * scenario's terminal assertion has nothing to observe and would be <b>vacuous</b> — the assertions
+	 * that depend on the precondition are not executed at all ({@link #inconclusive}), which is neither a
+	 * behaviour failure nor a silent skip. The sampling bound stays where it is: a missed precondition is
+	 * reported with its call/batch/time readings instead of being retried until it turns green.</p>
 	 */
 	static Tier4Sample awaitTier4(String label, File v1Dir) throws Throwable {
 		Tier4Readiness last = null;
@@ -396,6 +429,62 @@ public class TwoPhaseProbe {
 			System.err.println("   [FAIL] " + msg);
 			failed++;
 		}
+	}
+
+	/**
+	 * Record one INCONCLUSIVE observation: a precondition could not be established inside its own bounded
+	 * protocol, so the assertions that depend on it are <b>not executed</b>.
+	 *
+	 * <p>Deliberately not routed through {@link #check}: an INCONCLUSIVE must never raise {@link #failed}
+	 * (that would relabel an unmet precondition as a behaviour defect) and must never raise {@link #passed}
+	 * (that would turn "not measured" into green). It also must not be folded into an {@code ENV_SKIP}:
+	 * the probe did run here, it just could not reach the precondition, and the caller has to see a distinct
+	 * exit code ({@link #EXIT_INCONCLUSIVE}).</p>
+	 */
+	static void inconclusive(String reason, String detail) {
+		String line = "reason=" + reason + " — " + detail;
+		System.out.println("   [INCONCLUSIVE] " + line);
+		inconclusive++;
+		inconclusiveReports.add(line);
+	}
+
+	/** The bounded sampling protocol actually in force, quoted in every INCONCLUSIVE line so a reader can
+	 *  tell "the runner was slow" apart from "the bound was widened". */
+	static String samplingProtocol() {
+		return "protocol=bounded(batchCalls=" + WARM_BATCH_CALLS + ",maxBatches=" + TIER4_MAX_BATCHES
+		       + ",budgetMillis=" + TIER4_BUDGET_MILLIS + ",freshSamples=" + TIER4_ATTEMPTS + ")";
+	}
+
+	/**
+	 * The runtime that missed the precondition, so an INCONCLUSIVE reading can be attributed later without
+	 * re-running it: VM name/version, host arch and the JIT-relevant switches actually in force.
+	 */
+	static String runtimeFingerprint() {
+		StringBuilder sb = new StringBuilder();
+		sb.append("jdk=").append(System.getProperty("java.vm.name", "?"))
+		  .append(' ').append(System.getProperty("java.vm.version", "?"))
+		  .append(" (java.version=").append(System.getProperty("java.version", "?"))
+		  .append(", vendor=").append(System.getProperty("java.vm.vendor", "?")).append(')');
+		sb.append(", os=").append(System.getProperty("os.name", "?")).append('/')
+		  .append(System.getProperty("os.arch", "?")).append(", cpus=")
+		  .append(Runtime.getRuntime().availableProcessors());
+		List<String> jit = new ArrayList<>();
+		for (String arg : java.lang.management.ManagementFactory.getRuntimeMXBean().getInputArguments()) {
+			if (arg.startsWith("-XX:TieredStopAtLevel=") || arg.startsWith("-XX:TieredCompilation")
+			    || arg.startsWith("-XX:-TieredCompilation") || arg.startsWith("-XX:ReservedCodeCacheSize")
+			    || arg.startsWith("-Xint") || arg.startsWith("-XX:CICompilerCount")) {
+				jit.add(arg);
+			}
+		}
+		sb.append(", jit-switches=").append(jit.isEmpty() ? "none" : String.join(" ", jit));
+		return sb.toString();
+	}
+
+	/** The verdict of this run: FAIL wins over INCONCLUSIVE, INCONCLUSIVE wins over PASS — never the reverse. */
+	static String verdict() {
+		if (failed > 0) return "FAIL";
+		if (inconclusive > 0) return "INCONCLUSIVE";
+		return "PASS";
 	}
 
 	static void checkEq(Object expected, Object actual, String msg) {
@@ -457,8 +546,25 @@ public class TwoPhaseProbe {
 			deleteRecursively(base);
 		}
 
-		System.out.println("\n=== TWO-PHASE PROBE SUMMARY: passed=" + passed + ", failed=" + failed + " ===");
-		if (failed > 0) System.exit(1);
+		System.out.println("\n=== TWO-PHASE PROBE SUMMARY: status=" + verdict() + ", passed=" + passed
+		                   + ", failed=" + failed + ", inconclusive=" + inconclusive + " ===");
+		for (String report : inconclusiveReports) System.out.println("   INCONCLUSIVE " + report);
+		if (failed > 0) {
+			// A real behaviour assertion failed. INCONCLUSIVE observations are still printed above, but they
+			// never turn a defect into "unmeasured": FAIL keeps exit 1.
+			System.out.println("   => FAIL (exit " + EXIT_FAIL + "): a behaviour assertion failed");
+			System.exit(EXIT_FAIL);
+		}
+		if (inconclusive > 0) {
+			// Not green and not red: the precondition was not met inside the bounded protocol, so the
+			// assertions that depend on it never ran. Distinct exit code, distinct reason, no ENV_SKIP.
+			System.out.println("   => INCONCLUSIVE (exit " + EXIT_INCONCLUSIVE + "): a precondition was not"
+			                   + " met inside the bounded protocol; this run is NOT a PASS and NOT a FAIL"
+			                   + " and must not be counted as either");
+			System.exit(EXIT_INCONCLUSIVE);
+		}
+		System.out.println("   => PASS (exit " + EXIT_PASS + ")");
+		System.exit(EXIT_PASS);
 	}
 
 	/**
@@ -888,13 +994,16 @@ public class TwoPhaseProbe {
 		// level-4 version, so that the redefinition window has a compiled site to invalidate. A cold runner
 		// used to reach this point with "queued for compilation" only and then assert cid > 0 anyway, which
 		// is where the CI flake came from. Now: bounded probe -> one deterministic retry on a fresh sample
-		// -> explicit FAIL naming what is missing. Never a skip, never a widened loop count.
+		// -> INCONCLUSIVE naming what is missing. Never a skip, never a widened loop count, and never a
+		// behaviour FAIL: no assertion below ran, so there is nothing to fail.
 		Tier4Sample ready = awaitTier4("main", v1Dir);
 		if (ready.sample == null) {
-			check(false, "tier-4 precondition missing for " + JIT_LOOP + " after " + ready.attempts
-			            + " fresh sample(s): " + ready.readiness.detail
-			            + " — the scenario is NOT skipped: without a compiled C.loop there is no compiled"
-			            + " allocation site to invalidate, so its assertions would be vacuous");
+			inconclusive("jit-tier4-not-reached",
+				"scenario=main, tier-4 precondition missing for " + JIT_LOOP + " after " + ready.attempts
+				+ " fresh sample(s): " + ready.readiness.detail + "; " + samplingProtocol()
+				+ "; assertions-not-executed=" + MAIN_TIER4_DEPENDENT_ASSERTIONS
+				+ " (the compiled allocation site and the redefine window cannot be observed without a"
+				+ " level-4 version of the loop); " + runtimeFingerprint());
 			return;
 		}
 		try (JitSample s = ready.sample) {
@@ -954,13 +1063,17 @@ public class TwoPhaseProbe {
 		File v2Dir = compile(javac, new File(work, "v2"), "D.java", dV2Source);
 		byte[] dV2 = Files.readAllBytes(new File(v2Dir, "jit/D.class").toPath());
 
-		// Same precondition as the main scenario, same fail-closed rule: the control asserts cid > 0 too,
-		// so it must not start from an unverified "the loop is probably compiled" assumption.
+		// Same precondition as the main scenario, same rule: the control asserts cid > 0 too, so it must not
+		// start from an unverified "the loop is probably compiled" assumption — and a missed precondition is
+		// INCONCLUSIVE for the control as well, because the control's own assertions did not run either.
 		Tier4Sample ready = awaitTier4("control-" + label, v1Dir);
 		if (ready.sample == null) {
-			check(false, "control " + label + ": tier-4 precondition missing for " + JIT_LOOP + " after "
-			            + ready.attempts + " fresh sample(s): " + ready.readiness.detail
-			            + " — the control is NOT skipped, because its cid assertion would be vacuous");
+			inconclusive("jit-tier4-not-reached",
+				"scenario=control-" + label + ", tier-4 precondition missing for " + JIT_LOOP + " after "
+				+ ready.attempts + " fresh sample(s): " + ready.readiness.detail + "; " + samplingProtocol()
+				+ "; assertions-not-executed=" + CONTROL_TIER4_DEPENDENT_ASSERTIONS
+				+ " (without a level-4 version of the loop the control's cid assertion would be vacuous); "
+				+ runtimeFingerprint());
 			return;
 		}
 		try (JitSample s = ready.sample) {

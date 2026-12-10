@@ -25,6 +25,7 @@ import sys
 import zipfile
 
 METADATA_FIELDS = ("date_time", "compress_type", "flag_bits", "external_attr", "extra", "comment")
+STAMP_ENTRY = "META-INF/remold-build-stamp"
 
 
 def sha256(data):
@@ -62,7 +63,7 @@ def load_text_entries(path):
         if "META-INF/MANIFEST.MF" in names:
             text = zf.read("META-INF/MANIFEST.MF").decode("utf-8", "replace")
             out["manifest_lines"] = [ln for ln in text.replace("\r\n", "\n").split("\n") if ln]
-        if "META-INF/remold-build-stamp" in names:
+        if STAMP_ENTRY in names:
             text = zf.read("META-INF/remold-build-stamp").decode("utf-8", "replace")
             fields = {}
             order = []
@@ -205,20 +206,36 @@ def main():
         missing = [n for n in base_names if n not in ref_set]
         added = [n for n in ref["names"] if n not in base_set]
         common = [n for n in base_names if n in ref_set]
-        content_unchanged = not missing and not added and all(
-            base[n]["content"] == ref_map[n]["content"] for n in common)
+        # The build stamp is provenance, not product content: it records this build's git sha and
+        # dirty flag, so a baseline taken at a different commit MUST differ there. Comparing it as
+        # content would report every legitimate fix as "the product changed".
+        content_names = [n for n in common if n != STAMP_ENTRY]
+        content_diff = [n for n in content_names if base[n]["content"] != ref_map[n]["content"]]
+        content_unchanged = not missing and not added and not content_diff
         field_diff = {f: 0 for f in METADATA_FIELDS}
         for n in common:
             for f in METADATA_FIELDS:
                 if base[n][f] != ref_map[n][f]:
                     field_diff[f] += 1
+        base_stamp = load_text_entries(args.baseline).get("stamp_fields", {})
+        ref_stamp = ref["texts"].get("stamp_fields", {})
+        stamp_diff = sorted(k for k in set(base_stamp) | set(ref_stamp)
+                            if base_stamp.get(k) != ref_stamp.get(k))
         print("BASELINE-SHA %s" % base_sha)
-        print("BASELINE-CONTENT-SAME %s (%d common entries; only-in-baseline=%s; only-in-current=%s)"
-              % ("yes" if content_unchanged else "no", len(common), missing[:3] or "none",
-                 added[:3] or "none"))
+        print("BASELINE-CONTENT-SAME %s (%d content entries compared, stamp excluded;"
+              " differing=%s; only-in-baseline=%s; only-in-current=%s)"
+              % ("yes" if content_unchanged else "no", len(content_names),
+                 content_diff[:3] or "none", missing[:3] or "none", added[:3] or "none"))
+        print("BASELINE-STAMP-FIELDS-DIFFER %s (provenance, expected to move with HEAD)"
+              % (",".join(stamp_diff) if stamp_diff else "none"))
+        print("BASELINE-STAMP-CLASS-HASHES-SAME %s"
+              % ("yes" if all(base_stamp.get(k) == ref_stamp.get(k)
+                              for k in ref_stamp if ".class." in k) else "no"))
         print("BASELINE-COMPRESS-SAME %s" % ("yes" if all(
             base[n]["compress_size"] == ref_map[n]["compress_size"] for n in common) else "no"))
         print("BASELINE-METADATA-DIFF %s" % ", ".join("%s=%d" % (k, v) for k, v in field_diff.items()))
+        print("BASELINE-METADATA-SAME-WHERE-EXPECTED %s"
+              % ("yes" if all(v == 0 for k, v in field_diff.items() if k != "date_time") else "no"))
         print("BASELINE-ORDER-SAME %s" % ("yes" if base_names == ref["names"] else "no"))
         ok = ok and content_unchanged
 

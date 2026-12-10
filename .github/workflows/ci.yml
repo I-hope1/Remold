@@ -480,6 +480,154 @@ jobs:
               ;;
           esac
 
+  agent-jar-repro:
+    # 判什么：发行归档 `core/build/libs/remold-agent.jar` 的可复现性只在**改动能影响归档格式/构建输入**时
+    # 才需要三次强制重建。不相关 PR 也必须留下显式的 NOT-IN-SCOPE 记录——而不是整个 job skipped。
+    #
+    # 为什么不用 workflow 级 `paths:`：命中不到就不产生 run，required/发布通道会永远停在
+    # "Expected"，比明确失败更难排查（与 core-pr-adversarial-gate 的理由相同）。所以过滤发生在
+    # **job 内部**：先算 scope（tests/adversarial/agent-jar-repro/scope.py），再按结论执行或记录。
+    #
+    # 通道矩阵（三条都不带 paths filter，也不带标签守卫）：
+    #   pull_request      命中构建输入 → 三次强制重建；未命中 → NOT-IN-SCOPE 记录（exit 0）
+    #   push（main）      无条件完整验证：main 上的提交就是发布 tag 的来源
+    #   schedule          无条件完整验证（nightly 独立执行能力，不依赖任何标签或路径）
+    #   workflow_dispatch 无条件完整验证（手动独立执行能力）
+    #
+    # 条件步骤的经典失败形态是"两个分支都没跑、job 却在没有读数的情况下变绿"。所以最后一个
+    # verdict step 无条件执行，只读证据目录并 fail-closed：IN-SCOPE 必须留下 VALIDATED-SHA/三轮/
+    # PASS 的记录，NOT-IN-SCOPE 必须**没有**重建证据。判定口径与判据都在脚本里（可离线自测），
+    # CI 不 grep 日志。
+    name: "Agent JAR Reproducibility (build inputs / publish / nightly)"
+    # 三次重建打包的是 core/libs 下的原生库：与 build-jars 同口径，用同一次运行的 artifact，
+    # 保证"验证的 jar"就是"要发布的那个"。
+    needs: build-native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      EVIDENCE: ${{ runner.temp }}/jar-repro
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # scope 要算 base...head 的真实 diff：默认 depth=1 只有合并提交。
+          fetch-depth: 0
+
+      - name: Download Native Libraries
+        uses: actions/download-artifact@v7
+        with:
+          name: native-libraries
+          path: core/libs
+
+      - name: Set up runner JDK (25)
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      # 判定逻辑自身先自测：scope / record / verdict 三层，纯 JVM-less、无构建、无网络。
+      # 门禁的判据改坏了要在这里就红，而不是等到某次 IN-SCOPE 的 PR 上才暴露。
+      - name: Self-test the gate logic (scope / record / verdict)
+        run: python3 tests/adversarial/agent-jar-repro/selftest.py
+
+      - name: Decide scope (build inputs only, no paths filter)
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -uo pipefail
+          mkdir -p "$EVIDENCE"
+          : > "$EVIDENCE/changed-files.txt"
+          # 'channel' = 非 PR 通道，scope 不由文件决定；'unknown' = 文件清单不可信，fail-closed。
+          status=channel
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            status=unknown
+            if [ -n "${PR_BASE_SHA:-}" ] && [ -n "${PR_HEAD_SHA:-}" ]; then
+              # fork PR 的 head 提交不一定在 base 仓库的 refs 里：best-effort 拉一次，失败就交给下面。
+              git fetch --no-tags --quiet origin "$PR_BASE_SHA" "$PR_HEAD_SHA" 2>/dev/null || true
+              if git diff --name-only "$PR_BASE_SHA...$PR_HEAD_SHA" > "$EVIDENCE/changed-files.txt"; then
+                status=diff
+              else
+                : > "$EVIDENCE/changed-files.txt"
+                echo "::warning::git diff $PR_BASE_SHA...$PR_HEAD_SHA failed; the affected scope is unknown, so the full verification runs (fail-closed)"
+              fi
+            else
+              echo "::warning::the PR base/head SHAs are not available; the affected scope is unknown, so the full verification runs (fail-closed)"
+            fi
+          else
+            echo "channel $EVENT_NAME always runs the full verification (no path filter, no label needed)"
+          fi
+          python3 tests/adversarial/agent-jar-repro/scope.py \
+            --event "$EVENT_NAME" \
+            --status "$status" \
+            --files-file "$EVIDENCE/changed-files.txt" \
+            --github-output "$GITHUB_OUTPUT" | tee "$EVIDENCE/scope.txt"
+
+      # 不相关 PR 的显式读数：本 job 仍然"跑过"，只是没有重建任何东西。
+      - name: Record NOT-IN-SCOPE (no build-input change)
+        if: steps.scope.outputs.full_required != 'true'
+        run: |
+          set -uo pipefail
+          grep -qE '^NOT-IN-SCOPE ' "$EVIDENCE/scope.txt" || {
+            echo "::error::the scope step did not record a NOT-IN-SCOPE verdict; a run without a record cannot pass"
+            exit 1
+          }
+          {
+            echo "### agent-jar-repro: NOT-IN-SCOPE"
+            echo
+            echo '```'
+            cat "$EVIDENCE/scope.txt"
+            echo '```'
+            echo
+            echo "No forced rebuild: this change set touches neither the archive format nor its build inputs."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Three forced builds + entry-by-entry comparison
+        id: full
+        if: steps.scope.outputs.full_required == 'true'
+        # 每轮都是 --rerun-tasks（不是 --rerun）：缓存命中/UP-TO-DATE 不许冒充"字节稳定"。
+        run: |
+          set -uo pipefail
+          export JAVA_HOME="$JAVA_HOME_25_X64"
+          echo "runner JAVA_HOME=$JAVA_HOME"
+          bash tests/adversarial/agent-jar-repro/verify-reproducibility.sh "$EVIDENCE" 3
+
+      # 无条件执行、只读证据：IN-SCOPE 必须有与本次 HEAD 一致的三轮 PASS 记录，NOT-IN-SCOPE 必须
+      # 没有重建证据；两者都拿不到就是红（"两个分支都没跑"不许变绿）。
+      - name: "Verdict (fail-closed: a green job has to carry its own record)"
+        if: always()
+        env:
+          SCOPE_DECISION: ${{ steps.scope.outputs.decision }}
+        run: |
+          set -uo pipefail
+          echo "scope decision from the step output: ${SCOPE_DECISION:-<none>}"
+          python3 tests/adversarial/agent-jar-repro/verdict.py \
+            --evidence "$EVIDENCE" \
+            --head "$(git rev-parse HEAD)" \
+            --rounds 3
+          {
+            echo "### agent-jar-repro verdict"
+            echo
+            echo '```'
+            cat "$EVIDENCE/scope.txt" 2>/dev/null || echo "no scope record"
+            [ -f "$EVIDENCE/record.txt" ] && cat "$EVIDENCE/record.txt"
+            [ -f "$EVIDENCE/comparison.txt" ] && cat "$EVIDENCE/comparison.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload reproducibility evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: agent-jar-repro-evidence
+          path: ${{ runner.temp }}/jar-repro
+          if-no-files-found: warn
+          retention-days: 30
+
   build-jars:
     # 常规 job 只在「非 schedule、且本次 run 不是打标签触发的」时跑：给 PR 打 ci:adversarial 的
     # 那次 run 只跑 build-native + adversarial（对抗探针），不重跑五腿矩阵。

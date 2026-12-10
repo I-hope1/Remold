@@ -2,7 +2,8 @@
 
 > **文档类型**：审计记录（实现状态与风险登记见 [`docs/status.md`](../../status.md)）
 
-VERDICT NOT-REPRODUCED
+VERDICT PARTIALLY-ROOT-CAUSED
+> 顶部结论已按 §9 的实测更新；§7 保留 ST1 当轮的原始结论 `VERDICT NOT_REPRODUCED` 作为历史，不覆盖。
 
 ## 1. 现象与历史取证
 
@@ -82,3 +83,85 @@ git log --oneline -- tests/adversarial/pending-lifecycle/run.sh
 grep -n "SCRIPT_MODES\|ONLY\|worst\|exit" tests/adversarial/pending-lifecycle/run.sh
 bash tests/adversarial/pending-lifecycle/run.sh --strict    # 需要 JBR_HOME=/opt/idea/jbr 与已构建的 agent 产物
 ```
+
+---
+
+## 9. 追加取证（Lead 直接执行）：`--strict` 的两种语义，以及真正的 1→0 机制
+
+ST1 只读了 `pending-lifecycle` 一个载体、未跑破坏对照。本节补上**实测**，并把范围扩到全部 14 个带 `--strict`
+的载体，结论因此从 `NOT_REPRODUCED` 推进为 **`PARTIALLY-ROOT-CAUSED`**：机制已实测复现，但"历史上那一次
+具体是哪个载体/commit"仍无记录可对。
+
+### 9.1 载体普查：`--strict` 对退出码有两种互不相同的语义
+
+| 语义 | 载体 | 判据 |
+|:--|:--|:--|
+| **A：strict 把「前置缺失/已登记缺陷」提升为失败** | `initfix-heap`、`txcrit`、`plugin-stamp`、`reject` | `[ "$STRICT" -eq 1 ] && exit 1`（前两者）；`skipped != 0` 时 `exit 1`（`plugin-stamp:376`）；`KNOWN_DEFECT` 计入 FAIL（`reject:412`） |
+| **B：strict 对退出码完全中性** | `pending-lifecycle`、`anon-bulk`、`agent-freshness`、`mixin-at`、`mixin-capture`、`initfix-batch` | 两条出口都是 `exit "$worst"`，`STRICT` 分支与默认分支**退出码相同** |
+| 无 `--strict` 分支 | `anon-ambiguity`、`initfix-cas`、`r42-reader-coverage` | 接受参数但未据其改变出口 |
+
+**关键**：只有 **A 类**载体才可能产生「`--strict` 由 1 变 0」这种**只由前置条件变化驱动**的现象；
+B 类载体的 strict 无论前置是否缺失都返回同一个码，因此历史现象若发生在 B 类上，成因必在 row 层。
+
+### 9.2 实测：strict 1 由「前置缺失」产生（`txcrit`，A 类）
+
+```
+JBR_HOME=/nonexistent bash run.sh --strict   →  exit 1
+JBR_HOME=/nonexistent bash run.sh            →  exit 2
+```
+日志：`TXCRIT-SKIP: no enhanced JBR runtime at /nonexistent/bin/java` / `TXCRIT-VERDICT state=SKIPPED reason=no-jbr`。
+
+⇒ **同一个脚本、同一份产品，`--strict` 与默认只差在「前置缺失算不算失败」**：
+`1 = 前置缺失且 strict`、`2 = 前置缺失且非 strict`、`0 = 前置齐备且断言全过`。
+
+**这就是 `1 → 0` 的机制**：**当 JBR/agent 产物/skipped 行/已知缺陷消失后，strict 自然从 1 回到 0** ——
+**出口码反映的是"环境是否齐备"，不是"断言是否被真正比较过"。**
+
+### 9.3 实测：B 类载体上 strict 是完全中性的（`pending-lifecycle`）
+
+在**副本**（`tests/adversarial/sp-copy`，跑完即删，未提交、未改原载体）里把一行声明由 `green` 改为 `red`：
+
+| 运行 | 结果 |
+|:--|:--|
+| 原声明 + `--strict --only unrelated-loader-control` | `exit 0`（`green/GREEN matches=true OK`） |
+| **改成 red** + `--strict` | **`exit 1`**（`red/GREEN matches=false MISMATCH`） |
+| **改成 red** + **不带** `--strict` | **`exit 1`**（同上） |
+
+⇒ ①**判定没有失效**：故意制造的失配**确实判红**（排除"判定松弛"这一类成因）；
+②**`--strict` 在该载体上与退出码无关**：带与不带都是 1。
+
+### 9.4 载体的声明表历史：唯一一次 `red → green`
+
+`tests/adversarial/pending-lifecycle` 脚本历史 4 个 commit（`475fea7`→`114fb38`→`9b2c19a`→`4f7a03b`），
+`STRICT` 出口块**从第一个 commit 起就未变**（`if [ "$STRICT" -eq 1 ] && [ "$worst" -ne 0 ]; then exit "$worst"; fi; exit "$worst"`）。
+
+声明表**唯一**的变化在 `114fb38`（"fix(initfix): keep the debt of a replaced pending patch"）：
+```
+475fea7:  re-registration = red     ← 当时是被记录的产品缺陷
+114fb38:  re-registration = green   ← 产品修好后，声明随之改为 green
+```
+`07-if-x11.md:95` 早已把这条纪律写死：*"修复前该行声明为 red … 修好后必须把声明改成 green"*。
+**在"产品已修好、声明还没改"的窗口里**，`observed=GREEN` 与 `declared=red` 失配 ⇒ **聚合 `worst=1`**；
+声明改绿后 ⇒ **`worst=0`**。**这就是 B 类载体唯一可能的 1→0 通路，且它是"声明跟随修复"的正常流程，不是缺陷。**
+
+### 9.5 非零保证（实测版，取代 §5 的读码版）
+
+```
+NONZERO-GUARANTEE A 类载体（initfix-heap / txcrit / plugin-stamp / reject）：当前置缺失（无 JBR、无 agent 产物、任一行 skipped、存在 KNOWN_DEFECT）时 --strict 必然返回 1；非 strict 返回 2 或按载体自身语义。实测 txcrit：JBR_HOME=/nonexistent ⇒ --strict 1 / 默认 2。
+NONZERO-GUARANTEE B 类载体（pending-lifecycle 等）：当任一行 observed != declared（双向），或任一行 INCONCLUSIVE（worst=3），或探针行表与脚本行表不一致，或 --only 未知行时必然非零（1、3、1、2），且该保证与是否加 --strict 无关。实测：副本内把声明由 green 改为 red ⇒ exit 1（带与不带 --strict 均为 1）。
+```
+
+### 9.6 由此得到的体系性风险（比单个 1→0 更重要）
+
+1. **B 类载体上 `--strict` 是空标签**：`03-ci-wiring.md:66` 声称"`--strict` 把已知缺陷提升为 FAIL"，
+   而 6 个 B 类载体**根本没有这种提升**（两条出口同一个码）。文档承诺与实现存在**语义分叉**。
+2. **A 类载体的 `exit 0` 只证明"前置齐备 + 断言未失配"**：它**不能**证明断言被比较过。
+   把 strict 的 0 当作完整性证据，正是本条异常要防止的误读。
+3. **可比较性**：跨轮次比较退出码前必须比对 build-stamp 指纹（本轮已在报告 §6 记录该限制）；指纹不同则"1→0"不可跨轮比较。
+
+### 9.7 本节仍未回答的
+
+- 历史上那次"1→0"**具体发生在哪个载体/哪一天**：`43-…§5` 未点名载体，仓库里也没有保存当时的 CI 记录 ⇒ **无法逐字对账**，本节给的是**机制**而非**那个实例**。
+- 其余 8 个载体未做"翻声明"破坏对照（本轮只对 `pending-lifecycle` 做了）。**不据此声明全部载体判定有效。**
+
+VERDICT PARTIALLY-ROOT-CAUSED

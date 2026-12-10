@@ -75,6 +75,15 @@ _WORKFLOWS = os.path.join(
     ".github", "workflows")
 DEFAULT_YAML = os.path.join(_WORKFLOWS, "ci.yml")
 DEFAULT_FULL_YAML = os.path.join(_WORKFLOWS, "adversarial-full.yml")
+DEFAULT_RELEASE_YAML = os.path.join(_WORKFLOWS, "release.yml")
+# The release gate: the job whose success every external publish depends on, and the two steps that
+# write outside this repository. Named here once so the checks and their mutators cannot drift apart.
+RELEASE_GATE_JOB = "agent-jar-repro-release"
+RELEASE_GATE_ARTIFACT = "agent-jar-repro-gate"
+PUBLISH_JOB = "publish"
+EXTERNAL_WRITE_STEPS = ("Publish Gradle plugin to the Plugin Portal", "Create or Update GitHub Release")
+RELEASE_GATE_SCRIPT = "tests/adversarial/agent-jar-repro/release-gate.sh"
+GATE_JAR_REL = "gate/gate-out/remold-agent.jar"
 
 
 def workflow_hooks(doc):
@@ -377,6 +386,127 @@ def check_full_workflow(full, doc, v):
 
 
 # --------------------------------------------------------------------------- behaviour
+
+
+# --------------------------------------------------------------------------- release layer
+
+
+def _step_text(step):
+    """Everything a step would run, whichever spelling it uses."""
+    parts = [str(step.get("name") or ""), str(step.get("uses") or ""), str(step.get("run") or "")]
+    with_ = step.get("with")
+    if isinstance(with_, dict):
+        parts.extend(str(v) for v in with_.values())
+    return "\n".join(parts)
+
+
+def _external_write_steps(publish):
+    found = []
+    for step in job_steps(publish):
+        text = _step_text(step)
+        if any(name in text for name in EXTERNAL_WRITE_STEPS):
+            found.append(step)
+        elif "publishPlugins" in text or "gh release " in text:
+            found.append(step)
+    return found
+
+
+def check_release_layer(release, v):
+    """The tag path: one gate, no way around it, and only the gate's artefact may be published.
+
+    Each assertion here answers a failure that has actually happened in this repository's CI work:
+    a job that silently never ran (the `runner.temp` in job-level env produced zero jobs), a gate that
+    a `paths:` filter kept from ever producing a result, and a release that rebuilt the jar after the
+    check had validated a different copy of it.
+    """
+    jobs = release.get("jobs") or {}
+    gate = jobs.get(RELEASE_GATE_JOB)
+    publish = jobs.get(PUBLISH_JOB)
+    if not v.check(gate is not None, "release.yml: missing the %r job" % RELEASE_GATE_JOB):
+        return
+    if not v.check(publish is not None, "release.yml: missing the %r job" % PUBLISH_JOB):
+        return
+
+    # 1. The gate must run on every tag push. Any `if:` at job level can turn it into a skip, and a
+    #    skipped producer makes `needs` skip the publish job too — "not published because skipped" and
+    #    "not published because refused" are different events, and only the second is a decision.
+    v.check(gate.get("if") is None,
+            "release.yml: %r carries an `if:`, so a tag push can skip the reproducibility gate" % RELEASE_GATE_JOB)
+    v.check(gate.get("continue-on-error") is not True,
+            "release.yml: %r is allowed to fail softly (continue-on-error)" % RELEASE_GATE_JOB)
+
+    gate_text = "\n".join(_step_text(step) for step in job_steps(gate))
+    v.check(RELEASE_GATE_SCRIPT in gate_text,
+            "release.yml: %r never runs %s" % (RELEASE_GATE_JOB, RELEASE_GATE_SCRIPT))
+    v.check("GITHUB_SHA" in gate_text or "github.sha" in gate_text,
+            "release.yml: %r does not pin the gate to the tag's commit (no $GITHUB_SHA / github.sha)" % RELEASE_GATE_JOB)
+    v.check(any(str(step.get("with", {}).get("name") or "") == RELEASE_GATE_ARTIFACT
+                for step in job_steps(gate)),
+            "release.yml: %r does not upload the %r artefact" % (RELEASE_GATE_JOB, RELEASE_GATE_ARTIFACT))
+
+    # 2. No workflow-level `paths:` on the tag trigger: a tag has no path diff, so a filter there means the
+    #    gate never produces a result on the one channel that publishes.
+    hooks = workflow_hooks(release)
+    push = hooks.get("push")
+    if isinstance(push, dict):
+        v.check("paths" not in push and "paths-ignore" not in push,
+                "release.yml: push trigger carries a paths filter, so a tag publish can skip the gate")
+        v.check(bool(push.get("tags")), "release.yml: push trigger no longer fires on tags at all")
+
+    # 3. Publishing depends on the gate.
+    needs = publish.get("needs")
+    needs_list = [needs] if isinstance(needs, str) else list(needs or [])
+    v.check(RELEASE_GATE_JOB in needs_list,
+            "release.yml: %r does not need %r, so it can publish without the gate" % (PUBLISH_JOB, RELEASE_GATE_JOB))
+    v.check(publish.get("continue-on-error") is not True,
+            "release.yml: %r is allowed to fail softly (continue-on-error)" % PUBLISH_JOB)
+
+    for step in job_steps(publish):
+        condition = str(step.get("if") or "")
+        v.check("always()" not in condition,
+                "release.yml: %r step %r uses always(), which survives a skipped or failed gate"
+                % (PUBLISH_JOB, step.get("name")))
+        v.check(step.get("continue-on-error") is not True,
+                "release.yml: %r step %r is allowed to fail softly (continue-on-error)"
+                % (PUBLISH_JOB, step.get("name")))
+
+    # 4. The published agent jar must be the gate's artefact, mechanically compared — both against the
+    #    gate's own reading and against this commit's local build.
+    prepare = step_by_id(publish, "prepare")
+    if v.check(prepare is not None, "release.yml: %r lost its prepare step (the asset assembly)" % PUBLISH_JOB):
+        run = str(prepare.get("run") or "")
+        v.check(GATE_JAR_REL in run,
+                "release.yml: the agent jar is not taken from the gate artefact (%s)" % GATE_JAR_REL)
+        v.check("AGENT-JAR-SHA256" in run,
+                "release.yml: no mechanical comparison against the gate's recorded AGENT-JAR-SHA256")
+        v.check("sha256sum" in run,
+                "release.yml: the agent jar's identity is never recomputed (no sha256sum)")
+        v.check("core/build/libs/remold-agent.jar" in run,
+                "release.yml: the gate artefact is never compared with this commit's own build")
+        v.check("GATE-GATE-PASS" in run,
+                "release.yml: the publish path does not refuse a gate record that says it did not pass")
+        downloads = " ".join(_step_text(step) for step in job_steps(publish))
+        v.check(RELEASE_GATE_ARTIFACT in downloads,
+                "release.yml: %r never downloads the %r artefact" % (PUBLISH_JOB, RELEASE_GATE_ARTIFACT))
+
+    # 5. Prerelease isolation. A `-rc.` tag must still walk the tag path (that is the point of the check),
+    #    but every external write must be able to see that it is not a release. Both writes, not just one:
+    #    protecting the GitHub Release and leaving the Plugin Portal open publishes the real version.
+    v.check("is_prerelease" in str(prepare.get("run") if prepare else ""),
+            "release.yml: the prepare step no longer derives an is_prerelease flag")
+    external = _external_write_steps(publish)
+    v.check(len(external) >= 2,
+            "release.yml: expected both external write steps (Plugin Portal and GitHub Release), found %d"
+            % len(external))
+    for step in external:
+        condition = str(step.get("if") or "")
+        v.check("is_prerelease" in condition,
+                "release.yml: external write step %r does not check is_prerelease, so a prerelease tag "
+                "would publish" % step.get("name"))
+    v.check(any("is_prerelease == 'true'" in str(step.get("if") or "")
+                and "upload-artifact" in str(step.get("uses") or "")
+                for step in job_steps(publish)),
+            "release.yml: a prerelease tag produces no artefact in place of publishing")
 
 
 def run_shell(script, env_extra, cwd):
@@ -825,6 +955,109 @@ def mutate_full_schedule_removed(doc):
     mutant["on"] = hooks
     return mutant
 
+# --- release-layer mutators: each one is a plausible "make CI green again" edit -----------------
+
+
+def _gate_job(doc):
+    return (doc.get("jobs") or {}).get(RELEASE_GATE_JOB)
+
+
+def mutate_release_gate_job_removed(doc):
+    """The gate is deleted and `needs` is repaired so the workflow still validates."""
+    mutant = copy.deepcopy(doc)
+    jobs = mutant.get("jobs") or {}
+    if RELEASE_GATE_JOB not in jobs:
+        return None
+    jobs.pop(RELEASE_GATE_JOB)
+    publish = jobs.get(PUBLISH_JOB)
+    if isinstance(publish, dict) and isinstance(publish.get("needs"), list):
+        publish["needs"] = [n for n in publish["needs"] if n != RELEASE_GATE_JOB]
+    return mutant
+
+
+def mutate_release_publish_drops_gate(doc):
+    """`needs` loses the gate: the workflow is valid, the block is gone."""
+    mutant = copy.deepcopy(doc)
+    publish = (mutant.get("jobs") or {}).get(PUBLISH_JOB) or {}
+    if not isinstance(publish.get("needs"), list):
+        return None
+    publish["needs"] = [n for n in publish["needs"] if n != RELEASE_GATE_JOB]
+    return mutant
+
+
+def mutate_release_gate_conditional(doc):
+    """An `if:` on the gate so a tag push can skip it (the classic silent-skip)."""
+    mutant = copy.deepcopy(doc)
+    gate = _gate_job(mutant)
+    if gate is None:
+        return None
+    gate["if"] = "github.event_name == 'workflow_dispatch'"
+    return mutant
+
+
+def mutate_release_gate_continue_on_error(doc):
+    mutant = copy.deepcopy(doc)
+    gate = _gate_job(mutant)
+    if gate is None:
+        return None
+    gate["continue-on-error"] = True
+    return mutant
+
+
+def mutate_release_publish_always(doc):
+    """Publish gets `always()`, so it runs whatever the gate said."""
+    mutant = copy.deepcopy(doc)
+    publish = (mutant.get("jobs") or {}).get(PUBLISH_JOB)
+    if publish is None:
+        return None
+    for step in publish.get("steps") or []:
+        if step.get("name") in EXTERNAL_WRITE_STEPS:
+            step["if"] = "always()"
+            return mutant
+    return None
+
+
+def mutate_release_portal_loses_prerelease_guard(doc):
+    """Only the GitHub Release keeps the guard — the Plugin Portal would still publish a prerelease."""
+    mutant = copy.deepcopy(doc)
+    publish = (mutant.get("jobs") or {}).get(PUBLISH_JOB)
+    if publish is None:
+        return None
+    for step in publish.get("steps") or []:
+        if step.get("name") == EXTERNAL_WRITE_STEPS[0]:
+            step["if"] = "github.event_name != 'workflow_dispatch' || !inputs.dry_run"
+            return mutant
+    return None
+
+
+def mutate_release_publishes_local_build(doc):
+    """The jar comes from this job's own assemble again: verified and published diverge."""
+    mutant = copy.deepcopy(doc)
+    publish = (mutant.get("jobs") or {}).get(PUBLISH_JOB)
+    prepare = step_by_id(publish or {}, "prepare")
+    if prepare is None:
+        return None
+    run = str(prepare.get("run") or "")
+    run = run.replace('GATE_JAR="%s"' % GATE_JAR_REL, 'GATE_JAR="core/build/libs/remold-agent.jar"')
+    run = run.replace("$GATE_JAR", "core/build/libs/remold-agent.jar")
+    prepare["run"] = run
+    return mutant
+
+
+def mutate_release_push_paths_filter(doc):
+    """A `paths:` filter on the tag trigger, which can never match on a tag."""
+    mutant = copy.deepcopy(doc)
+    hooks = dict(mutant.get("on") or mutant.get(True) or {})
+    push = hooks.get("push")
+    if not isinstance(push, dict):
+        return None
+    push = dict(push)
+    push["paths"] = ["core/**"]
+    hooks["push"] = push
+    mutant["on"] = hooks
+    return mutant
+
+
 # (title, which file the defect is injected into, mutator). Every mutator must be REJECTED by the audit:
 # a check whose defect nobody can construct is a check nobody has verified.
 NEGATIVE_CONTROLS = [
@@ -852,34 +1085,47 @@ NEGATIVE_CONTROLS = [
     ("full layer context shares the required context's prefix", "full", mutate_full_context_prefix),
     ("full workflow without the failure alert", "full", mutate_alert_step_removed),
     ("full workflow without the nightly schedule", "full", mutate_full_schedule_removed),
+    ("release gate job deleted, needs repaired", "release", mutate_release_gate_job_removed),
+    ("release publish drops the gate from `needs`", "release", mutate_release_publish_drops_gate),
+    ("release gate made conditional (a tag push can skip it)", "release", mutate_release_gate_conditional),
+    ("release gate allowed to fail softly (continue-on-error)", "release", mutate_release_gate_continue_on_error),
+    ("release external write bypasses the gate with always()", "release", mutate_release_publish_always),
+    ("release Plugin Portal loses the prerelease guard (Release keeps it)", "release",
+     mutate_release_portal_loses_prerelease_guard),
+    ("release publishes this job's own build instead of the gate artefact", "release",
+     mutate_release_publishes_local_build),
+    ("release tag trigger carries a paths filter", "release", mutate_release_push_paths_filter),
 ]
 
 # --------------------------------------------------------------------------- main
 
 
-def audit(doc, full, workdir):
+def audit(doc, full, workdir, release=None):
     violations = Violations()
     check_structure(doc, violations)
     check_behaviour(doc, violations, workdir)
     check_label_semantics(doc, full, violations)
     check_full_workflow(full, doc, violations)
+    if release is not None:
+        check_release_layer(release, violations)
     return violations
 
 
-def report_controls(doc, full, workdir):
+def report_controls(doc, full, workdir, release=None):
     """Per-control readings. The aggregate loop in main() only proves "all rejected"; this prints which one did
     what, so a reader can see that each defect is caught by its own assertion rather than by a shared accident."""
     worst = 0
     print("%-6s %-72s %-9s %s" % ("layer", "negative control", "declared", "observed"))
     for title, layer, make_mutant in NEGATIVE_CONTROLS:
-        mutant = make_mutant(doc if layer == "ci" else full)
+        mutant = make_mutant({"ci": doc, "full": full, "release": release}[layer])
         if mutant is None:
             print("%-6s %-72s %-9s %s" % (layer, title, "rejected", "NOT-BUILT (anchor moved)"))
             worst = 1
             continue
         control_dir = tempfile.mkdtemp(dir=workdir)
         violations = audit(mutant if layer == "ci" else doc,
-                           full if layer == "ci" else mutant, control_dir)
+                           mutant if layer == "full" else full, control_dir,
+                           mutant if layer == "release" else release)
         observed = "rejected" if violations else "ACCEPTED"
         if not violations:
             worst = 1
@@ -897,6 +1143,9 @@ def main(argv):
     full_path = DEFAULT_FULL_YAML
     if "--full-yaml" in argv:
         full_path = argv[argv.index("--full-yaml") + 1]
+    release_path = DEFAULT_RELEASE_YAML
+    if "--release-yaml" in argv:
+        release_path = argv[argv.index("--release-yaml") + 1]
     with open(yaml_path, encoding="utf-8") as handle:
         doc = yaml.safe_load(handle)
     if not isinstance(doc, dict) or "jobs" not in doc:
@@ -907,12 +1156,17 @@ def main(argv):
     if not isinstance(full, dict) or "jobs" not in full:
         print("FAIL: %s is not a workflow mapping" % full_path)
         return 1
+    with open(release_path, encoding="utf-8") as handle:
+        release = yaml.safe_load(handle)
+    if not isinstance(release, dict) or "jobs" not in release:
+        print("FAIL: %s is not a workflow mapping" % release_path)
+        return 1
 
     workdir = tempfile.mkdtemp(prefix="verify-ci-gate-")
     try:
         if "--controls" in argv:
-            return report_controls(doc, full, workdir)
-        violations = audit(doc, full, workdir)
+            return report_controls(doc, full, workdir, release)
+        violations = audit(doc, full, workdir, release)
         if violations:
             for item in violations:
                 print("VIOLATION %s" % item)
@@ -921,14 +1175,15 @@ def main(argv):
 
         # Negative controls: the checker itself must reject both known defects.
         for title, layer, make_mutant in NEGATIVE_CONTROLS:
-            mutant = make_mutant(doc if layer == "ci" else full)
+            mutant = make_mutant({"ci": doc, "full": full, "release": release}[layer])
             if mutant is None:
                 print("VIOLATION negative control %r could not be built from %s" % (title, yaml_path))
                 print("CI GATE FAILED (1 violation(s))")
                 return 1
             control_dir = tempfile.mkdtemp(dir=workdir)
             if not audit(mutant if layer == "ci" else doc,
-                         full if layer == "ci" else mutant, control_dir):
+                         mutant if layer == "full" else full, control_dir,
+                         mutant if layer == "release" else release):
                 print("VIOLATION negative control %r was accepted: the checker cannot tell a broken "
                       "gate from a working one" % title)
                 print("CI GATE FAILED (1 violation(s))")

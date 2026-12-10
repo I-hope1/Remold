@@ -10,9 +10,11 @@ reading taken from the archives, so each case breaks exactly one layer (timestam
 compression) and requires the record to catch that one.
 """
 import contextlib
+import hashlib
 import importlib.util
 import io
 import os
+import subprocess
 import sys
 import tempfile
 import zipfile
@@ -300,6 +302,90 @@ def wiring_suite(wiring):
            lambda t: t.replace("  schedule:\n    - cron: '0 18 * * *'\n", "", 1))
 
 
+def release_gate_suite():
+    """The release judge: which evidence is enough to publish from, and which jar it hands over.
+
+    Every case fabricates the evidence directory, so no build runs. The point is that each refusal has its
+    own trigger — a wrong commit, a jar that is not the one the record describes, too few rounds, no record
+    at all — because a release block that only ever sees good evidence has not been tested at all.
+    """
+    judge = os.path.join(HERE, "judge-release-evidence.sh")
+    gate = os.path.join(HERE, "release-gate.sh")
+
+    def evidence(root, validated="abc123", rounds=3, jar=b"AAAA", recorded_sha=None):
+        os.makedirs(os.path.join(root, "r1"), exist_ok=True)
+        jar_path = os.path.join(root, "r1", "agent.jar")
+        with open(jar_path, "wb") as handle:
+            handle.write(jar)
+        sha = hashlib.sha256(jar).hexdigest()
+        if rounds:
+            with open(os.path.join(root, "record.txt"), "w", encoding="utf-8") as handle:
+                handle.write("VALIDATED-SHA %s\n" % validated)
+                for index in range(1, rounds + 1):
+                    handle.write("ROUND r%d whole_sha256=%s\n" % (index, recorded_sha or sha))
+        return root, sha
+
+    def run(script, args):
+        proc = subprocess.run(["bash", script] + args, capture_output=True, text=True)
+        return proc.returncode, proc.stdout + proc.stderr
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, sha = evidence(os.path.join(tmp, "ok"))
+        rc, out = run(judge, [root, "abc123"])
+        case("release judge accepts matching evidence", rc == 0, "rc=%d %s" % (rc, out[-200:]))
+        record = os.path.join(root, "gate-record.txt")
+        text = open(record, encoding="utf-8").read() if os.path.exists(record) else ""
+        case("release judge records the promoted jar's sha", ("AGENT-JAR-SHA256 %s" % sha) in text, text[:200])
+        case("release judge marks the record as passable", "GATE-GATE-PASS true" in text, text[:200])
+        promoted = os.path.join(root, "gate-out", "remold-agent.jar")
+        case("release judge promotes exactly one jar",
+             os.path.exists(promoted) and hashlib.sha256(open(promoted, "rb").read()).hexdigest() == sha)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _ = evidence(os.path.join(tmp, "other-commit"), validated="deadbeef")
+        rc, out = run(judge, [root, "abc123"])
+        case("release judge refuses evidence built from another commit", rc == 1, "rc=%d" % rc)
+        case("release judge names the commit mismatch",
+             "validated-sha-mismatch" in open(os.path.join(root, "gate-record.txt"), encoding="utf-8").read())
+        case("release judge promotes nothing when it refuses",
+             not os.path.exists(os.path.join(root, "gate-out", "remold-agent.jar")))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _ = evidence(os.path.join(tmp, "wrong-hash"),
+                           recorded_sha="0" * 64)
+        rc, out = run(judge, [root, "abc123"])
+        case("release judge refuses a jar that is not the recorded one", rc == 1, "rc=%d" % rc)
+        case("release judge names the hash mismatch",
+             "round-jar-hash-mismatch" in open(os.path.join(root, "gate-record.txt"), encoding="utf-8").read())
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _ = evidence(os.path.join(tmp, "two-rounds"), rounds=2)
+        rc, _ = run(judge, [root, "abc123"])
+        case("release judge refuses fewer than three rounds", rc == 1, "rc=%d" % rc)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _ = evidence(os.path.join(tmp, "no-record"), rounds=0)
+        rc, _ = run(judge, [root, "abc123"])
+        case("release judge refuses evidence without a record", rc == 2, "rc=%d" % rc)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _ = evidence(os.path.join(tmp, "no-jar"))
+        os.remove(os.path.join(root, "r1", "agent.jar"))
+        rc, _ = run(judge, [root, "abc123"])
+        case("release judge refuses evidence without a round-1 jar", rc == 2, "rc=%d" % rc)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, _ = evidence(os.path.join(tmp, "no-commit"))
+        rc, _ = run(judge, [root, ""])
+        case("release judge refuses an empty expected commit", rc == 2, "rc=%d" % rc)
+
+    text = open(gate, encoding="utf-8").read()
+    case("release gate runs the shared judge instead of its own copy",
+         "judge-release-evidence.sh" in text)
+    case("release gate keeps the round failure distinct from a stable archive",
+         "rounds_rc == 1 ? 1 : 2" in text)
+
+
 def main():
     scope = load("scope")
     record = load("record")
@@ -309,12 +395,13 @@ def main():
     record_suite(record)
     verdict_suite(verdict)
     wiring_suite(wiring)
+    release_gate_suite()
     if FAILURES:
         print("SELFTEST FAIL (%d of %d cases)" % (len(FAILURES), CASES[0]))
         for name in FAILURES:
             print("SELFTEST FAILED-CASE %s" % name)
         return 1
-    print("SELFTEST PASS (%d cases: scope decision, record layers, fail-closed verdict, CI wiring)"
+    print("SELFTEST PASS (%d cases: scope decision, record layers, fail-closed verdict, CI wiring, release judge)"
           % CASES[0])
     return 0
 

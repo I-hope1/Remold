@@ -372,9 +372,82 @@ jobs:
           python scripts/verify-native-junit.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+  agent-jar-repro-release:
+    # 判什么：这个 tag 要发布的 agent jar，是否是**本次 tag 所指 commit** 上、三次强制重建后逐字节相同的那个归档。
+    #
+    # 为什么没有 `if:`：任何 `if:` 都可能让这个 job 静默跳过，而 `needs` 对 skipped 的处理会让 publish
+    # 一起跳过——发布被"跳过"和发布被"拒绝"在外部看起来不同，但在审计上都不该发生。tag push 必须真跑；
+    # workflow_dispatch 也真跑（它本来就带 dry_run 语义），所以这里不设条件。
+    # 为什么不用 workflow 级 `paths:`：tag 通道没有 paths 的概念，加了只会让门在 tag 上永远不产生结果。
+    #
+    # 判据本体在 tests/adversarial/agent-jar-repro/release-gate.sh：三轮强制重建（--rerun-tasks）、
+    # 校验 VALIDATED-SHA == $GITHUB_SHA、并把 r1 产物提升为唯一可发布物 gate-out/remold-agent.jar，
+    # 其 SHA-256 与 record 读数机械比对。门只在"证据齐全且指向本次 commit"时 exit 0。
+    name: "Release gate: agent JAR reproducible from this tag's commit"
+    needs: build-native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      EVIDENCE: /tmp/release-gate
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # release-gate.sh 靠 `git rev-parse HEAD` 为 record 提供 commit；tag 的 checkout 必须是全的。
+          fetch-depth: 0
+
+      - name: Download Native Libraries
+        uses: actions/download-artifact@v7
+        with:
+          name: native-libraries
+          path: core/libs
+
+      - name: Set up runner JDK (25)
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Self-test the gate logic
+        run: python3 tests/adversarial/agent-jar-repro/selftest.py
+
+      - name: Three forced rebuilds, identity check against this commit
+        # GITHUB_SHA on a tag push is the commit the tag points at; on workflow_dispatch it is the ref.
+        # 门里对空值/unknown 是 fail-closed 的（exit 2），所以这里不需要额外守卫。
+        run: |
+          set -uo pipefail
+          chmod +x tests/adversarial/agent-jar-repro/release-gate.sh
+          bash tests/adversarial/agent-jar-repro/release-gate.sh "$EVIDENCE" "$GITHUB_SHA" 3
+
+      - name: Publish the gate record to the job summary
+        if: always()
+        run: |
+          {
+            echo "### agent JAR release gate"
+            echo ''
+            echo '```'
+            cat "$EVIDENCE/gate-record.txt" 2>/dev/null || echo "no gate-record.txt: the gate produced no reading"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the validated jar and its record
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: agent-jar-repro-gate
+          path: |
+            ${{ env.EVIDENCE }}/gate-record.txt
+            ${{ env.EVIDENCE }}/gate-out/
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Build and Publish Release
-    needs: [test, test-dcevm, p05-probe, build-native, verify-macos, verify-windows]
+    # 发布阻断：这一行是可复现性 gate 的唯一入口。删掉它、或让 gate 变可跳过，都等于发布链上没有门。
+    # `needs` 是 fail-closed 的：gate 失败 / 被跳过 / 被取消时本 job 不会运行，因此不存在"门没跑却发布"的路径。
+    needs: [agent-jar-repro-release, test, test-dcevm, p05-probe, build-native, verify-macos, verify-windows]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -400,6 +473,14 @@ jobs:
           ls -la core/libs/
           bash scripts/verify-native.sh
 
+      - name: Download the gate's validated agent jar
+        # 这是"验证一份、发布另一份"的唯一堵法：publish 不再自己产出可发布的 agent jar 来源，
+        # 它拿的是 gate 上传的那份，并在下一步用 SHA-256 与 gate 的读数机械比对。
+        uses: actions/download-artifact@v7
+        with:
+          name: agent-jar-repro-gate
+          path: gate
+
       - name: Build Distributions and Jars
         run: |
           chmod +x gradlew
@@ -417,15 +498,58 @@ jobs:
           if [ -z "$TAG" ]; then
             TAG="${GITHUB_REF_NAME}"
           fi
+          # prerelease 隔离：`v*-rc.*` 之类可以跑完整构建与 gate 以验证 tag 路径，但一律禁止对外写
+          # （Plugin Portal / GitHub Release）。判定只看 tag 名，不看版本号——版本来自 gradle.properties，
+          # 所以 `-rc.` tag 若不带这道闸就会把正式版本发到 Portal。
+          case "$TAG" in
+            *-rc.*|*-rc|*-rc.*|*-alpha.*|*-beta.*|*-preview.*|*-SNAPSHOT*)
+              IS_PRERELEASE=true
+              ;;
+            *)
+              IS_PRERELEASE=false
+              ;;
+          esac
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "Preparing a prerelease tag: $TAG -> is_prerelease=$IS_PRERELEASE"
           VERSION="${TAG#v}"
           VERSION="${VERSION//\//-}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Preparing assets for Tag: $TAG (Version: $VERSION)"
           
-          # 1. Agent Jar (both canonical and versioned)
-          cp core/build/libs/remold-agent.jar release-assets/remold-agent.jar
-          cp core/build/libs/remold-agent.jar "release-assets/remold-agent-${VERSION}.jar"
+          # 1. Agent Jar — 取自 gate 验收过的那份，不是本次 assemble 的副本。
+          #    两处独立比对：(a) 与 gate-record 的 AGENT-JAR-SHA256 一致（这是被验证的产物）；
+          #    (b) 与本 commit 本地 assemble 的产物一致（证明 gate 验的就是本 commit 的字节）。
+          GATE_JAR="gate/gate-out/remold-agent.jar"
+          GATE_RECORD="gate/gate-record.txt"
+          if [ ! -f "$GATE_JAR" ]; then
+            echo "::error::the gate's validated jar is missing ($GATE_JAR); refusing to publish an unverified agent jar"
+            exit 1
+          fi
+          if [ ! -f "$GATE_RECORD" ]; then
+            echo "::error::the gate record is missing ($GATE_RECORD); nothing states which jar was validated"
+            exit 1
+          fi
+          if ! grep -q '^GATE-GATE-PASS true$' "$GATE_RECORD"; then
+            echo "::error::the gate record does not read GATE-GATE-PASS true; refusing to publish"
+            cat "$GATE_RECORD"
+            exit 1
+          fi
+          GATE_SHA=$(sed -n 's/^AGENT-JAR-SHA256 //p' "$GATE_RECORD" | head -n 1)
+          ACTUAL_SHA=$(sha256sum "$GATE_JAR" | cut -d' ' -f1)
+          if [ -z "$GATE_SHA" ] || [ "$GATE_SHA" != "$ACTUAL_SHA" ]; then
+            echo "::error::the jar about to be published hashes to $ACTUAL_SHA but the gate recorded $GATE_SHA"
+            exit 1
+          fi
+          LOCAL_SHA=$(sha256sum core/build/libs/remold-agent.jar | cut -d' ' -f1)
+          if [ "$LOCAL_SHA" != "$GATE_SHA" ]; then
+            echo "::error::this commit's own assemble produced $LOCAL_SHA, the gate validated $GATE_SHA"
+            echo "::error::the gate and the release did not build the same bytes from the same commit; refusing to publish"
+            exit 1
+          fi
+          echo "::notice::agent jar is the gate-validated artefact (sha256=$GATE_SHA)"
+          cp "$GATE_JAR" release-assets/remold-agent.jar
+          cp "$GATE_JAR" "release-assets/remold-agent-${VERSION}.jar"
           
           # 2. Plugin Jars (both canonical and versioned)
           for p in arc mixin forge fabric mc-toast; do
@@ -476,8 +600,18 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Upload prerelease assets (a prerelease tag still exercises the tag path, without publishing)
+        if: steps.prepare.outputs.is_prerelease == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-assets-prerelease
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Publish Gradle plugin to the Plugin Portal
-        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        # 两道条件缺一不可：dry_run 不发布；prerelease tag 也不发布（即使它不是 dry_run）。
+        if: (github.event_name != 'workflow_dispatch' || !inputs.dry_run) && steps.prepare.outputs.is_prerelease != 'true'
         # 幂等：Portal 上已有该版本就跳过（重复 publish 会被 Portal 以 409 拒绝，不该让发版变红）。
         # 需要仓库 secret：GRADLE_PUBLISH_KEY / GRADLE_PUBLISH_SECRET（Portal 个人凭据）。
         # 未配置 secret 时本步自动跳过，发版仍按 JitPack + GitHub Release 资产进行。
@@ -502,7 +636,8 @@ jobs:
             -Pgradle.publish.secret="$GRADLE_PUBLISH_SECRET"
 
       - name: Create or Update GitHub Release
-        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        # 与 Plugin Portal 同一个闸：只保护其中一个会留下"Release 没建、Portal 却发了"的缺口。
+        if: (github.event_name != 'workflow_dispatch' || !inputs.dry_run) && steps.prepare.outputs.is_prerelease != 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

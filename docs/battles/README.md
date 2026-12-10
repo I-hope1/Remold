@@ -111,3 +111,4 @@
 | [`BATTLE-20261210023719-a070-ANALYSIS.md`](BATTLE-20261210023719-a070-ANALYSIS.md) | 战报 · 战役 battle-20261210023719-a070（**`--strict` 1→0 机制已实测**：A 类把前置缺失提升为 1，B 类对退出码中性） | `battle_audit` **PASS** · 已结案 · 证据 4 条 |
 | [`BATTLE-20261210030500-9057-ANALYSIS.md`](BATTLE-20261210030500-9057-ANALYSIS.md) | 战报 · 战役 battle-20261210030500-9057（**agent JAR 不可复现已归因**：ZIP 元数据层 `date_time`，内容 606/606 条目零差异） | `battle_audit` **PASS** · 已结案 · 证据 6 条 |
 | [`BATTLE-20261210042220-a70f-ANALYSIS.md`](BATTLE-20261210042220-a70f-ANALYSIS.md) | 战报 · 战役 battle-20261210042220-a70f（R41I 只读审计：**Fabric/ModLauncher 均 `D`/UNKNOWN**，命名在 Mixin、平台只改定义路径） | `battle_audit` **PASS** · 已结案 · 证据 5 条 |
+| [`BATTLE-20261210045634-c28a-ANALYSIS.md`](BATTLE-20261210045634-c28a-ANALYSIS.md) | 战报 · 战役 battle-20261210045634-c28a（P0.5 三态语义 + agent-jar-repro 条件接线） | `battle_audit` **PASS** · 已结案 · 证据 38 条（作废 1） · 变异 1/2+8 人工 |

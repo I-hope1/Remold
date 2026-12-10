@@ -1,0 +1,21 @@
+// Reads the reproducibility properties off the archive tasks themselves instead of grepping the build
+// files: what matters is the value the task that writes the released jar actually has, and a build
+// file can appear to set something it does not apply to that task.
+//
+//   ./gradlew --init-script tests/adversarial/agent-jar-repro/print-archive-props.gradle -q help
+//
+// `:core:shadowJar` is the task that produces `core/build/libs/remold-agent.jar`. `:core:jar` (the raw
+// classifier) and `:plugin-mixin:jar` are printed as controls: neither is configured by the agent
+// archive's fix, so their values are the archive defaults this Gradle version ships with.
+gradle.projectsEvaluated {
+	[':core', ':plugin-mixin'].each { String path ->
+		def project = gradle.rootProject.project(path)
+		['shadowJar', 'jar'].each { String name ->
+			def task = project.tasks.findByName(name)
+			if (task == null) return
+			println("TASK-PROPS ${path}:${name}"
+					+ " preserveFileTimestamps=${task.preserveFileTimestamps}"
+					+ " reproducibleFileOrder=${task.reproducibleFileOrder}")
+		}
+	}
+}

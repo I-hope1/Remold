@@ -53,7 +53,13 @@ r1 `03:05:44` → r2 `03:05:52` → r3 `03:05:58`（即**每轮构建时刻**）
 | `META-INF/remold-build-stamp` | **存在且一致**；字段为 `stamp.schema=1`、`stamp.product.id=agent`、`stamp.form=jar`、`stamp.git.sha=bdd7e78…`、`stamp.sources.fingerprint=5dc52f9a…`，**`stamp.built.at` 已不存在**（I1 的移除动作已落地），故它不是本次漂移来源 |
 | Shadow 插件重写 | 条目名与顺序、内容、压缩大小全部一致 ⇒ **未见 Shadow 侧的非确定性** |
 
-## 6. 任务级归因
+## 6. 任务级归因（**本节的机制判断已被 §11 更正**）
+
+> **更正提示**：本节把写入者判为「归档任务本身」，方向**错误**。经 A2 批实测，Gradle 9.7.1 的
+> `AbstractArchiveTask` 默认已是 `preserveFileTimestamps=false` / `reproducibleFileOrder=true`；
+> 真正把「现在」写进 606 个条目的是 `shadowJar` 的 `doLast → writeStampIntoJar()` 整包重写。
+> 本节原文**保留不删**以便追溯，正确结论见 §11。
+
 
 `jar` / `shadowJar` 都是 `AbstractArchiveTask`，其 `preserveFileTimestamps` **默认 `true`**，而本仓库
 `build.gradle` / `core/build.gradle` 里**没有任何** `preserveFileTimestamps` 或 `reproducibleFileOrder` 设置
@@ -98,3 +104,31 @@ print('order same:', [i.filename for i in r[0].infolist()]==[i.filename for i in
 print('dates differ:', sum(1 for a,b in zip(r[0].infolist(), r[1].infolist()) if a.date_time!=b.date_time))
 PY
 ```
+
+---
+
+## 11. 机制更正（A2 批实测，取代 §6 的判断）
+
+**§6 说「写入者是归档任务本身、不是 `doLast`」——这是错的。** 正确的是：**唯一把当轮时刻写进 606 个条目的，
+是 `shadowJar.doLast → writeStampIntoJar()` 对整包的重写**。
+
+### 11.1 三条独立证据
+
+| 证据 | 读数 |
+|:--|:--|
+| Gradle 归档默认值实测 | 用一次性临时工程验证：Gradle **9.7.1** 的 `AbstractArchiveTask` 默认 `preserveFileTimestamps=false`（条目时间戳压成 `(1980,2,1,0,0,0)`）；显式设 `true` 才回到真实 mtime |
+| 未被本次修改的归档任务 | `:core:jar`、`:plugin-mixin:jar` 三次构建整包 SHA **全同**（plugin 侧 `8e8642c2… ×3`，见 `46-plugin-jar-repro.md`）——它们**没有** `doLast` 重写环节 |
+| 重写代码本身 | `writeStampIntoJar` 里 `out.putNextEntry(new java.util.zip.ZipEntry(entry.name))` **未设置 time、未保留 method** ⇒ `ZipOutputStream.putNextEntry` 给它当轮时刻 |
+
+### 11.2 因此 §6 的两处结论作废
+
+1. 「`preserveFileTimestamps` 默认 true 导致漂移」⇒ **作废**：默认已是 false。
+2. 「写入者是归档任务本身，不是 `doLast`」⇒ **作废**：写入者正是 `doLast`。
+
+### 11.3 修复与验证（见 `47-agent-jar-repro-fix.md`）
+归档任务**显式**钉住两个属性（不依赖 Gradle 默认值，Gradle 9 起默认有变化），并在 `writeStampIntoJar`
+里对每个条目（含 stamp 条目）`setTimeLocal(1980-02-01T00:00)` 且保留原 `method`。
+修复后三次 `--rerun-tasks` 整包 SHA 全同 `7eb9745e… ×3`，606 条目内容与修复前逐字节相同，仅 `date_time` 归一化。
+
+**这正是「只改一个属性修不好」的原因**：有两个写入者，只钉住归档任务，`doLast` 仍会把全部条目重新打上"现在"。
+

@@ -114,3 +114,4 @@
 | [`BATTLE-20261210045634-c28a-ANALYSIS.md`](BATTLE-20261210045634-c28a-ANALYSIS.md) | 战报 · 战役 battle-20261210045634-c28a（P0.5 三态语义 + agent-jar-repro 条件接线） | `battle_audit` **PASS** · 已结案 · 证据 38 条（作废 1） · 变异 1/2+8 人工 |
 | [`BATTLE-20261210155057-69a0-ANALYSIS.md`](BATTLE-20261210155057-69a0-ANALYSIS.md) | 战报 · 战役 battle-20261210155057-69a0（v0.3.0 版本坐标 + CHANGELOG + release notes；未建 tag 未发布） | `battle_audit` **PASS** · 已结案 · 证据 11 条（作废 1） |
 | [`BATTLE-20261210162204-3a11-ANALYSIS.md`](BATTLE-20261210162204-3a11-ANALYSIS.md) | 战报 · 战役 battle-20261210162204-3a11（CI-BUILD-X03：release.yml 可复现性阻断门 + 产物同源 + prerelease 隔离） | `battle_audit` **PASS** · 已结案 · 证据 13 条（作废 1） · 变异 3/3 |
+| [`BATTLE-20261211044823-ab0c-ANALYSIS.md`](BATTLE-20261211044823-ab0c-ANALYSIS.md) | 战报 · 战役 battle-20261211044823-ab0c（正式 tag 缺 Portal 凭据 → 硬失败；断言 31→32） | `battle_audit` **PASS** · 已结案 · 证据 9 条 · 变异 2/2 |

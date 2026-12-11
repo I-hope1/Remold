@@ -80,6 +80,20 @@ agent-jar-repro-release
 `is_prerelease` 由 `prepare` 从 **tag 名**判定（`*-rc.*` / `*-rc` / `*-alpha.*` / `*-beta.*` / `*-preview.*` / `*-SNAPSHOT*`），
 与版本号无关——这正是漏洞的来源：版本号来自 `gradle.properties`，tag 后缀才是发布意图。
 
+### 4.1 缺凭据不是"少发一个渠道就算了"
+
+`Plugin Portal` 那一步只在**正式发布路径**被执行到（prerelease 与 `dry_run` 在 `if:` 处被拦掉）。所以
+"走到这一步却没有凭据"不是可容忍的降级，而是**部分发布**：GitHub Release 会成功，Portal 上没有对应版本，
+而整次发布看起来是绿的。改动后：
+
+| tag 类型 | `GRADLE_PUBLISH_KEY/SECRET` 缺失时 |
+|:--|:--|
+| `v0.3.0-rc.*` | 本步 **skipped**（凭据无关，允许跳过） |
+| 正式 `v0.3.0` | 本步执行 ⇒ **`::error::` + `exit 1`**，禁止"只发一半" |
+
+拿不到凭据值也不该由发布流程猜：要么补 secret，要么显式删掉这一步并留下决策记录。仓库当前
+两个 secret **均存在**（只核对名称，未读取值）。
+
 ## 5. `verify-ci-gate.py` 新增断言（release 层）
 
 新增 `check_release_layer()`，8 条结构断言 + 8 条负对照（总数 23 → **31**）：

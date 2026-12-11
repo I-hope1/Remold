@@ -41,6 +41,7 @@ Exit 0 = PASS, 1 = FAIL (violations printed). Standard library + PyYAML only.
 """
 import copy
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -507,6 +508,19 @@ def check_release_layer(release, v):
                 and "upload-artifact" in str(step.get("uses") or "")
                 for step in job_steps(publish)),
             "release.yml: a prerelease tag produces no artefact in place of publishing")
+
+    # 6. Missing Plugin Portal credentials must stop an official release, not quietly publish less.
+    #    Only the official path reaches that step (prerelease and dry_run are filtered in `if:`), so a
+    #    silent `exit 0` there means a release that reports success while one channel never happened.
+    portal = next((step for step in job_steps(publish)
+                   if step.get("name") == EXTERNAL_WRITE_STEPS[0]), None)
+    if portal is not None:
+        run = str(portal.get("run") or "")
+        v.check("::error::" in run and re.search(r'missing|not configured|are not configured', run) is not None,
+                "release.yml: a missing Plugin Portal credential is not a hard failure, so an official "
+                "release can succeed while publishing only part of itself")
+        v.check(re.search(r"if \[ -z \"\$GRADLE_PUBLISH_KEY\"[^\n]*\n(?:.*\n){0,6}?\s*exit 1", run) is not None,
+                "release.yml: the Plugin Portal step does not exit 1 when its credentials are missing")
 
 
 def run_shell(script, env_extra, cwd):
@@ -1058,6 +1072,22 @@ def mutate_release_push_paths_filter(doc):
     return mutant
 
 
+def mutate_release_portal_missing_credentials_silent(doc):
+    """Missing Portal credentials go back to a notice, so an official release can publish partially."""
+    mutant = copy.deepcopy(doc)
+    publish = (mutant.get("jobs") or {}).get(PUBLISH_JOB)
+    if publish is None:
+        return None
+    for step in publish.get("steps") or []:
+        if step.get("name") == EXTERNAL_WRITE_STEPS[0]:
+            run = str(step.get("run") or "")
+            if "exit 1" not in run:
+                return None
+            step["run"] = run.replace("exit 1", "exit 0", 1)
+            return mutant
+    return None
+
+
 # (title, which file the defect is injected into, mutator). Every mutator must be REJECTED by the audit:
 # a check whose defect nobody can construct is a check nobody has verified.
 NEGATIVE_CONTROLS = [
@@ -1095,6 +1125,8 @@ NEGATIVE_CONTROLS = [
     ("release publishes this job's own build instead of the gate artefact", "release",
      mutate_release_publishes_local_build),
     ("release tag trigger carries a paths filter", "release", mutate_release_push_paths_filter),
+    ("release official tag silently tolerates missing Portal credentials", "release",
+     mutate_release_portal_missing_credentials_silent),
 ]
 
 # --------------------------------------------------------------------------- main

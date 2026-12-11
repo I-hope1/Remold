@@ -135,16 +135,44 @@ agent-jar-repro-release
 | 同源校验：gate 产物被篡改 1 字节 | **exit 1**，`the jar about to be published hashes to 1e5e6881… but the gate recorded d5c6baa5…` |
 | 同源校验：record 改成 `GATE-GATE-PASS false` | **exit 1**，`the gate record does not read GATE-GATE-PASS true` |
 | `verify-ci-gate.py` | **exit 0**，`CI GATE OK (structure + behaviour, 31 negative controls rejected)` |
-| `selftest.py` | **exit 0**，**61 用例**（46 → 61，新增 13 条 release-judge + 2 条脚本契约） |
+| `selftest.py` | **exit 0**，**65 用例**（46 → 65：13 条 release-judge、2 条脚本契约、2 条 push 通道、2 条 wiring 变异） |
 | 灵敏度：改动前的 `release.yml` | **exit 1**，`missing the 'agent-jar-repro-release' job` |
 | `./gradlew check` | 见 §8 与战报（含 doc 守卫） |
 
+## 7.1 真实 tag push 验证（2026-12-11，`v0.3.0-rc.0` → `6932b7e`）
+
+用户专门批准了一次性临时 tag。它跑的是**真实 tag 事件**，不是 `workflow_dispatch`：
+
+| 检查项 | 读数 |
+|:--|:--|
+| run 事件与 ref | `event=push`、`ref=v0.3.0-rc.0`、`sha=6932b7e7d92030df657084a732fb40404e110273`、**jobs=9**（不是 `total_count=0`） |
+| gate job | `Release gate: agent JAR reproducible from this tag's commit` **success**；全部 9 步 success |
+| 三轮 | `round r1/r2/r3: 41583e0c…92035` **全同** |
+| 提交同一性 | `VALIDATED-SHA 6932b7e7d92030df657084a732fb40404e110273` == tag 指向的 commit |
+| gate 记录 | `GATE-GATE-PASS true`、`ROUNDS 3`、`AGENT-JAR-SHA256 41583e0c…92035` |
+| artifact | `agent-jar-repro-gate`（2 236 623 B）已上传 |
+| publish 前置 | `Prepare Release Assets` **success** ⇒ 本地构建与 gate 产物**一致**，**没有**在 SHA 比对处失败 |
+| 同源 notice | `agent jar is the gate-validated artefact (sha256=41583e0c…)` |
+| prerelease 判定 | `Preparing a prerelease tag: v0.3.0-rc.0 -> is_prerelease=true` |
+| **Plugin Portal** | **skipped** |
+| **GitHub Release** | **skipped** |
+| prerelease 产物 | `release-assets-prerelease`（6 045 886 B）已上传 |
+| GitHub Release 残留 | `gh release view v0.3.0-rc.0` ⇒ **release not found** |
+| Portal 0.3.0 | `maven-metadata.xml` 最新为 `0.2.8`；`…/0.3.0/gradle-plugin-0.3.0.jar` ⇒ **HTTP 404** |
+| tag 清理 | 远端与本地均已删除；workflow run 与两个 artifact 保留作证据 |
+
+**三种"跳过"必须区分**（用户明确要求）：这里 `Prepare Release Assets` 是 **success**，两个外部写步骤是因为
+`is_prerelease=true` **各自跳过**——即 prerelease 隔离条件在真实执行中被分别触发，而不是"前一步失败导致后面
+全跳"。后者只能证明 fail-closed 阻断，不能声称条件被验证过。
+
+**副产品**：publish job 的本地构建与 gate artifact 字节一致，且两者跑在**不同 runner** 上 ⇒ 这是
+"跨 runner 字节一致"的第一条实测读数（此前只记"跨 JDK/Gradle 未验证"）。范围仍限于本 runner image
+与本次工具链，不外推到其它版本。
+
 ## 8. 未完成项（不宣称做到）
 
-1. **真实 tag push 验证尚未执行**。本批只完成静态断言、负向变异、真实三轮重建与同源负对照；
-   `v0.3.0-rc.0` 的推送需用户另行批准，届时须确认：job 真的创建（不是 `total_count=0`）、
-   三轮 SHA 一致且 `VALIDATED-SHA` 等于 tag 指向的 commit、发布 job 用的是 gate 上传的 JAR、
-   两个外部写 step 均被拦住、**没有**产生 GitHub Release、**没有**发布 Portal 0.3.0。
+1. **正式 `v0.3.0` 仍未批准、未打 tag、未发布。** 临时 tag 的验证读数见 §7.1，它只证明
+   "tag 路径会把门跑起来并挡住外部写"，不构成正式发行授权。
 2. **`workflow_dispatch` dry_run 不能替代 tag push 验证**：它走的是 `inputs.dry_run` 分支，
    与 tag 事件的 `is_prerelease` 分支是两条路径；用它宣称"tag 路径已验证"是错的。
 3. `publish` 仍会 `assemble` 出本地 agent jar（用于 §3 的第二处比对），这份**不发布**；

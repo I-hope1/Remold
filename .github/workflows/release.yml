@@ -614,14 +614,23 @@ jobs:
         if: (github.event_name != 'workflow_dispatch' || !inputs.dry_run) && steps.prepare.outputs.is_prerelease != 'true'
         # 幂等：Portal 上已有该版本就跳过（重复 publish 会被 Portal 以 409 拒绝，不该让发版变红）。
         # 需要仓库 secret：GRADLE_PUBLISH_KEY / GRADLE_PUBLISH_SECRET（Portal 个人凭据）。
-        # 未配置 secret 时本步自动跳过，发版仍按 JitPack + GitHub Release 资产进行。
+        #
+        # 凭据缺失现在按 tag 类型分流，不再一律静默跳过：本步只会被**正式发布路径**执行到
+        # （prerelease tag 与 dry_run 在 if: 处就被拦掉），所以走到这里却缺凭据 = 正式版本会
+        # "只发 GitHub Release、不发 Portal"的部分发布。那种情况必须红，由人决定是补凭据还是
+        # 明确接受少发一个渠道——而不是让一次发布看起来成功。prerelease 的跳过语义保留在 if:，
+        # 不在本步：
+        #   v0.3.0-rc.*    -> 本步 skipped（允许跳过）
+        #   正式 v0.3.0    -> 本步执行；缺凭据即失败（禁止部分发布）
         env:
           GRADLE_PUBLISH_KEY: ${{ secrets.GRADLE_PUBLISH_KEY }}
           GRADLE_PUBLISH_SECRET: ${{ secrets.GRADLE_PUBLISH_SECRET }}
+          IS_PRERELEASE: ${{ steps.prepare.outputs.is_prerelease }}
         run: |
           if [ -z "$GRADLE_PUBLISH_KEY" ] || [ -z "$GRADLE_PUBLISH_SECRET" ]; then
-            echo "::notice::GRADLE_PUBLISH_KEY/SECRET not configured; skipping Plugin Portal publish"
-            exit 0
+            echo "::error::GRADLE_PUBLISH_KEY/SECRET are not configured; an official release cannot publish to the Plugin Portal, and publishing only part of the release is not allowed"
+            echo "::error::configure both repository secrets, or drop this step deliberately with a recorded decision"
+            exit 1
           fi
           export JAVA_HOME="$JAVA_HOME_25_X64"
           VERSION="$(grep -E '^remoldVersion=' gradle.properties | cut -d= -f2 | tr -d '[:space:]')"

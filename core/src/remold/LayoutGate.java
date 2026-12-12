@@ -362,6 +362,16 @@ public final class LayoutGate {
 		return Collections.unmodifiableList(typeChanged);
 	}
 
+	/** 该组 {@code changedFields} 里是否有被删除的静态字段（删除项以 {@code -} 开头，静态项带 {@code *} 前缀）。 */
+	static boolean hasRemovedStaticField(List<String> changedFields) {
+		if (changedFields == null) return false;
+		for (String raw : changedFields) {
+			if (raw == null || raw.length() < 2 || raw.charAt(0) != '-') continue;
+			if (raw.substring(1).trim().startsWith("*")) return true;
+		}
+		return false;
+	}
+
 	/**
 	 * 该组 {@code changedFields} 是否涉及<b>静态字段</b>（条目名带 {@code *} 前缀）。
 	 *

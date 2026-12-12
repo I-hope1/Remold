@@ -91,6 +91,25 @@ final class RemovedMemberScanner {
 	}
 
 	/**
+	 * 未完成扫描时交给布局门的占位结果：{@code scanned=false}，但保留"本轮删过方法/静态字段"这些事实。
+	 *
+	 * <p>方法删除与静态字段删除没有存活实例判据可以退，调用方不能把"没扫成"读成"没读者"。</p>
+	 */
+	private static Map<String, RemovedMemberScan> unscannedResults(
+	 Map<String, List<RemovedMemberReaders.RemovedMember>> removedByClass) {
+		Map<String, RemovedMemberScan> out = new LinkedHashMap<>();
+		for (Map.Entry<String, List<RemovedMemberReaders.RemovedMember>> e : removedByClass.entrySet()) {
+			List<RemovedMemberReaders.RemovedMember> list = e.getValue();
+			out.put(e.getKey(), RemovedMemberScan.unscanned(
+				list.stream().anyMatch(m -> !m.isField()),
+				list.stream().anyMatch(m -> m.isField() && m.isStatic()),
+				list.stream().filter(RemovedMemberReaders.RemovedMember::hasConstantValue)
+				    .map(RemovedMemberReaders.RemovedMember::name).collect(Collectors.toUnmodifiableList())));
+		}
+		return out;
+	}
+
+	/**
 	 * 带共享 diff 缓存的读者扫描入口：先复用结构级 {@link ClassDiffUtil#diffStructural}
 	 * 产出的 {@code oldClass}/{@code newClass}，并将未命中的 diff 写入 {@code diffCache}，
 	 * 供后续布局门与 {@code alignDiff} 直接复用，避免同一轮多次解析字节码。
@@ -143,6 +162,10 @@ final class RemovedMemberScanner {
 		}
 		if (removedByClass.isEmpty()) return Map.of();
 
+		// 先按"未扫描"铺好结果。任何一轮扫描提前结束时都必须带着 removedMethods 标志返回：
+		// 方法删除没有存活实例判据可以退，调用方若把"没扫成"读成"没读者"，删方法就会被静默放行。
+		Map<String, RemovedMemberScan> out = unscannedResults(removedByClass);
+
 		// ---- 2. 读者字节码：本批用新字节，批次外已加载的工程类用内存字节，未加载的工程类读磁盘 ----
 		Map<String, byte[]> post = new LinkedHashMap<>();
 		for (Map.Entry<String, byte[]> e : newBatchBytes.entrySet()) {
@@ -188,11 +211,12 @@ final class RemovedMemberScanner {
 		}
 		if (uncached > 0) {
 			warn("[LAYOUT-READERS] " + uncached + " loaded project class(es) have no cached bytecode;"
-			     + " reader scan is inconclusive this round, falling back to the liveness check."
+			     + " reader scan is inconclusive this round, so removals in this batch are refused"
+			     + " (method and static-field removal have no liveness fallback)."
 			     + " (Reading them from the build output would be wrong: after a torn batch the file"
 			     + " may already be the new version while the JVM still runs the old one.)");
-			emitCoverage("abort-uncached", newBatchBytes, classToPath, roots, post, null);
-			return Map.of();
+			emitCoverage("abort-uncached", newBatchBytes, classToPath, roots, post, out);
+			return out;
 		}
 		ClassFileWalk walk = new ClassFileWalk();
 		for (Path root : roots) collectClassFiles(root, post, walk);
@@ -226,18 +250,6 @@ final class RemovedMemberScanner {
 		pre.putAll(oldBatchBytes);
 		List<RemovedMemberReaders.RemovedMember> allRemoved = new ArrayList<>();
 		for (List<RemovedMemberReaders.RemovedMember> l : removedByClass.values()) allRemoved.addAll(l);
-
-		// 先按"未扫描"铺好结果。扫描失败时也必须带着 removedMethods 标志返回：方法删除没有存活实例
-		// 判据可以退，调用方若把"没扫成"读成"没读者"，删方法就会被静默放行。
-		Map<String, RemovedMemberScan> out = new LinkedHashMap<>();
-		for (Map.Entry<String, List<RemovedMemberReaders.RemovedMember>> e : removedByClass.entrySet()) {
-			List<RemovedMemberReaders.RemovedMember> list = e.getValue();
-			out.put(e.getKey(), RemovedMemberScan.unscanned(
-				list.stream().anyMatch(m -> !m.isField()),
-				list.stream().anyMatch(m -> m.isField() && m.isStatic()),
-				list.stream().filter(RemovedMemberReaders.RemovedMember::hasConstantValue)
-				    .map(RemovedMemberReaders.RemovedMember::name).collect(Collectors.toUnmodifiableList())));
-		}
 
 		Map<String, List<RemovedMemberReaders.Ref>> extraReaderRefs = collectBootstrapMethodReaders(oldBatchBytes);
 		RemovedMemberReaders.Result result;

@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed**：删除成员时"读者扫描没扫成"被当成"没有读者"，三条路径各自漏掉一层事实——① 批量扫描在
+  `uncached > 0` 的提前中止分支返回空 map（`RemovedMemberScanner` 在构造任何 `RemovedMemberScan` 之前就
+  `return Map.of()`），把"本轮删过方法"丢了，`LayoutDecisionEngine` 的方法删除分支（只在
+  `removedMethods == true` 时触发）因此不响；② 动态单类入口 `decideDynamicLayout` 在类没有 CodeSource
+  （运行期生成类）时直接拿 `RemovedMemberScan.NOT_SCANNED`（flagless），同一事实丢失；③ 外部 IDE/JDWP
+  通道只判字段布局 + 存活实例，从未构造读者扫描。修法：扫描器把"未完成结果"抽成
+  `unscannedResults(...)` 并在所有提前返回点带回 `removedMethods`/`removedStaticFields` 事实；动态入口在
+  无磁盘落点时按 diff 事实构造 `unscanned(...)`、其余情况与扫描结果合流；外部通道接入与批量/动态同源的
+  读者扫描 + 共享布局判决（含方法删除门），并补上此前缺失的两道拒绝路径——注解成员默认值变更
+  （`annotationDefaultGate`）与"新增字段初值切片不可提取"（`[INITFIX-REFUSE]`，与
+  `dropUnexpressibleInitClasses` 同判据）。回归：`tests/src/remold/RemovedMemberFactPreservationTest.java`
+  （5 用例）与 `tests/src/remold/ExternalChannelGateTest.java`（6 用例）；先在未修复实现上取红基线
+  （11 用例中 6 条按预期失败，5 条负对照保持绿），修复后 17 条新增用例与 49 条相邻既有用例全绿；
+  6 处变异（中止分支改回 `Map.of()`、动态入口去掉事实合流、外部通道分别关掉注解门/共享判决/REFUSE 门、
+  不变量 5 复核忽略新增成员）各自只击杀对应断言。
+- **Fixed**：不变量 5 在外部重定义通道上的复核判据原来是"首个非重放补丁任务的**字段名**在运行时类上存在"
+  （`getDeclaredField`）——预存字段永远存在，JVM 拒绝本次 redefine 时补丁仍会被套用到旧布局；只有新增字段
+  会被发现。改为复核"新类相对旧布局**新增**的成员签名"（`PendingPatch.expectedMembers`，纯字符串，
+  不破坏不变量 2/3）：任一新增成员在运行时类上缺失即判 redefine 失败，`warn` + `afterRedefineFailed` + 台账
+  记账；无结构新增（纯 `@RemoldReinit`）时保留旧样本字段路径并显式标记 `no-structural-expectation`，
+  不静默拒绝。回归：`tests/src/remold/ref/ExternalRedefineProbeTest.java`（3 用例，含两条对照）。
+- **Fixed（测试基础设施）**：JUnit 测试数守卫的基线 `hstestMinTests` 从 1249 上调到 1578（2026-12-11 落盘全量
+  读数 1561 + 本轮 17 条回归用例），并把 `:tests:verifyTestCount` 加进 CI 快速回归命令（该步骤注释早就声称
+  覆盖了它，但命令里没有，`:tests:check` 才是唯一入口）。
+- **Fixed（CI）**：`agent-jar-repro` 的证据上传目录写成 `${{ runner.temp }}/jar-repro`，而产出侧写的是
+  `${{ env.EVIDENCE }}` = `/tmp/jar-repro`，两者不重合且 `if-no-files-found: warn` 把空上传藏了起来；改为
+  `path: ${{ env.EVIDENCE }}` + `if-no-files-found: error`，与 `release.yml` 同口径。新增普通 JUnit 守卫
+  `tests/src/remold/CiWiringTest.java`（3 用例：证据路径、`:tests:verifyTestCount` 接线、release 严格上传）。
+- **Fixed（文档）**：`docs/status.md` 里同一主题的三行互相矛盾（`synthesizeTypeChangedResetExtracts` 无条件写
+  的旧实现行、只检测不写行、`（待回退）`行）收口为唯一准确行；`stamp.built.at` 的"存在"描述按
+  `core/build.gradle:166/470` 的禁写事实改为"刻意不含"（`docs/adversarial/08-af-x01-agent-freshness.md`
+  同步）。构建时刻只存在于产物之外，不再作为 stamp 字段。
+- **Note（测试编写）**：仓库的兼容性注解处理器会把 `List.of(<数组变量>)` 的 varargs 展开改写成"单元素列表"，
+  运行期抛 `ClassCastException`；新增测试请用显式循环/`Arrays.asList` 拆分，不要写 `List.of(x.split(...))`。
+
+
 ## [0.3.0] - 2026-12-10
 
 版本坐标升至 `0.3.0`（`gradle.properties`，模板/示例/README 同步）。详见 [`docs/releases/v0.3.0.md`](docs/releases/v0.3.0.md)：产物身份 build-stamp、读者扫描可证性（风险 42/43）、CI 分层、Mixin 归因修复、对抗载体接入产物门。本轮不建 tag、不发布。

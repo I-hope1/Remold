@@ -914,13 +914,15 @@
 - **性质**：测试基础设施缺陷（判据覆盖不到自己声称覆盖的形态）——不是产品运行期缺陷，但会让**变异不转红**被误读成
   "断言不承载因果"。
 - **修复（build-stamp，不是 relocation-aware 等值猜测）**：构建期在产物里写 `META-INF/remold-build-stamp`
-  （`core/build.gradle`）：`stamp.form`、git `sha`/`short`/`branch`/`dirty`、`built.at`、`stamp.sources.fingerprint`
+  （`core/build.gradle`）：`stamp.form`、git `sha`/`short`/`branch`/`dirty`、`stamp.sources.fingerprint`
   （`api/src` + `core/src` 全部文件的内容指纹）、`stamp.classes.count`、以及参与类
   （`remold/RemoldAgent.class`、`remold/ref/InitFix.class`）的 `pre`（构建输出字节）与 `post`（jar 内 relocation
   之后字节）sha256。两种可加载形态各写一份：jar 在 `shadowJar`/`jar` 的 `doLast` 追加（relocation 只有归档存在后
   才知道）；解包目录写进 `core/build/classes/java/main/META-INF/remold-build-stamp`（`classes` 的 finalizer）。
   守卫 `:core:verifyAgentBuildStamp`（挂 `check`）校验"stamp 描述的就是这个 jar + 当前源码"，并用被篡改的 stamp 做
-  负向对照；`verifyReleaseAgentHasNoTestSeam` 保持全绿。
+  负向对照；`verifyReleaseAgentHasNoTestSeam` 保持全绿。stamp **刻意不含** `stamp.built.at`：墙钟字段会让同输入的
+  两次构建产物不同（破坏可复现性与 stamp 自身的可信度），`core/build.gradle` 在写 stamp 处禁止该字段，
+  `:core:verifyAgentBuildStamp` 断言其缺席（出现即判红）。
 - **判据**：`AgentFreshness` 先按 `CodeSource` 定位产物；`CodeSource` 为 `null` 时（bootstrap 定义 agent 类的常态）
   退到 JVM 启动参数里的 `-javaagent:` 条目（运行期事实，**要求候选唯一且含 agent 类**，否则 `INCONCLUSIVE`）；
   stamp 条目**从同一产物里读**。三条互相独立的轴：`product`（产物字节 vs stamp 哈希）、`build-output`（stamp 的
@@ -946,8 +948,10 @@
 - **残余面**：①stamp 只覆盖 core（含 `api` 源码指纹）；`plugin-*` / `gradle-plugin` 的产物没有 stamp，"变异落在插件
   模块"仍只能靠"重编产物 sha 变化"作证明。②核心比拟清单固定为 `RemoldAgent` / `InitFix` 两个类（`build-output` 轴
   逐类比对），其余 core 类只有源码指纹兜底。③判定只看内容不看时间戳："源码改了又改回原文"不会被标记；`stamp.git.sha`
-  不参与判定，文档类提交不会判红。④jar 字节不再跨构建稳定（stamp 含 `built.at`），历史文档里的固定 jar sha256 不再
-  可比。⑤`-javaagent` 回退依赖"候选 jar 含 `remold/RemoldAgent.class`"这一事实判断，同 JVM 两个候选时判
+  不参与判定，文档类提交不会判红。④jar 字节无法按历史固定 sha256 比对：stamp **刻意不含** `built.at`（墙钟字段会让
+  同输入两次构建的产物不同，`core/build.gradle` 显式禁止、`:core:verifyAgentBuildStamp` 断言缺席），但含 git 状态与
+  源码指纹，跨提交/跨工作区构建的 jar sha256 必然不同；比对请用 stamp 的 `post` 哈希。
+  ⑤`-javaagent` 回退依赖"候选 jar 含 `remold/RemoldAgent.class`"这一事实判断，同 JVM 两个候选时判
   `INCONCLUSIVE(ambiguous)`。⑥Gradle 侧观测：一次 `:plugin-mixin:classes` 对"内容已改"的源文件报 `UP-TO-DATE`
   （强制 `--rerun-tasks` 才重编），凡依赖 Gradle 重编的击杀证据都必须核对产物 sha。
 - **回扫旧账**：INV3 的 M1（去掉 `PENDING.clear()`）与 M3（`batch.addAll(PENDING)`）在
@@ -1139,9 +1143,7 @@
 | 探针证据口径（jar 新鲜度前置断言） | ✅ | `tests/src/AgentFreshness.java`（唯一入口），已接入 `DcevmCrossHostProbe` / `TypeChangedFieldResetProbe` / `NestedAnonHostOldSideProbe` | 每次探针运行先比对**实际加载的 agent 类**与 `core/build/classes/java/main` 产物的 SHA-256，并打印 `sha=/branch=/tree=`。实测读数：`RemoldAgent` `cd369cfb1f75`、`InitFix` `04aaa475b13e`、`ClassDiffUtil` `81738eb1bf20` 三者与构建产物一致。缺口：`FieldTypeMatrixProbe` 在 PR #76 分支上尚未合并，故未接入；不覆盖“探针吃旧 jar 但构建产物也旧”的场景 |
 | `[ANON-MOVED]` 搬移计数与孤儿原因 | 🟡 | `BatchHotswapExecutor.reportAnonMoves`（只统计，不改行为） | 口径：同一宿主内**同时**存在孤儿旧匿名类与未被配对的新匿名类、且结构指纹（父类+排序接口集合）相等才算一次候选，避免把普通"删旧加新"误计；两维读数 `live=` 与 `gate=PASS|REJECT(reason)`。实测（嵌套宿主探针）：`[ANON-ORPHAN] ... shape=java/lang/Object| live=1 reason=no-structurally-equal-new-anon`、`[ANON-MOVED] host=...$3 orphan=...$innerObj$1 candidate=...$innerObj$1 live=1 gate=REJECT(live-instances;cause-unclassified)`。缺口：`gate` 的原因分类目前只有 `capture-grew` 一档可靠（合成捕获字段），其余归入 `cause-unclassified`；`live=` 只取有无（1/0）而非真实实例数；未在真机 Mindustry 场景下累积过数据 |
 | 批次内跨类可见性与级联失效 | ✅ | `RemoldAgent.injectNewClass`（把本批注入的类登记进 `InitFix` 的批次旁路字节表）、`BatchHotswapExecutor.dropUnexpressibleInitClasses`（踢出宿主时级联匿名类族 + 摘掉删成员的批次类）、`pruneSkippedDefinitions`（兜底：带跳过裁决的类一律不进 redefine） | **现场两个 Bug**：①新增字段初值是本批新编译/重编号的匿名类 → `BytecodeSources`/批次视图/源码基线三处都查不到，构造器可见性判 `unknown` → `[INITFIX-REFUSE]` 整类踢出；②踢出宿主后 `LAYOUT-WAIVE` 与子匿名类仍按"宿主在批次内"生效 → 运行期 `NoSuchMethodError`（`getMovedOp()`、`CounterAnonTarget$1.<init>`）。修法：注入点即登记批次字节（旁路表按批清空，清空点必须在对齐/注入之前）；踢出时级联族成员并摘 `definitions`；redefine 前按跳过裁决做最后一致性剪枝。实测（`BatchCrossClassProbe`）：11/11 通过——本批新类作初值时不再被拒、存量实例拿到 `cfg-v2`；宿主被拒时族成员一起退出（`[BATCH-CASCADE-FAMILY]` + `[BATCH-PRUNE]`），存量匿名实例仍跑旧体。变异：取消注入登记 → A1~A3 全红；取消级联失效 → B2/B3 红。缺口：仅 JBR 21 本地实测，真机（JBR 25 + Mindustry）待复跑确认 |
-| 类型改变字段的补值 | ✅ | `InitFix.synthesizeTypeChangedResetExtracts` + `forceWriteFields` 无条件写、`tests/src/TypeChangedFieldResetProbe.java` | 真机 JBR 21：默认模式整轮 `[LAYOUT-REJECT]`（存量实例保持旧代码）；`warn` 强制放行时有可证明初值则无条件写新初值、无初值（构造器参数赋值形态）则清成 `null` 并告警。变异：去掉无条件写 → R2 两条转红；清零通道早退 → R3 告警断言转红。边界：静态字段的类型改变未覆盖 |
 | 类型改变字段的补值 | ✅ | `ClassDiffUtil.typeChangedFields` + `InitFix` 三态告警（**只检测不写**）、`tests/src/FieldTypeMatrixProbe.java`、`tests/src/TypeChangedFieldResetProbe.java` | 规则（JBR 21 与 **25.0.2** 裸重定义读数一致）：DCEVM 按**旧值实际类**判定——可赋值保留原对象、不可赋值或旧值为 `null` 则槽位为 `null`、基本类型一律归零；三种读法（`getfield`/反射/`checkcast` 消费）一致，被丢弃的值在消费处抛 NPE 而非静默错对象。补丁语义：#73 的无条件写已回退，恢复"仅当槽位仍是类型默认值才写"——可赋值时保留旧状态，不可赋值时写新初值，无初值（`this$0` 形态）则拒绝并告警。变异：恢复无条件写 / 取消检测均转红；全量 check 1320 用例。缺口：完整流水线列只在两格抽验；`getInstances` 对"仍挂在别名类名下"实例的可见性未测 |
-| 类型改变字段的补值 | 🟡 | `tests/src/FieldTypeMatrixProbe.java`（矩阵读数为准）、`InitFix` 类型改变通道（待回退） | **裸重定义矩阵实测（JBR 21，无补丁参与）**：DCEVM 迁移时**按旧值实际类判定**——可赋值（String→String、Integer→Number、ArrayList→List）保留原对象，**不可赋值（Integer→String、AtomicInteger→Integer）或旧值为 null 则槽位是 `null`**；三种读法（`getfield` / 反射 / `checkcast` 后消费）一致，被丢弃的值在消费处抛 NPE（响亮）而非静默错对象。推论（待 JBR 25 确认）：#73 的"无条件写"既无必要（不可赋值时槽位已是默认值，旧条件写守卫本就正确）又有害（覆盖可赋值的合法状态），最小修复是**回退无条件写**；25 到位前最多把清零通道降级为"只检测不写"。缺口：完整流水线列仅在 `txh/Slot`（可赋值）与 `txh/HostRef`（不可赋值）两格上抽验；JBR 25 未测；`getInstances` 对"仍挂在别名类名下"的实例可见性未测 |
 
 > **事实③（`db74eec` 中 3 参 `<init>` 存在却 `NoSuchMethodError`）**：**不再追查、未闭合**。
 > **`newlyNull=230` 的口径**：在该客户端实测、该类、该序列下，对已加载合成类做字段表变化的 `redefine`，

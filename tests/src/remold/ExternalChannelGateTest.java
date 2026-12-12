@@ -58,6 +58,21 @@ class ExternalChannelGateTest {
             clazz, clazz.getProtectionDomain(), newBytes);
     }
 
+    /**
+     * Drives an accepted redefine in baseline-capture mode: the gates under test run exactly as in the
+     * external channel, but the 20 ms deferred post-redefine callback is not scheduled. Our fixtures must
+     * not leak scheduled callbacks into other test classes that assert on their own dispatcher.
+     */
+    private static byte[] driveCaptured(Class<?> clazz, String dotName, byte[] newBytes)
+        throws IllegalClassFormatException {
+        RemoldAgent.enterBaselineCapture();
+        try {
+            return drive(clazz, dotName, newBytes);
+        } finally {
+            RemoldAgent.exitInternalRedefine();
+        }
+    }
+
     private static String expectReject(Class<?> clazz, String dotName, byte[] newBytes) {
         IllegalClassFormatException failure = assertThrows(IllegalClassFormatException.class,
             () -> drive(clazz, dotName, newBytes),
@@ -111,7 +126,7 @@ class ExternalChannelGateTest {
                 + " default), got: " + message);
 
         // Control: identical bytes carry no change and stay allowed (the gate keys off a real change).
-        assertDoesNotThrow(() -> drive(clazz, dot, v1),
+        assertDoesNotThrow(() -> driveCaptured(clazz, dot, v1),
             "resubmitting the same bytes must not be treated as a default change");
     }
 
@@ -133,7 +148,7 @@ class ExternalChannelGateTest {
         // Control: a plain compile-time initializer is extractable and stays allowed.
         byte[] plain = compileSource(dot,
             "package ecg;\npublic class InitVictim { public int y = 2; }\n");
-        assertDoesNotThrow(() -> drive(clazz, dot, plain),
+        assertDoesNotThrow(() -> driveCaptured(clazz, dot, plain),
             "an ordinary constant initializer must not be caught by the unexpressible-initializer gate");
     }
 
@@ -148,7 +163,7 @@ class ExternalChannelGateTest {
         String previousGate = RemoldAgent.LAYOUT_GATE;
         try {
             RemoldAgent.LAYOUT_GATE = LayoutGate.MODE_OFF;
-            assertDoesNotThrow(() -> drive(clazz, dot, v2),
+            assertDoesNotThrow(() -> driveCaptured(clazz, dot, v2),
                 "LAYOUT_GATE=off must disable the layout gate on the external channel, same as the dynamic"
                     + " entry; otherwise the new refusal is unconditional rather than mode-driven");
 
@@ -175,7 +190,7 @@ class ExternalChannelGateTest {
         Class<?> clazz = loadFromDirectory(dot, v1);
         RemoldAgent.recordRuntimeBytecode(dot, v1);
 
-        assertDoesNotThrow(() -> drive(clazz, dot, v2),
+        assertDoesNotThrow(() -> driveCaptured(clazz, dot, v2),
             "the new gates must stay narrow: a same-signature body change has nothing to refuse");
     }
 
@@ -188,7 +203,7 @@ class ExternalChannelGateTest {
 
         List<String> changed = ClassDiffUtil.diff(v1, v1).changedFields;
         assertTrue(changed.isEmpty(), "precondition: identical bytes have no structural change");
-        byte[] result = assertDoesNotThrow(() -> drive(clazz, dot, v1),
+        byte[] result = assertDoesNotThrow(() -> driveCaptured(clazz, dot, v1),
             "an unchanged resubmission must be accepted");
         assertNull(result,
             "an unchanged resubmission must be reported as 'no transform' (null), not as rewritten bytes");

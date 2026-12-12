@@ -182,8 +182,8 @@ final class InitFixRuntimeDriver {
 
 	/** JVM 类型描述符；数组沿用 {@link Class#getName()} 的 {@code [} 前缀形式。 */
 	private static String descriptorOf(Class<?> type) {
-		if (type.isArray()) return type.getName().replace('.', '/');
-		if (!type.isPrimitive()) return "L" + type.getName().replace('.', '/') + ";";
+		if (type.isArray()) return Names.internal(type.getName());
+		if (!type.isPrimitive()) return "L" + Names.internal(type.getName()) + ";";
 		if (type == void.class) return "V";
 		if (type == boolean.class) return "Z";
 		if (type == byte.class) return "B";

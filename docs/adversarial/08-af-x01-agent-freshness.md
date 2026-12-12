@@ -19,11 +19,14 @@ bash tests/adversarial/agent-freshness/mutation-check.sh        # 判定本身�
 |:--|:--|:--|
 | `stamp.form` | `jar` / `dir` | 产物形态；形态不符即无法比对 |
 | `stamp.git.sha` / `.short` / `.branch` / `.dirty` | 构建时的 git 状态 | 溯源读数（**不单独构成判红**，见 §2） |
-| `stamp.built.at` | 构建时刻（ISO-8601 UTC） | 溯源读数 |
 | `stamp.sources.fingerprint` | `api/src` + `core/src` **全部文件**（不只看 `.java`）按"相对路径 NUL 内容 sha256 LF"排序后整体 sha256 | 源码轴 |
 | `stamp.classes.count` | 参与类比数（2） | "被比较类数 < 期望数"可判红 |
 | `stamp.class.<resource>.pre` | 构建输出 `core/build/classes/java/main/<resource>` 的 sha256 | 构建输出轴 |
 | `stamp.class.<resource>.post` | **jar 内（relocation 之后）** 同名条目的 sha256 | 产物轴（仅 jar 形态） |
+
+stamp 里**没有** `stamp.built.at`（构建时刻）：墙钟字段会让同输入的两次构建产物不同，破坏可复现性与 stamp 自身的可信度，
+因此 `core/build.gradle` 在写 stamp 处就不写该字段，`:core:verifyAgentBuildStamp` 还断言其缺席（出现即判红）；构建时刻
+只记在产物之外（CI run 记录 / 发行记录）。
 
 参与类：`remold/RemoldAgent.class`、`remold/ref/InitFix.class`（`core/build.gradle` 的 `buildStampClasses` 与
 `AgentFreshness.STAMP_CLASSES` 必须一致）。
@@ -160,8 +163,9 @@ M1/M3 是"判定一致、变红断言被换成同一载体另一行"。这不是
 2. **判定不看源码时间戳、只看内容**：内容相同即 FRESH——这是刻意的（时间戳受复制/检出影响），但意味着"源码被改又
    改回原文"不会再被标记。
 3. **`stamp.git.sha` 不参与判定**：文档类提交后不会判红；需要"必须同 commit"的严格语义时，本门不提供。
-4. **jar 字节不再跨构建稳定**（stamp 含 `built.at` 与 git 状态），历史文档里的固定 `remold-agent.jar` sha256 不再
-   可比；比对产物请用 stamp 的 post 哈希。
+4. **jar 字节无法按历史固定 sha256 比对**：stamp 刻意不含 `built.at`（墙钟字段会让同输入两次构建的产物不同），但含
+   git 状态（`sha`/`branch`/`dirty`）与源码指纹，跨提交/跨工作区构建的 `remold-agent.jar` sha256 必然不同；比对产物
+   请用 stamp 的 `post` 哈希。
 5. `-javaagent` 回退依赖"候选 jar 里含 `remold/RemoldAgent.class`"这一事实判断；同一 JVM 挂了两个都含 agent 类的
    agent 时判 `INCONCLUSIVE(ambiguous)`（宁可不算通过）。
 6. 门本身仍是**前置断言**：它只回答"我跑的是这份产物吗"，不回答"这份产物的行为对不对"。

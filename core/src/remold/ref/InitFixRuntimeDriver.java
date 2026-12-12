@@ -8,7 +8,9 @@ import remold.vcs.GenerationalFieldLedger;
 
 import java.lang.invoke.*;
 import java.lang.invoke.MethodHandles.Lookup;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
@@ -26,18 +28,60 @@ final class InitFixRuntimeDriver {
 
 	// ==================== 应用与生命周期 ====================
 
+	/** 最近一次外部重定义复核结论（{@code ok} / {@code missing:[...]} / {@code no-structural-expectation} / {@code no-patch}）。 */
+	private static volatile String lastExternalRedefineProbe = "no-patch";
+
+	static String lastExternalRedefineProbeForTest() {
+		return lastExternalRedefineProbe;
+	}
+
 	/**
 	 * 供外部重定义（IDE JDWP / 外部 Agent）后置异步任务调用的修补方法。
 	 * 先复核 JVM 是否真正成功重定义了该类；若被 JVM 拒绝则立即注销并记入台账（保证不变量 5）。
+	 *
+	 * <p>复核口径是本轮新类相对旧布局<b>新增</b>的成员：这些成员只可能由成功的
+	 * {@code redefineClasses} 写进运行时 Class，全部存在才算重定义生效；任一缺失说明 JVM
+	 * 拒绝了本次重定义，此时套用补丁只会把新初值写进旧布局。旧布局已有的成员无法区分成功与
+	 * 失败，因此不作为判据；没有结构期望时退回既有的样本字段检查。</p>
 	 */
 	static void afterRedefineExternal(Class<?> clazz) {
 		if (!RemoldAgent.INIT_FIX || clazz == null) return;
 
 		PendingPatch patch = PENDING.get(clazz);
-		if (patch == null) return;
+		if (patch == null) {
+			lastExternalRedefineProbe = "no-patch";
+			return;
+		}
 
-		// 验证字段是否已在 JVM 中就绪（若未就绪说明 redefine 被 JVM 拒绝）
-		// L1 重放字段是继承字段，getDeclaredField 必然找不到，只取非重放任务做样本。
+		Set<String> expected = patch.expectedMembers();
+		if (expected.isEmpty()) {
+			// 旧布局里已有全部成员：本通道无法区分"重定义成功"与"JVM 拒绝"，只能用样本字段兜底。
+			lastExternalRedefineProbe = "no-structural-expectation";
+			if (!sampleFieldReady(clazz, patch)) {
+				RemoldAgent.warn("Class " + clazz.getName() + " was not redefined by JVM; aborting external patch.");
+				afterRedefineFailed(clazz);
+				return;
+			}
+			afterRedefine(clazz);
+			return;
+		}
+
+		Set<String> missing = missingExternalMembers(clazz, expected);
+		lastExternalRedefineProbe = missing.isEmpty() ? "ok" : "missing:" + missing;
+		if (!missing.isEmpty()) {
+			RemoldAgent.warn("Class " + clazz.getName() + " was not redefined by JVM; missing members "
+			                 + missing + "; aborting external patch.");
+			afterRedefineFailed(clazz);
+			return;
+		}
+		afterRedefine(clazz);
+	}
+
+	/**
+	 * 旧口径回退：首个非重放任务字段是否已在运行时 Class 里。L1 重放字段是继承字段，
+	 * {@code getDeclaredField} 必然找不到，因此只取非重放任务做样本。
+	 */
+	private static boolean sampleFieldReady(Class<?> clazz, PendingPatch patch) {
 		FieldPatchTask sampleTask = null;
 		for (FieldPatchTask task : patch.plan().allTasks()) {
 			if (!task.replay()) {
@@ -45,16 +89,111 @@ final class InitFixRuntimeDriver {
 				break;
 			}
 		}
-		if (sampleTask != null) {
-			try {
-				clazz.getDeclaredField(sampleTask.fieldName());
-			} catch (NoSuchFieldException e) {
-				RemoldAgent.warn("Class " + clazz.getName() + " was not redefined by JVM; aborting external patch.");
-				afterRedefineFailed(clazz);
-				return;
-			}
+		if (sampleTask == null) return true;
+		try {
+			clazz.getDeclaredField(sampleTask.fieldName());
+			return true;
+		} catch (NoSuchFieldException e) {
+			return false;
 		}
-		afterRedefine(clazz);
+	}
+
+	/**
+	 * 反射侧复核：{@code expected} 里哪些成员不在运行时 Class 上。
+	 *
+	 * <p>逐成员 fail-closed：签名类型缺失（{@code NoClassDefFoundError}）等导致某个成员
+	 * 不可验证时，该成员按"缺失"处理（缺失声明类型本身就说明布局对不上），不向上抛异常。
+	 * 若某一类成员（字段/方法/构造器）的枚举整体失败，则该类成员全部按缺失处理。</p>
+	 */
+	private static Set<String> missingExternalMembers(Class<?> clazz, Set<String> expected) {
+		Set<String> present = new HashSet<>();
+		boolean fieldsComplete = collectDeclaredFields(clazz, present);
+		boolean methodsComplete = collectDeclaredMethods(clazz, present);
+		boolean constructorsComplete = collectDeclaredConstructors(clazz, present);
+
+		Set<String> missing = new LinkedHashSet<>();
+		for (String signature : expected) {
+			boolean readable = signature.startsWith("F")
+			 ? fieldsComplete
+			 : signature.startsWith("M<init>") ? constructorsComplete : methodsComplete;
+			if (!readable || !present.contains(signature)) missing.add(signature);
+		}
+		return missing;
+	}
+
+	private static boolean collectDeclaredFields(Class<?> clazz, Set<String> present) {
+		try {
+			for (Field field : clazz.getDeclaredFields()) {
+				try {
+					present.add("F" + field.getName() + ":" + descriptorOf(field.getType()));
+				} catch (Throwable unverifiableSignature) {
+					// 字段声明类型不可见：该成员不可验证，留给调用方按缺失处理。
+				}
+			}
+			return true;
+		} catch (Throwable enumerationFailure) {
+			return false;
+		}
+	}
+
+	private static boolean collectDeclaredMethods(Class<?> clazz, Set<String> present) {
+		try {
+			for (Method method : clazz.getDeclaredMethods()) {
+				try {
+					present.add("M" + method.getName() + methodDescriptor(method));
+				} catch (Throwable unverifiableSignature) {
+					// 方法签名类型不可见：该成员不可验证，留给调用方按缺失处理。
+				}
+			}
+			return true;
+		} catch (Throwable enumerationFailure) {
+			return false;
+		}
+	}
+
+	private static boolean collectDeclaredConstructors(Class<?> clazz, Set<String> present) {
+		try {
+			for (Constructor<?> constructor : clazz.getDeclaredConstructors()) {
+				try {
+					present.add("M<init>" + constructorDescriptor(constructor));
+				} catch (Throwable unverifiableSignature) {
+					// 构造器参数类型不可见：该成员不可验证，留给调用方按缺失处理。
+				}
+			}
+			return true;
+		} catch (Throwable enumerationFailure) {
+			return false;
+		}
+	}
+
+	private static String methodDescriptor(Method method) {
+		return methodDescriptor(method.getParameterTypes(), method.getReturnType());
+	}
+
+	private static String constructorDescriptor(Constructor<?> constructor) {
+		return methodDescriptor(constructor.getParameterTypes(), void.class);
+	}
+
+	private static String methodDescriptor(Class<?>[] parameterTypes, Class<?> returnType) {
+		StringBuilder descriptor = new StringBuilder("(");
+		for (Class<?> parameterType : parameterTypes) descriptor.append(descriptorOf(parameterType));
+		return descriptor.append(')').append(descriptorOf(returnType)).toString();
+	}
+
+	/** JVM 类型描述符；数组沿用 {@link Class#getName()} 的 {@code [} 前缀形式。 */
+	private static String descriptorOf(Class<?> type) {
+		if (type.isArray()) return Names.internal(type.getName());
+		if (!type.isPrimitive()) return "L" + Names.internal(type.getName()) + ";";
+		if (type == void.class) return "V";
+		if (type == boolean.class) return "Z";
+		if (type == byte.class) return "B";
+		if (type == char.class) return "C";
+		if (type == short.class) return "S";
+		if (type == int.class) return "I";
+		if (type == long.class) return "J";
+		if (type == float.class) return "F";
+		if (type == double.class) return "D";
+		throw new IllegalArgumentException("unknown primitive type: " + type);
 	}
 
 	static void afterRedefine(Class<?> clazz) {

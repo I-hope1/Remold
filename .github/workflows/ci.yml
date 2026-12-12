@@ -366,7 +366,7 @@ jobs:
         env:
           JAVA_HOME: ${{ env.JAVA_HOME_25_X64 }}
         run: |
-          ./gradlew :tests:initFixOracle :tests:test \
+          ./gradlew :tests:initFixOracle :tests:test :tests:verifyTestCount \
             -Dorg.gradle.jvmargs="-Xmx2g --enable-native-access=ALL-UNNAMED" \
             -Dhstest.requireJdks=true \
             -Dorg.gradle.java.installations.fromEnv=JAVA_HOME_8_X64,JAVA_HOME_11_X64,JAVA_HOME_17_X64,JAVA_HOME_21_X64,JAVA_HOME_25_X64 \
@@ -624,8 +624,8 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: agent-jar-repro-evidence
-          path: ${{ runner.temp }}/jar-repro
-          if-no-files-found: warn
+          path: ${{ env.EVIDENCE }}
+          if-no-files-found: error
           retention-days: 30
 
   build-jars:

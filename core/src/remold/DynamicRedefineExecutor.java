@@ -477,7 +477,11 @@ final class DynamicRedefineExecutor {
 			? Liveness.LIVE
 			: (hasLiveInstances(className) ? Liveness.LIVE : Liveness.NONE);
 
-		RemovedMemberScan scan = RemovedMemberScan.NOT_SCANNED;
+		// 本轮删过什么，是布局门不可省的事实：方法删除与静态字段删除都没有存活实例判据可以退。
+		// 扫描没跑（无磁盘落点）或没扫全时，必须把这份事实带进判决，不能退回"没读者"。
+		boolean removedMethods = diff != null && !diff.removedMethods.isEmpty();
+		boolean removedStaticFields = diff != null && LayoutGate.hasRemovedStaticField(diff.changedFields);
+		RemovedMemberScan scan;
 		Path classFile = classFilePath(targetClass);
 		if (classFile != null) {
 			// inBatch 必须包含 target 自己。读者扫描器据此排除"本批类"，只扫批次外其他类。
@@ -490,6 +494,17 @@ final class DynamicRedefineExecutor {
 			Map<String, RemovedMemberScan> scans = RemovedMemberScanner.scan(
 				Map.of(className, runtimeBytes), Map.of(className, classFile), localCache);
 			scan = scans.getOrDefault(className, RemovedMemberScan.NOT_SCANNED);
+		} else {
+			// 运行时生成类 / 无 CodeSource：读者无法枚举，只能按"未扫描 + 已知删除事实"判决。
+			scan = RemovedMemberScan.unscanned(removedMethods, removedStaticFields, List.of());
+		}
+		if ((removedMethods && !scan.removedMethods())
+		    || (removedStaticFields && !scan.removedStaticFields())) {
+			// 扫描结果可能来自"旧基线取不到"等提前返回：与 Diff 已确认的删除事实合流，
+			// 只补事实位，扫描完成度与读者列表保持原样。
+			scan = new RemovedMemberScan(scan.scanned(), scan.readers(), scan.dispatchShifted(),
+			 scan.removedMethods() || removedMethods,
+			 scan.removedStaticFields() || removedStaticFields, scan.constantFields());
 		}
 
 		SuperclassDriftGate.DriftDecision drift = checkSuperclassDriftIfApplicable(
@@ -503,7 +518,7 @@ final class DynamicRedefineExecutor {
 	 * 由已加载类的 CodeSource 还原它在磁盘上的 .class 路径，供读者扫描反推工程根目录。
 	 * 取不到（运行时生成类、无 CodeSource 等）时返回 {@code null}；调用方必须退回"未扫描"判据。
 	 */
-	private static Path classFilePath(Class<?> type) {
+	static Path classFilePath(Class<?> type) {
 		try {
 			if (type == null || type.getProtectionDomain() == null
 			    || type.getProtectionDomain().getCodeSource() == null

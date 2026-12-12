@@ -1173,13 +1173,27 @@ public class InitFix {
 	 * 而新实例由新构造器初始化。</p>
 	 * @param replayOwners L1 重放字段 -> 事实所属类（内部名）。L1 写的是<b>继承</b>字段，事实与台账键都在
 	 *                     声明类上，运行期记账（CAS 未命中 / OVERWRITE 闭环）必须用同一个键。
+	 * @param expectedMembers 本轮新类相对旧布局<b>新增</b>的成员签名（字段 {@code F<name>:<desc>}，
+	 *                     方法/构造器 {@code M<name><desc>}）。外部重定义通道用它复核 JVM 是否真的应用了
+	 *                     新定义：这些成员在旧布局里不存在，重定义被拒绝时必然缺失。纯字符串集合，
+	 *                     不持有 {@link Class}/{@link ClassLoader} 引用（AGENTS.md 不变量 2/3）。
 	 */
 	record PendingPatch(
 	 PatchPlan plan,
 	 byte[] bytes,
 	 long createdNanos,
 	 boolean twoPhase,
-	 Map<String, String> replayOwners) {
+	 Map<String, String> replayOwners,
+	 Set<String> expectedMembers) {
+		PendingPatch {
+			expectedMembers = expectedMembers == null ? Set.of() : Set.copyOf(expectedMembers);
+		}
+
+		/** 不带结构期望的形态：外部通道退回既有的样本字段检查。 */
+		PendingPatch(PatchPlan plan, byte[] bytes, long createdNanos, boolean twoPhase,
+		             Map<String, String> replayOwners) {
+			this(plan, bytes, createdNanos, twoPhase, replayOwners, Set.of());
+		}
 	}
 
 	record ProtectedAccess(int opcode, String owner, String name, String desc) { }
@@ -2613,7 +2627,8 @@ public class InitFix {
 			// 新建的实例。枚举推迟到 applyPatch（重定义之后），见 PendingPatch 的说明。
 			boolean twoPhase = requiresReadThroughGuard(built.plan(), diff);
 			PendingPatch patch = new PendingPatch(
-			 built.plan(), built.bytes(), System.nanoTime(), twoPhase, built.replayOwners());
+			 built.plan(), built.bytes(), System.nanoTime(), twoPhase, built.replayOwners(),
+			 expectedNewMemberSignatures(diff));
 			PENDING.put(host, patch);
 			if (twoPhase) {
 				log("Two-phase guard required for " + className
@@ -2629,6 +2644,59 @@ public class InitFix {
 			}
 			RemoldAgent.error("Field init patch emission failed for " + className, failure);
 		}
+	}
+
+	/**
+	 * 本轮新类相对旧布局新增的成员签名集合，供外部重定义通道在套用补丁前复核 JVM 是否真的换了布局。
+	 *
+	 * <p>只收"旧布局里不存在"的成员：旧布局已有的成员无法区分"重定义成功"与"JVM 拒绝了重定义"，
+	 * 拿它们做判据会把失败当成功。签名格式与反射侧一致：字段 {@code F<name>:<desc>}，方法
+	 * {@code M<name><desc>}；{@code <clinit>} 不参与（它不是可反射的成员），{@code <init>} 按
+	 * 构造器映射。集合只含字符串，不持有 {@link Class}/{@link ClassLoader}（AGENTS.md 不变量 2/3）。</p>
+	 *
+	 * <p>合成成员不参与：字节码流水线会重写自己的合成产物（例如 lambda 静态化会改合成方法的
+	 * 描述符），拿中间形态当 JVM 布局判据会误判。<b>不</b>因此放宽判据——新增合成字段本来就被
+	 * {@link ClassDiffUtil} 过滤、由布局门单独处理，不是补丁计划的结构期望。</p>
+	 */
+	private static Set<String> expectedNewMemberSignatures(ClassDiff diff) {
+		ClassNode newClass = diff == null ? null : diff.newClass;
+		if (newClass == null) return Set.of();
+
+		Set<String> oldMembers = new HashSet<>();
+		ClassNode   oldClass   = diff.oldClass;
+		if (oldClass != null) {
+			for (FieldNode field : oldClass.fields) {
+				if ((field.access & Opcodes.ACC_SYNTHETIC) != 0) continue;
+				oldMembers.add(fieldSignature(field.name, field.desc));
+			}
+			for (MethodNode method : oldClass.methods) {
+				if ((method.access & Opcodes.ACC_SYNTHETIC) != 0) continue;
+				if ("<clinit>".equals(method.name)) continue;
+				oldMembers.add(memberSignature(method.name, method.desc));
+			}
+		}
+
+		Set<String> expected = new LinkedHashSet<>();
+		for (FieldNode field : newClass.fields) {
+			if ((field.access & Opcodes.ACC_SYNTHETIC) != 0) continue;
+			String signature = fieldSignature(field.name, field.desc);
+			if (!oldMembers.contains(signature)) expected.add(signature);
+		}
+		for (MethodNode method : newClass.methods) {
+			if ((method.access & Opcodes.ACC_SYNTHETIC) != 0) continue;
+			if ("<clinit>".equals(method.name)) continue;
+			String signature = memberSignature(method.name, method.desc);
+			if (!oldMembers.contains(signature)) expected.add(signature);
+		}
+		return Set.copyOf(expected);
+	}
+
+	private static String fieldSignature(String name, String desc) {
+		return "F" + name + ":" + desc;
+	}
+
+	private static String memberSignature(String name, String desc) {
+		return "M" + name + desc;
 	}
 
 	private static void cleanupStalePatches() {
@@ -5138,6 +5206,10 @@ public class InitFix {
 
 	static byte[] pendingBytesForTest(Class<?> clazz) {
 		return InitFixRuntimeDriver.pendingBytesForTest(clazz);
+	}
+
+	static String lastExternalRedefineProbeForTest() {
+		return InitFixRuntimeDriver.lastExternalRedefineProbeForTest();
 	}
 
 	static void runIndependentInstanceTasks(

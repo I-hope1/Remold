@@ -11,9 +11,15 @@ import java.lang.annotation.Annotation;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.IllegalClassFormatException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.security.ProtectionDomain;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
+import remold.RemoldAgent.LayoutDecision;
+import remold.RemoldAgent.LayoutAction;
+import remold.RemoldAgent.Liveness;
+import remold.RemoldAgent.RemovedMemberScan;
 
 import static remold.RemoldAgent.DEBUG;
 import static remold.RemoldAgent.ENABLE_HOTSWAP_EVENT;
@@ -365,43 +371,60 @@ public class AnnotationTransformer implements ClassFileTransformer {
 					RemoldAgent.error("[EXTERNAL-HOTSWAP] Hierarchy change detected for " + dotClassName + "; rejecting redefine.");
 					throw new IllegalClassFormatException("Hierarchy change not supported: " + dotClassName);
 				}
-				LayoutGate.Result layoutRes = LayoutGate.checkChangedFields(diff.changedFields);
-				if (!layoutRes.compatible() && LayoutGate.MODE_REJECT.equals(RemoldAgent.LAYOUT_GATE)) {
-					boolean waiveReinit = false;
-					if (layoutRes.verdict() == LayoutGate.Verdict.CHANGED_FIELD_TYPE) {
-						List<String> typeChanged = LayoutGate.typeChangedFields(diff.changedFields);
-						if (!LayoutGate.hasStaticFieldChange(diff.changedFields) && !typeChanged.isEmpty()) {
-							Set<String> checkFields = new java.util.LinkedHashSet<>(typeChanged);
-							if (diff.reinitFields != null) checkFields.addAll(diff.reinitFields);
-							Map<String, String> unextractable = remold.ref.InitFix.unextractableReinitFields(
-								classBeingRedefined, diff.newClass, checkFields);
-							Map<String, String> blocking = new java.util.LinkedHashMap<>();
-							for (Map.Entry<String, String> e : unextractable.entrySet()) {
-								boolean explicitReinit = diff.reinitFields != null && diff.reinitFields.contains(e.getKey());
-								if (!explicitReinit && "no field initializer found in constructors".equals(e.getValue())) {
-									continue;
-								}
-								blocking.put(e.getKey(), e.getValue());
-							}
-							if (blocking.isEmpty()) {
-								waiveReinit = true;
-								RemoldAgent.info(LayoutReinitLog.allowance(dotClassName, layoutRes.detail()));
-							} else {
-								RemoldAgent.warn("[LAYOUT-REINIT] " + dotClassName
-									+ ": cannot extract initializer slice for field type change ("
-									+ blocking + "); refusing to waive");
-							}
+				// 注解成员默认值：已加载类会保留旧默认值，批量路径整类拒绝；外部通道必须有同一道门，
+				// 否则 IDE 热更会把"看起来生效、实际仍旧值"的类放过去。
+				String annotationDefaultChange = RemoldAgent.annotationDefaultGate(dotClassName, oldBytecode, bytes);
+				if (annotationDefaultChange != null) {
+					RemoldAgent.error("[EXTERNAL-HOTSWAP] Annotation default change rejected for "
+						+ dotClassName + ": " + annotationDefaultChange);
+					throw new IllegalClassFormatException("Annotation default change not supported: "
+						+ dotClassName + " (" + annotationDefaultChange + ")");
+				}
+
+				// 布局门与批量/动态路径同源：方法删除、字段删除都按"批次外读者"判，
+				// 不能退回存活实例判据（那回答的是"现在有没有实例"，与"之后有没有陈旧读者"正交）。
+				// LAYOUT_GATE=off 时外部通道与动态入口一致：不做布局判决（注解默认值/REFUSE 门仍生效）。
+				if (!LayoutGate.MODE_OFF.equals(RemoldAgent.LAYOUT_GATE)) {
+					RemovedMemberScan scan = externalReaderScan(classBeingRedefined, dotClassName, oldBytecode, bytes, diff);
+					Map<String, String> unextractable = Map.of();
+					if (LayoutGate.checkChangedFields(diff.changedFields).verdict() == LayoutGate.Verdict.CHANGED_FIELD_TYPE
+					    && !LayoutGate.hasStaticFieldChange(diff.changedFields)) {
+						Set<String> checkFields = new LinkedHashSet<>(LayoutGate.typeChangedFields(diff.changedFields));
+						if (diff.reinitFields != null) checkFields.addAll(diff.reinitFields);
+						if (!checkFields.isEmpty()) {
+							unextractable = InitFix.unextractableReinitFields(classBeingRedefined, diff.newClass, checkFields);
 						}
 					}
-					if (!waiveReinit && (LayoutGate.hasStaticFieldChange(diff.changedFields) || RemoldAgent.hasLiveInstances(classBeingRedefined))) {
-						RemoldAgent.error("[EXTERNAL-HOTSWAP] Layout change rejected by LayoutGate: " + layoutRes.detail());
-						throw new IllegalClassFormatException("Field layout change rejected for " + dotClassName + ": " + layoutRes.detail());
+					Supplier<Liveness> livenessSupplier = () ->
+						RemoldAgent.hasLiveInstances(classBeingRedefined) ? Liveness.LIVE : Liveness.NONE;
+					LayoutDecision layoutDecision = RemoldAgent.decideLayout(dotClassName, diff.changedFields,
+						RemoldAgent.LAYOUT_GATE, livenessSupplier, Set.of(dotClassName), scan, null,
+						diff.reinitFields, unextractable);
+					if (layoutDecision.action() == LayoutAction.REJECT) {
+						String detail = layoutDecision.reason() != null ? layoutDecision.reason()
+							: (layoutDecision.layout() != null ? layoutDecision.layout().detail() : "?");
+						RemoldAgent.error("[EXTERNAL-HOTSWAP] Layout change rejected by LayoutGate: " + detail);
+						throw new IllegalClassFormatException("Field layout change rejected for " + dotClassName + ": " + detail);
+					}
+					if (layoutDecision.action() == LayoutAction.WAIVE_REINIT) {
+						RemoldAgent.info(LayoutReinitLog.allowance(dotClassName,
+							layoutDecision.layout() != null ? layoutDecision.layout().detail() : "?"));
 					}
 				}
 
 				// 3. InitFix 补丁构建
 				if (INIT_FIX && (!diff.addedInstanceFields.isEmpty() || !diff.addedStaticFields.isEmpty() || !diff.reinitFields.isEmpty() || !diff.typeChangedFields.isEmpty() || remold.ref.InitializerReplay.mightReplay(diff) || remold.ref.ApplyInitializerReplay.mightReplay(diff))) {
 					InitFix.transform(classBeingRedefined, bytes, diff);
+					// 与批量路径的 [INITFIX-REFUSE] 同源：源码写了初值但切片提取不到（分支 / 环境依赖）
+					// 时，继续重定义会让存量实例静默读零值，必须整类拒绝。
+					Map<String, String> refused = InitFix.unexpressibleNewFieldInits(classBeingRedefined, diff);
+					if (!refused.isEmpty()) {
+						InitFix.discardPending(classBeingRedefined);
+						RemoldAgent.error("[EXTERNAL-HOTSWAP] [INITFIX-REFUSE] " + dotClassName
+							+ ": cannot extract new field initializer(s) " + refused + "; refusing redefine.");
+						throw new IllegalClassFormatException("Unexpressible new field initializer(s) for "
+							+ dotClassName + ": " + refused);
+					}
 				}
 			}
 
@@ -1224,5 +1247,36 @@ public class AnnotationTransformer implements ClassFileTransformer {
 			return "java/lang/Object";
 		}
 	}
+	/**
+	 * 外部重定义通道的读者扫描：与批量/动态路径共用 {@link RemovedMemberScanner} 与
+	 * "未扫描即拒绝"的语义。取不到磁盘落点时，仍把 Diff 已确认的删除事实带进判决。
+	 */
+	private static RemovedMemberScan externalReaderScan(Class<?> type, String dotClassName, byte[] oldBytes,
+	                                                   byte[] newBytes, ClassDiffUtil.ClassDiff diff) {
+		boolean removedMethods = !diff.removedMethods.isEmpty();
+		boolean removedStaticFields = LayoutGate.hasRemovedStaticField(diff.changedFields);
+		RemovedMemberScan scan;
+		Path classFile = DynamicRedefineExecutor.classFilePath(type);
+		if (classFile == null) {
+			scan = RemovedMemberScan.unscanned(removedMethods, removedStaticFields, List.of());
+		} else {
+			// 扫描器自己取运行时基线（缓存命中，或对已登记类做一次捕获式 retransform）。
+			// 这里不把外部通道的 oldBytes 写进缓存：它可能来自源码基线而非 JVM 实际运行的字节，
+			// 写错会让后续轮次把"旧字节"认成新字节。
+			Map<String, byte[]> batch = new LinkedHashMap<>();
+			batch.put(dotClassName, newBytes);
+			Map<String, Path> paths = new LinkedHashMap<>();
+			paths.put(dotClassName, classFile);
+			scan = RemovedMemberScanner.scan(batch, paths).getOrDefault(dotClassName, RemovedMemberScan.NOT_SCANNED);
+		}
+		if ((removedMethods && !scan.removedMethods())
+		    || (removedStaticFields && !scan.removedStaticFields())) {
+			scan = new RemovedMemberScan(scan.scanned(), scan.readers(), scan.dispatchShifted(),
+			 scan.removedMethods() || removedMethods,
+			 scan.removedStaticFields() || removedStaticFields, scan.constantFields());
+		}
+		return scan;
+	}
+
 	//endregion
 }

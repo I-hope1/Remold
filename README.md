@@ -220,7 +220,7 @@ public class PlayerService {
 1. **复杂字段初值切片**：构造器里带分支（`if`/`switch`）、循环、`try-catch` 或外部可变 Builder 的字段初始化不会自动回填，会被安全门拒绝并记入 `FieldLedger`。
 2. **删改成员与继承变更**：修改父类（非 JBR/DCEVM 下还包括增删接口）、修改字段类型且无法安全豁免，或者删字段/删方法时批次外仍有读者（或读者扫描未完成），会拒绝重定义。
 3. **局部类深层嵌套与常量折叠**：具名局部类里面再套匿名类（如 `Foo$1Helper$1`）在特定位移下仍走原名直通；已经被 `javac` 内联或被 JIT C2 常量折叠的 `static final` 改值无法单靠写内存逆转。
-4. **孤儿 Lambda 逃逸**：删掉的 Lambda 只有在注册了 `OrphanBreakerPredicate` 的框架分发点才能抛错触发注销，普通业务线程自己持有的 `CallSite` 只能降级返回零值。
+4. **孤儿 Lambda 逃逸**：删掉的 Lambda **默认保留上一轮的方法体**（非 void，`-Dremold.agent.orphan_retain_body`，默认开）——前提是存活判定能证明旧体引用的成员都还在、且没有指向本轮已被更新的嵌套 lambda；判定不通过时回退默认值桩并说明原因。`void` 孤儿默认回退空体（`-Dremold.agent.orphan_retain_void=true` 可打开）。只有在注册了 `OrphanBreakerPredicate` 的框架分发点上才能**主动抛错**触发注销；普通业务线程自己持有的 `CallSite` 拿不到注销信号，此时若保留又不可行，才会退化为返回默认值（`0`/`null`）。保留体与嵌套 lambda 混跑时会发 `warn`，不静默。
 5. **外部 JDWP 通道与微小窗口**：直接在 IDE 里点 "Reload Changed Classes"（走外部 JDWP）仍是单阶段重定义，存在读穿窗口（agent 批次与 `redefineDynamic` 默认走两阶段）；JVMTI 堆快照到补丁落盘之间也有微小的并发新建对象窗口。
 6. **NeoForge 26.x（FML 10+）与生产 installer**：NeoForge 21.1 已实测跑通，但移除了 ModLauncher 的 26.x 尚未适配；生产 installer 启动路径下的模块 `--add-opens` 需求未测。
 7. **`plugin` 与 `core` 必须同版本发布**：插件与内核版本错位会退化为 `NoSuchMethodError`（有逐插件 `catch` 与定向日志，但不受支持）。

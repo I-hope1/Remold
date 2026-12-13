@@ -18,7 +18,7 @@ Full English guide, demos and safety model: **[README_EN.md](https://github.com/
 
 | Requirement | Notes |
 |:--|:--|
-| JDK 8+ for the build itself | The agent runs on JDK 8, 11, 17, 21 and 25. |
+| JDK 11+ | The agent and this plugin are both Java 11 bytecode (class-file major 55), so **JDK 8 cannot load either one** — a JDK 8 build would resolve the plugin and then fail to start the agent. Measured on `remold-api-0.3.0.jar`, `remold-core-*-raw.jar` and `remold-gradle-plugin-0.3.0.jar`; the build setup and the runtime floor are stated in [`docs/index.md`](../docs/index.md) and [`docs/status.md`](../docs/status.md) §4.1.3. |
 | A DCEVM-capable runtime for hot-swapping | JetBrains Runtime 17/21/25 launched with `-XX:+AllowEnhancedClassRedefinition`. Plain HotSpot only supports method-body changes. |
 | `remold.version` or `version = "..."` | The plugin must know which agent release to resolve. |
 

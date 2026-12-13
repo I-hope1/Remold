@@ -442,14 +442,12 @@ class RedteamRuntimeBytecodeRegressionTest {
 		UNINIT_CLINIT_RUNS.set(0);
 		Class<?> clazz = Class.forName(UninitStaticHost.class.getName(), false,
 			UninitStaticHost.class.getClassLoader());
-		BatchHotswapExecutor.resetReloadInvocationStateForTest();
 
 		BatchHotswapExecutor.processAnnotationsInternal(clazz);
 		assertEquals(0, STATIC_CALLS.get(), "static @OnReload must not force <clinit> on an uninitialized class");
 		assertEquals(0, UNINIT_CLINIT_RUNS.get(), "<clinit> must still not have run");
 
 		Class.forName(UninitStaticHost.class.getName(), true, UninitStaticHost.class.getClassLoader());
-		BatchHotswapExecutor.resetReloadInvocationStateForTest();
 		BatchHotswapExecutor.processAnnotationsInternal(clazz);
 		assertEquals(1, STATIC_CALLS.get(), "after initialization the callback must run normally");
 	}
@@ -462,10 +460,10 @@ class RedteamRuntimeBytecodeRegressionTest {
 		Object[] childCache = new Object[]{child};
 		StageBInstanceCache.put(ReloadParent.class, parentCache);
 		StageBInstanceCache.put(ReloadChild.class, childCache);
-		BatchHotswapExecutor.resetReloadInvocationStateForTest();
 		try {
-			BatchHotswapExecutor.processAnnotationsInternal(ReloadParent.class);
-			BatchHotswapExecutor.processAnnotationsInternal(ReloadChild.class);
+			BatchHotswapExecutor.ReloadRound round = BatchHotswapExecutor.ReloadRound.create();
+			BatchHotswapExecutor.processAnnotationsInternal(ReloadParent.class, round);
+			BatchHotswapExecutor.processAnnotationsInternal(ReloadChild.class, round);
 		} finally {
 			StageBInstanceCache.clear();
 		}
@@ -479,7 +477,6 @@ class RedteamRuntimeBytecodeRegressionTest {
 		InheritChild child = new InheritChild();
 		Object[] cache = new Object[]{child};
 		StageBInstanceCache.put(InheritChild.class, cache);
-		BatchHotswapExecutor.resetReloadInvocationStateForTest();
 		try {
 			BatchHotswapExecutor.processAnnotationsInternal(InheritChild.class);
 		} finally {

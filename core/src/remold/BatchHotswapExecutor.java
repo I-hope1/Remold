@@ -1521,21 +1521,31 @@ final class BatchHotswapExecutor {
 		               + " class(es) in one heap walk (" + ms + " ms)");
 	}
 
-	/** 本轮 {@code @OnReload} 已经跑过的实现键：{@code internalOwner#name#desc}。 */
-	private static final Set<String> RELOAD_INVOKED = ConcurrentHashMap.newKeySet();
-
 	/**
-	 * 本轮"某个实例的某个实例方法"已经跑过 {@code @OnReload}。用 {@link IdentityHashMap} 按对象
-	 * 身份去重：父类与子类同批重定义时，{@code getInstances(Parent)} 也会返回 {@code Child} 实例，
-	 * 父类那趟虚拟分派已经执行过子类覆写；子类再跑一遍就是同一实例同一回调被执行两次。
+	 * 一轮 {@code @OnReload} 的去重状态。<b>「本轮」必须是一个对象，不能是进程级静态集合。</b>
+	 *
+	 * <p>派发是异步的（{@code postToMain} 交给宿主的主线程，Arc 插件装的是
+	 * {@code arc.Core.app.post}，任务要到下一帧才跑），而 {@code @OnReload} 的判定发生在<b>执行时</b>。
+	 * 若「本轮开始」用 {@code clear()} 表达，它作用于派发线程，却被异步执行的任务读取，两轮就会互相
+	 * 擦除／互相压制：第二轮 {@code clear()} 在第一条任务执行前擦掉键，随后第一轮执行插回的键又把第二轮
+	 * 对同一个类的回调判成"已经跑过"，回调静默不执行。唯一不依赖时序的做法是让每轮各自持有一份状态：
+	 * 谁派发谁创建，随任务一起捕获，执行时只读自己那一份。
 	 */
-	private static final Map<Object, Set<String>> RELOAD_INVOKED_INSTANCE =
-		Collections.synchronizedMap(new IdentityHashMap<>());
+	static final class ReloadRound {
+		/** 本轮已经跑过的实现键：{@code internalOwner#name#desc}。 */
+		final Set<String> invoked = ConcurrentHashMap.newKeySet();
 
-	/** 测试用：清空本轮 @OnReload 去重状态（正常入口 {@link #processAnnotations} 会自行清空）。 */
-	static void resetReloadInvocationStateForTest() {
-		RELOAD_INVOKED.clear();
-		RELOAD_INVOKED_INSTANCE.clear();
+		/**
+		 * 本轮"某个实例的某个实例方法"已经跑过 {@code @OnReload}。用 {@link IdentityHashMap} 按对象
+		 * 身份去重：父类与子类同批重定义时，{@code getInstances(Parent)} 也会返回 {@code Child} 实例，
+		 * 父类那趟虚拟分派已经执行过子类覆写；子类再跑一遍就是同一实例同一回调被执行两次。
+		 */
+		final Map<Object, Set<String>> invokedPerInstance =
+			Collections.synchronizedMap(new IdentityHashMap<>());
+
+		static ReloadRound create() {
+			return new ReloadRound();
+		}
 	}
 
 	private static final byte[] ON_RELOAD_DESC_BYTES =
@@ -1552,8 +1562,10 @@ final class BatchHotswapExecutor {
 		// 本轮已派发的"实现"（owner#name#desc）。@JvmStatic 让同一个 Kotlin 函数同时以静态转发器和
 		// 实例方法两种身份带着 @OnReload 出现，按类派发就会执行两次；集合的键是**实现**而不是入口，
 		// 于是转发器与它的目标共用同一个键，谁先跑谁生效。
-		RELOAD_INVOKED.clear();
-		RELOAD_INVOKED_INSTANCE.clear();
+		//
+		// 一轮一份状态：同一批的所有类共享这个对象（跨类去重仍然生效），但绝不与别的轮次共享——见
+		// ReloadRound 的注释（异步派发下用静态 clear() 表达"本轮"会让两轮互相压制）。
+		final ReloadRound round = ReloadRound.create();
 		for (ClassDefinition def : definitions) {
 			Class<?> clazz = def.getDefinitionClass();
 			if (clazz == null) continue;
@@ -1565,7 +1577,7 @@ final class BatchHotswapExecutor {
 			    && !hasOnReloadInHierarchy(clazz)) {
 				continue;
 			}
-			postToMain(() -> processAnnotationsInternal(clazz));
+			postToMain(() -> processAnnotationsInternal(clazz, round));
 		}
 	}
 
@@ -1602,10 +1614,10 @@ final class BatchHotswapExecutor {
 	 * 标记"该实例的该签名回调本轮已执行"。返回 {@code false} 表示父类那趟的虚拟分派已经跑到过它。
 	 * 用对象身份（{@link IdentityHashMap}），不能用 equals/hashCode。
 	 */
-	private static boolean markInstanceReloadInvoked(Object instance, Method m) {
+	private static boolean markInstanceReloadInvoked(ReloadRound round, Object instance, Method m) {
 		String signature = reloadSignature(m);
-		synchronized (RELOAD_INVOKED_INSTANCE) {
-			return RELOAD_INVOKED_INSTANCE
+		synchronized (round.invokedPerInstance) {
+			return round.invokedPerInstance
 				.computeIfAbsent(instance, ignored -> new LinkedHashSet<>())
 				.add(signature);
 		}
@@ -1661,8 +1673,18 @@ final class BatchHotswapExecutor {
 		return null;
 	}
 
+	/**
+	 * 单类入口：自带一轮新状态。
+	 *
+	 * <p>用于"只处理这一类"的独立调用（外部 JDWP 重定义、以及按类调用的探针）。它<b>不</b>继承任何
+	 * 上一批的去重键——那正是外部重定义紧跟一批之后被静默压制的来源。</p>
+	 */
 	static void processAnnotationsInternal(Class<?> clazz) {
-		if (clazz == null) return;
+		processAnnotationsInternal(clazz, ReloadRound.create());
+	}
+
+	static void processAnnotationsInternal(Class<?> clazz, ReloadRound round) {
+		if (clazz == null || round == null) return;
 		List<Method> staticMethods = new ArrayList<>(2);
 		List<Method> instanceMethods = new ArrayList<>(2);
 		// BUG-17：只扫 getDeclaredMethods() 会漏掉"子类没有重新声明、继承自父类"的 @OnReload。
@@ -1693,15 +1715,15 @@ final class BatchHotswapExecutor {
 				continue;
 			}
 			// @JvmStatic 转发器：方法体只是"取单例/伴生对象 → 调同名同描述符的方法"。它的目标才是实现，
-			// 两边共用一个实现键，因此只执行一次（见 RELOAD_INVOKED 的注释）。
+			// 两边共用一个实现键，因此只执行一次（见 ReloadRound.invoked 的注释）。
 			String forwardKey = forwarderTargetKey(clazz, m);
 			String ownKey = implementationKey(clazz, m);
-			if (forwardKey != null && !RELOAD_INVOKED.add(forwardKey)) {
+			if (forwardKey != null && !round.invoked.add(forwardKey)) {
 				if (DEBUG) log("[Reload] Skipping @OnReload static forwarder " + m.getName()
 				               + " on " + clazz.getName() + ": its target already ran this round");
 				continue;
 			}
-			if (forwardKey == null && !RELOAD_INVOKED.add(ownKey)) {
+			if (forwardKey == null && !round.invoked.add(ownKey)) {
 				if (DEBUG) log("[Reload] Skipping @OnReload static method " + m.getName()
 				               + " on " + clazz.getName() + ": already ran this round");
 				continue;
@@ -1711,7 +1733,7 @@ final class BatchHotswapExecutor {
 				if (DEBUG) log("[Reload] Invoked @OnReload static method: " + m.getName());
 			} catch (Throwable e) {
 				// 调用失败要放掉键，否则下一轮会把"没跑成"当成"跑过了"。
-				RELOAD_INVOKED.remove(forwardKey != null ? forwardKey : ownKey);
+				round.invoked.remove(forwardKey != null ? forwardKey : ownKey);
 				error("Error invoking static @OnReload method " + m.getName() + " on " + clazz.getName(), e);
 			}
 		}
@@ -1766,25 +1788,25 @@ final class BatchHotswapExecutor {
 			if (instanceMethods.size() == 1) {
 				Method singleMethod = instanceMethods.get(0);
 				MethodHandle singleHandle = instanceHandles[0];
-				if (!RELOAD_INVOKED.add(implementationKey(clazz, singleMethod))) {
+				if (!round.invoked.add(implementationKey(clazz, singleMethod))) {
 					if (DEBUG) log("[Reload] Skipping instance @OnReload " + singleMethod.getName()
 					               + " on " + clazz.getName() + ": already ran this round");
 				} else {
 					for (Object obj : instances) {
-						if (!markInstanceReloadInvoked(obj, singleMethod)) continue;
+						if (!markInstanceReloadInvoked(round, obj, singleMethod)) continue;
 						invokeReloadMethod(obj, singleMethod, singleHandle);
 					}
 				}
 			} else {
 				for (int i = 0; i < instanceMethods.size(); i++) {
 					Method m = instanceMethods.get(i);
-					if (!RELOAD_INVOKED.add(implementationKey(clazz, m))) {
+					if (!round.invoked.add(implementationKey(clazz, m))) {
 						if (DEBUG) log("[Reload] Skipping instance @OnReload " + m.getName()
 						               + " on " + clazz.getName() + ": already ran this round");
 						continue;
 					}
 					for (Object obj : instances) {
-						if (!markInstanceReloadInvoked(obj, m)) continue;
+						if (!markInstanceReloadInvoked(round, obj, m)) continue;
 						invokeReloadMethod(obj, m, instanceHandles[i]);
 					}
 				}

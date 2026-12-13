@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（并发）**：`@OnReload` 的"本轮去重"用进程级静态集合 + 派发前 `clear()` 表达，而 `postToMain` 在 Arc 上装的是异步的
+  `arc.Core.app.post`（任务要到下一帧才跑）。于是"本轮开始"作用于派发线程、"是否已经跑过"在执行线程读取，两轮会互相擦除／互相压制：
+  第二轮 `clear()` 在第一条任务执行前擦掉键，随后第一轮执行插回的键又把第二轮对同一个类的回调判成"已跑过"，**回调静默不执行**
+  （复现：装一个装队列稍后排空的 dispatcher，连续两次 `processAnnotations` 同一类，排空后 `hits` 期望 2 实得 1）。
+  同一根因的第二处：外部 JDWP 重定义的 `scheduleDeferredPostRedefine` 走单类入口 `processAnnotationsInternal(clazz)`，该入口**不清空**
+  去重状态，于是紧跟一批之后的外部重定义会继承上一批的键，同样被静默压制。修法：去重状态改成**每轮一个对象**
+  （`BatchHotswapExecutor.ReloadRound`，由派发方创建、被任务捕获，同一批共享一份、跨轮不共享），单类入口自带新轮；删掉
+  `resetReloadInvocationStateForTest()`，原来靠它模拟"同一批父子两趟"的测试改为显式共享一个 round。回归
+  `OnReloadQueuedDispatchRoundTest` 2 例（修复前红：`expected: <2> but was: <1>`），变异（把状态改回进程级共享）2/2 击杀；
+  真机 `:tests:onReloadJvmStaticProbe` 8/0（JBR 21.0.8）。
+
 - **Fixed**：删除成员时"读者扫描没扫成"被当成"没有读者"，三条路径各自漏掉一层事实——① 批量扫描在
   `uncached > 0` 的提前中止分支返回空 map（`RemovedMemberScanner` 在构造任何 `RemovedMemberScan` 之前就
   `return Map.of()`），把"本轮删过方法"丢了，`LayoutDecisionEngine` 的方法删除分支（只在

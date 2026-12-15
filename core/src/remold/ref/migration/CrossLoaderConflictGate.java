@@ -1,5 +1,6 @@
 package remold.ref.migration;
 
+import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -53,6 +54,45 @@ public final class CrossLoaderConflictGate {
 	}
 
 	private CrossLoaderConflictGate() { }
+
+	/** Opt-out property allowing explicit JBR-10785 reproduction under -XX:+UseCompactObjectHeaders. */
+	public static final String ALLOW_COMPACT_HEADERS_PROP = "remold.migration.allow_compact_object_headers";
+
+	/**
+	 * Checks whether the current JVM was started with {@code -XX:+UseCompactObjectHeaders}
+	 * (Project Lilliput), which is empirically affected by JBR-10785 on JBR 25 enhanced redefinition
+	 * (leaving stale old-version Klass pointers in object headers after Stage C).
+	 *
+	 * @return diagnostic message if blocked, or {@code null} if safe/opted out.
+	 */
+	public static String detectCompactObjectHeadersRisk() {
+		if (Boolean.getBoolean(ALLOW_COMPACT_HEADERS_PROP)) {
+			return null;
+		}
+		try {
+			List<String> vmArgs = ManagementFactory.getRuntimeMXBean().getInputArguments();
+			return detectCompactObjectHeadersRisk(vmArgs);
+		} catch (Throwable ignored) {
+			return null;
+		}
+	}
+
+	/** Package/test-visible overload for deterministic unit testing of JVM input argument detection. */
+	public static String detectCompactObjectHeadersRisk(List<String> vmArgs) {
+		if (vmArgs == null) return null;
+		boolean enabled = false;
+		for (String arg : vmArgs) {
+			if ("-XX:+UseCompactObjectHeaders".equals(arg)) {
+				enabled = true;
+			} else if ("-XX:-UseCompactObjectHeaders".equals(arg)) {
+				enabled = false;
+			}
+		}
+		if (!enabled) return null;
+		return "JVM started with -XX:+UseCompactObjectHeaders; structural Custom Migration is rejected pre-flight "
+			+ "due to JBR-10785 (stale old-version object header Klass* after enhanced redefinition). "
+			+ "Remove -XX:+UseCompactObjectHeaders or override with -D" + ALLOW_COMPACT_HEADERS_PROP + "=true";
+	}
 
 	/**
 	 * Checks whether {@code targetClass} or any loaded subclass of {@code targetClass} shares its

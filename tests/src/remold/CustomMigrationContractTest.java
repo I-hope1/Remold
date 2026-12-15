@@ -224,6 +224,14 @@ class CustomMigrationContractTest {
 		assertEquals(Status.FATAL_JVM_INTERNAL, HotSwapCircuitBreaker.state().causeStatus());
 		HotSwapCircuitBreaker.resetForTesting();
 		assertFalse(HotSwapCircuitBreaker.isTripped());
+
+		// Verify Compact Object Headers (JBR-10785) JVM arg detection respects last-wins flag order.
+		assertNull(CrossLoaderConflictGate.detectCompactObjectHeadersRisk(List.of("-Xmx1g")));
+		assertNotNull(CrossLoaderConflictGate.detectCompactObjectHeadersRisk(
+			List.of("-Xmx1g", "-XX:+UseCompactObjectHeaders")));
+		assertNull(CrossLoaderConflictGate.detectCompactObjectHeadersRisk(
+			List.of("-XX:+UseCompactObjectHeaders", "-XX:-UseCompactObjectHeaders")));
+		assertEquals(FailureSeverity.SAFE_REJECT, Status.REJECTED_UNSUPPORTED_JVM_OPTION.defaultSeverity());
 	}
 
 	@Test

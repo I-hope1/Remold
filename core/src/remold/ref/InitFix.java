@@ -269,6 +269,40 @@ public class InitFix {
 	private static final Map<Class<?>, Map<String, String>> VALUE_REPLAY_APPLIED =
 	 Collections.synchronizedMap(new WeakHashMap<>());
 
+	/**
+	 * Instance fields claimed by an active Custom Migration binding for the current round
+	 * ({@code docs/initfix/15-custom-migration-design.md}).
+	 *
+	 * <p>Weak-keyed by {@code Class<?>} (Invariant 2: value is an immutable {@code Set<String>},
+	 * never retaining {@code Class<?>} or {@code ClassLoader}). {@link #transformNow} yields these
+	 * fields to {@code CustomMigrationEngine} so both InitFix and Custom Migration can coexist
+	 * cleanly on the same class without double-writing or false {@code INITFIX-REFUSE}.</p>
+	 */
+	private static final Map<Class<?>, Set<String>> CUSTOM_MIGRATION_CLAIMED =
+		Collections.synchronizedMap(new WeakHashMap<>());
+
+	/** Claims instance fields owned by Custom Migration for {@code host} in the current round. */
+	public static void claimCustomMigrationFields(Class<?> host, Set<String> fieldNames) {
+		if (host == null) return;
+		if (fieldNames == null || fieldNames.isEmpty()) {
+			CUSTOM_MIGRATION_CLAIMED.remove(host);
+			return;
+		}
+		CUSTOM_MIGRATION_CLAIMED.put(host, Set.copyOf(fieldNames));
+	}
+
+	/** Releases any Custom Migration field claims for {@code host}. */
+	public static void clearCustomMigrationClaims(Class<?> host) {
+		if (host != null) CUSTOM_MIGRATION_CLAIMED.remove(host);
+	}
+
+	/** Returns the immutable set of instance fields currently claimed by Custom Migration for {@code host}. */
+	public static Set<String> customMigrationClaimedFields(Class<?> host) {
+		if (host == null) return Set.of();
+		Set<String> claimed = CUSTOM_MIGRATION_CLAIMED.get(host);
+		return claimed == null ? Set.of() : claimed;
+	}
+
 	/** Transient same-batch view; cleared at the end of each batch. */
 	static final ThreadLocal<BatchContext> BATCH_CONTEXT = new ThreadLocal<>();
 
@@ -1234,7 +1268,14 @@ public class InitFix {
 	 */
 	public static Map<String, String> unexpressibleNewFieldInits(Class<?> host, ClassDiff diff) {
 		if (host == null) return Map.of();
-		return classifyUnexpressibleNewFieldInits(getLastReport(host), diff);
+		Map<String, String> out = classifyUnexpressibleNewFieldInits(getLastReport(host), diff);
+		Set<String> customClaimed = customMigrationClaimedFields(host);
+		if (!customClaimed.isEmpty() && !out.isEmpty()) {
+			Map<String, String> filtered = new LinkedHashMap<>(out);
+			filtered.keySet().removeAll(customClaimed);
+			return filtered;
+		}
+		return out;
 	}
 
 	/** 纯函数形态（单测入口）：给定一份 {@link PatchReport} 与类差异，挑出不可提取初值的新增字段。 */
@@ -2523,15 +2564,27 @@ public class InitFix {
 		captureReplayFacts(host, replayFields, applyFields);
 
 		Set<String> addedStaticFields   = diff.addedStaticFields;
+		Set<String> customClaimed       = customMigrationClaimedFields(host);
 		Set<String> addedInstanceFields = diff.addedInstanceFields;
+		if (!customClaimed.isEmpty() && addedInstanceFields != null && !addedInstanceFields.isEmpty()) {
+			Set<String> remaining = new LinkedHashSet<>(addedInstanceFields);
+			remaining.removeAll(customClaimed);
+			addedInstanceFields = remaining;
+		}
 
 		Map<String, String> pending = ledgerSnapshot(host);
+		if (!customClaimed.isEmpty() && !pending.isEmpty()) {
+			Map<String, String> filteredPending = new LinkedHashMap<>(pending);
+			filteredPending.keySet().removeAll(customClaimed);
+			pending = filteredPending;
+		}
 
 		// 值类型 new 初值重放（docs/initfix/14）：只有拿到全量 ClassDiff 才能观察初值表达式，纯分析、
 		// 不产生任何运行期写入。优先级：注解 / 新增 / 类型变化 / L1 / A 档 / 台账字段先认领，值类型让位，
 		// 同一字段只走一条通道。
 		Set<String> valueReplayClaimed = new LinkedHashSet<>();
 		valueReplayClaimed.addAll(addedInstanceFields);
+		valueReplayClaimed.addAll(customClaimed);
 		valueReplayClaimed.addAll(addedStaticFields);
 		if (diff.typeChangedFields != null) valueReplayClaimed.addAll(diff.typeChangedFields);
 		if (preScannedReinit != null) valueReplayClaimed.addAll(preScannedReinit.keySet());

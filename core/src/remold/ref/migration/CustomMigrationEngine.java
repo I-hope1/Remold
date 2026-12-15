@@ -1,6 +1,8 @@
 package remold.ref.migration;
 
+import remold.RedefineEntryGate;
 import remold.Reflect;
+import remold.evict.ReflectionCacheManager;
 import remold.migration.MigrationConfig;
 import remold.migration.MigrationConfig.RecoveryPolicy;
 import remold.migration.MigrationContext;
@@ -37,6 +39,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -65,6 +68,9 @@ public final class CustomMigrationEngine {
 
 	private static final Unsafe UNSAFE = Reflect.UNSAFE;
 	private static final ThreadLocal<Boolean> IN_MIGRATION = ThreadLocal.withInitial(() -> Boolean.FALSE);
+
+	/** Single-flight lock serializing enhanced redefinitions against concurrent constant-pool races (JBR-10900). */
+	private static final ReentrantLock REDEFINE_SERIAL_LOCK = new ReentrantLock();
 
 	/**
 	 * Weak-keyed active Stage A recovery ledger (Invariant 2: keys are weak {@code Class<?>},
@@ -101,7 +107,7 @@ public final class CustomMigrationEngine {
 			return new RedefineOp() {
 				@Override
 				public void redefine(Class<?> clazz, byte[] bytes) throws Exception {
-					inst.redefineClasses(new ClassDefinition(clazz, bytes));
+					redefineGated(inst, clazz, bytes);
 				}
 
 				@Override
@@ -110,6 +116,15 @@ public final class CustomMigrationEngine {
 				}
 			};
 		}
+	}
+
+	private static void redefineGated(Instrumentation inst, Class<?> clazz, byte[] bytes) throws Exception {
+		ClassDefinition gated = RedefineEntryGate.gateOne(new ClassDefinition(clazz, bytes));
+		if (gated == null) {
+			throw new IllegalArgumentException(
+				"ClassDefinition rejected by RedefineEntryGate for " + (clazz == null ? "<null>" : clazz.getName()));
+		}
+		inst.redefineClasses(gated);
 	}
 
 	@FunctionalInterface
@@ -277,6 +292,615 @@ public final class CustomMigrationEngine {
 		);
 	}
 
+	/**
+	 * Stage-0 prepared migration plan shared by both standalone {@link #execute} and
+	 * {@code CustomMigrationCoordinator} (production {@code RemoldAgent} / {@code TwoPhaseCoordinator} integration).
+	 */
+	public static final class PreparedPlan {
+		final String className;
+		final byte[] oldBytes;
+		final byte[] newBytes;
+		final byte[] stageABytes;
+		final int roundGenId;
+		final String markerFieldName;
+		final SchemaFingerprint.FieldDiff diff;
+		final MigrationBinder.BindResult bind;
+		final String planFingerprint;
+		final StageASession priorSession;
+		final Set<Integer> priorCompletedGenIds;
+		StageASession activeSession;
+		Map<String, Long> stageALayoutOffsets = Collections.emptyMap();
+
+		PreparedPlan(
+			String className, byte[] oldBytes, byte[] newBytes, byte[] stageABytes,
+			int roundGenId, String markerFieldName, SchemaFingerprint.FieldDiff diff,
+			MigrationBinder.BindResult bind, String planFingerprint,
+			StageASession priorSession, Set<Integer> priorCompletedGenIds
+		) {
+			this.className = className;
+			this.oldBytes = oldBytes;
+			this.newBytes = newBytes;
+			this.stageABytes = stageABytes;
+			this.roundGenId = roundGenId;
+			this.markerFieldName = markerFieldName;
+			this.diff = diff;
+			this.bind = bind;
+			this.planFingerprint = planFingerprint;
+			this.priorSession = priorSession;
+			this.priorCompletedGenIds = priorCompletedGenIds;
+		}
+
+		public byte[] stageABytes() { return stageABytes; }
+		public int roundGenId() { return roundGenId; }
+		public String markerFieldName() { return markerFieldName; }
+		public Set<String> claimedWriteFields() { return bind.binding().writeFields().keySet(); }
+		public MigrationBinder.BindResult bindResult() { return bind; }
+	}
+
+	/** Result of Stage-0 preparation: either a ready {@link PreparedPlan} or an early rejection/no-op {@link MigrationReport}. */
+	public static final class PrepareOutcome {
+		private final PreparedPlan plan;
+		private final MigrationReport earlyReport;
+
+		private PrepareOutcome(PreparedPlan plan, MigrationReport earlyReport) {
+			this.plan = plan;
+			this.earlyReport = earlyReport;
+		}
+
+		static PrepareOutcome ready(PreparedPlan plan) { return new PrepareOutcome(plan, null); }
+		static PrepareOutcome early(MigrationReport report) { return new PrepareOutcome(null, report); }
+
+		public boolean isReady() { return plan != null; }
+		public PreparedPlan plan() { return plan; }
+		public MigrationReport earlyReport() { return earlyReport; }
+	}
+
+	/** Result of Stage-B execution prior to Stage C convergence. */
+	public static final class StageBOutcome {
+		private final boolean proceedToStageC;
+		private final Status successStatus;
+		private final String reason;
+		private final int totalScanned;
+		private final int windowSkipped;
+		private final int migrated;
+		private final int conflictSkipped;
+		private final int failed;
+		private final int retries;
+		private final int partialTainted;
+		private final List<String> samples;
+		private final MigrationReport abortReport;
+
+		private StageBOutcome(
+			boolean proceedToStageC, Status successStatus, String reason,
+			int totalScanned, int windowSkipped, int migrated, int conflictSkipped,
+			int failed, int retries, int partialTainted, List<String> samples,
+			MigrationReport abortReport
+		) {
+			this.proceedToStageC = proceedToStageC;
+			this.successStatus = successStatus;
+			this.reason = reason;
+			this.totalScanned = totalScanned;
+			this.windowSkipped = windowSkipped;
+			this.migrated = migrated;
+			this.conflictSkipped = conflictSkipped;
+			this.failed = failed;
+			this.retries = retries;
+			this.partialTainted = partialTainted;
+			this.samples = samples == null ? Collections.emptyList() : samples;
+			this.abortReport = abortReport;
+		}
+
+		static StageBOutcome proceed(
+			Status successStatus, String reason, int totalScanned, int windowSkipped,
+			int migrated, int conflictSkipped, int failed, int retries, int partialTainted, List<String> samples
+		) {
+			return new StageBOutcome(true, successStatus, reason, totalScanned, windowSkipped,
+				migrated, conflictSkipped, failed, retries, partialTainted, samples, null);
+		}
+
+		static StageBOutcome abort(MigrationReport abortReport) {
+			return new StageBOutcome(false, null, null, 0, 0, 0, 0, 0, 0, 0, null, abortReport);
+		}
+
+		public boolean proceedToStageC() { return proceedToStageC; }
+		public MigrationReport abortReport() { return abortReport; }
+	}
+
+	/**
+	 * Executes Stage 0 only (global circuit breaker, CompactObjectHeaders guard, dictionary probe,
+	 * cross-loader conflict gate, safety gate, schema binding, recovery-plan validation, in-flight
+	 * {@code <clinit>} guard, and Stage A skeleton synthesis) without calling {@code redefineClasses}.
+	 */
+	public static PrepareOutcome preparePlan(
+		Class<?> targetClass,
+		byte[] oldBytes,
+		byte[] newBytes,
+		Function<String, byte[]> superResolver,
+		SafetyGate safetyGate,
+		Class<?>[] allLoadedClasses,
+		ExecutionOptions executionOptions
+	) {
+		assertNotInCustomMigration();
+		Objects.requireNonNull(targetClass, "targetClass");
+		Objects.requireNonNull(oldBytes, "oldBytes");
+		Objects.requireNonNull(newBytes, "newBytes");
+
+		String className = targetClass.getName();
+		SafetyGate gate = safetyGate != null ? safetyGate : SafetyGate.defaultConservative();
+		ExecutionOptions options = executionOptions != null ? executionOptions : ExecutionOptions.defaults();
+
+		// ---- Global Hot-Swap Circuit Breaker Gate (CM-X28) ----
+		HotSwapCircuitBreaker.TripState tripped = HotSwapCircuitBreaker.state();
+		if (tripped != null) {
+			return PrepareOutcome.early(MigrationReport.builder(className, Status.REJECTED_GLOBAL_CIRCUIT_OPEN)
+				.reason("Global hot-swap circuit breaker is open (cause=" + tripped.causeStatus()
+					+ ": " + tripped.reason() + "); JVM restart required")
+				.build());
+		}
+
+		// ---- Stage 0a: Dictionary integrity probe (trips global breaker if already poisoned) ----
+		if (options.enforceDictionaryProbe()) {
+			String poisoned = CrossLoaderConflictGate.detectDictionaryPoisoning(targetClass);
+			if (poisoned != null) {
+				HotSwapCircuitBreaker.trip(Status.FATAL_DICTIONARY_POISONED, poisoned);
+				return PrepareOutcome.early(MigrationReport.builder(className, Status.FATAL_DICTIONARY_POISONED)
+					.reason(poisoned + "; global hot-swap circuit breaker tripped, JVM restart required")
+					.build());
+			}
+		}
+
+		// ---- Stage 0b: Compact Object Headers pre-flight guard (JBR-10785) ----
+		String compactHeadersRisk = CrossLoaderConflictGate.detectCompactObjectHeadersRisk();
+		if (compactHeadersRisk != null) {
+			return PrepareOutcome.early(MigrationReport.builder(className, Status.REJECTED_UNSUPPORTED_JVM_OPTION)
+				.reason(compactHeadersRisk)
+				.build());
+		}
+
+		// ---- Stage 0c: Pre-flight Cross-ClassLoader Duplicate-Name Gate (target + all loaded subclasses) ----
+		if (options.enforceCrossLoaderGate()) {
+			CrossLoaderConflictGate.Conflict conflict =
+				CrossLoaderConflictGate.findConflict(targetClass, allLoadedClasses);
+			if (conflict != null) {
+				return PrepareOutcome.early(MigrationReport.builder(className, Status.REJECTED_CROSS_LOADER_CONFLICT)
+					.reason(conflict.describe())
+					.build());
+			}
+		}
+
+		// ---- Stage 0d: Safety gates & exact schema binding (zero side effects) ----
+		SchemaFingerprint.FieldDiff diff = SchemaFingerprint.diffDeclaredInstanceFields(oldBytes, newBytes);
+		GateVerdict verdict = gate.check(diff);
+		if (!verdict.allowed()) {
+			return PrepareOutcome.early(MigrationReport.builder(className, Status.REJECTED_SAFETY_GATE)
+				.reason(verdict.reason())
+				.build());
+		}
+		if (!diff.removed().isEmpty() && !verdict.waivedNoReaders()) {
+			return PrepareOutcome.early(MigrationReport.builder(className, Status.REJECTED_SAFETY_GATE)
+				.reason("Removed field(s) cannot be migrated without explicit WAIVE_NO_READERS verdict")
+				.build());
+		}
+
+		MigrationBinder.BindResult bind = MigrationBinder.resolve(
+			targetClass.getClassLoader(), className, oldBytes, newBytes, superResolver
+		);
+		if (bind.kind() != MigrationBinder.OutcomeKind.MATCHED) {
+			Status status = mapBindFailure(bind.kind());
+			return PrepareOutcome.early(MigrationReport.builder(className, status)
+				.schemas(bind.fromSchema(), bind.toSchema())
+				.reason(bind.reason())
+				.build());
+		}
+
+		MigrationBinder.ResolvedMigration resolved = bind.binding();
+		MigrationConfig config = resolved.config();
+		String planFingerprint = computePlanFingerprint(resolved);
+
+		// ---- Stage 0e: Active Stage A recovery-plan validation (CM-X23 & CM-X24) ----
+		StageASession activeSession = ACTIVE_SESSIONS.get(targetClass);
+		Set<Integer> priorCompletedGenIds = Collections.emptySet();
+		if (activeSession != null) {
+			if (activeSession.toSchema.equals(bind.fromSchema()) && !activeSession.hadPartialCommits) {
+				ACTIVE_SESSIONS.remove(targetClass);
+				activeSession = null;
+			} else if (!activeSession.toSchema.equals(bind.toSchema())) {
+				if (activeSession.hadPartialCommits || activeSession.hadWindowInstances) {
+					return PrepareOutcome.early(MigrationReport.builder(className, Status.REJECTED_RECOVERY_PLAN_DRIFT)
+						.schemas(bind.fromSchema(), bind.toSchema())
+						.reason("Cannot switch target schema from " + activeSession.toSchema
+							+ " to " + bind.toSchema()
+							+ " after prior Stage A already committed partial instances or constructed V2 window instances")
+						.stages(true, false)
+						.build());
+				}
+				ACTIVE_SESSIONS.remove(targetClass);
+				activeSession = null;
+			} else {
+				if (activeSession.hadPartialCommits
+					&& !activeSession.planFingerprint.equals(planFingerprint)
+					&& config.recoveryPolicy() == RecoveryPolicy.STRICT_SAME_PLAN) {
+					return PrepareOutcome.early(MigrationReport.builder(className, Status.REJECTED_RECOVERY_PLAN_DRIFT)
+						.schemas(bind.fromSchema(), bind.toSchema())
+						.reason("Prior Stage A already committed partial instances under a different migration plan; "
+							+ "opt into RecoveryPolicy.RESUME_PARTIAL to skip already-completed instances and migrate remaining ones")
+						.stages(true, false)
+						.build());
+				}
+				priorCompletedGenIds = new HashSet<>(activeSession.completedGenIds);
+			}
+		}
+
+		// Pre-Stage-A in-flight <clinit> guard: withhold before Stage A (consistent with TwoPhaseCoordinator).
+		if (InitFix.isInitializationInFlight(targetClass)) {
+			return PrepareOutcome.early(MigrationReport.builder(className, Status.ABORTED_INITIALIZING)
+				.schemas(bind.fromSchema(), bind.toSchema())
+				.reason("<clinit> is in flight on another thread before Stage A; withheld")
+				.stages(false, false)
+				.build());
+		}
+
+		StageAMigrationSkeleton.BuiltSkeleton builtSkeleton;
+		try {
+			builtSkeleton = StageAMigrationSkeleton.buildWithGen(oldBytes, newBytes);
+		} catch (Throwable t) {
+			return PrepareOutcome.early(MigrationReport.builder(className, Status.ABORTED_STAGE_A)
+				.schemas(bind.fromSchema(), bind.toSchema())
+				.reason("Failed to synthesize Stage A skeleton: " + t)
+				.build());
+		}
+
+		return PrepareOutcome.ready(new PreparedPlan(
+			className, oldBytes, newBytes, builtSkeleton.bytes(),
+			builtSkeleton.roundGenId(), builtSkeleton.markerFieldName(),
+			diff, bind, planFingerprint, activeSession, priorCompletedGenIds
+		));
+	}
+
+	/** Records Stage A landing for an externally orchestrated redefine (e.g. {@code TwoPhaseCoordinator}). */
+	public static void onStageALanded(Class<?> targetClass, PreparedPlan plan) {
+		StageASession session = plan.priorSession != null
+			? plan.priorSession
+			: new StageASession(plan.bind.fromSchema(), plan.bind.toSchema(), plan.planFingerprint);
+		plan.activeSession = session;
+		ACTIVE_SESSIONS.put(targetClass, session);
+		evictReflectionCachesQuietly(targetClass);
+	}
+
+	/** Classifies a Stage A redefine failure, tripping the global breaker on InternalError or Dictionary poisoning. */
+	public static MigrationReport classifyStageAFailure(
+		Class<?> targetClass, PreparedPlan plan, Throwable failure, ExecutionOptions executionOptions
+	) {
+		ExecutionOptions options = executionOptions != null ? executionOptions : ExecutionOptions.defaults();
+		if (failure instanceof InternalError) {
+			String msg = "Stage A redefine hit JVMTI_ERROR_INTERNAL / InternalError: " + failure;
+			HotSwapCircuitBreaker.trip(Status.FATAL_JVM_INTERNAL, msg);
+			return MigrationReport.builder(plan.className, Status.FATAL_JVM_INTERNAL)
+				.schemas(plan.bind.fromSchema(), plan.bind.toSchema())
+				.reason(msg + "; global hot-swap circuit breaker tripped, JVM restart required")
+				.stages(false, false)
+				.build();
+		}
+		if (options.enforceDictionaryProbe()) {
+			String poisoned = CrossLoaderConflictGate.detectDictionaryPoisoning(targetClass);
+			if (poisoned != null) {
+				HotSwapCircuitBreaker.trip(Status.FATAL_DICTIONARY_POISONED, poisoned);
+				return MigrationReport.builder(plan.className, Status.FATAL_DICTIONARY_POISONED)
+					.schemas(plan.bind.fromSchema(), plan.bind.toSchema())
+					.reason(poisoned + " (Stage A failure: " + failure
+						+ "); global hot-swap circuit breaker tripped, JVM restart required")
+					.stages(false, false)
+					.build();
+			}
+		}
+		return MigrationReport.builder(plan.className, Status.ABORTED_STAGE_A)
+			.schemas(plan.bind.fromSchema(), plan.bind.toSchema())
+			.reason("Stage A redefine failed: " + failure)
+			.stages(false, false)
+			.build();
+	}
+
+	/**
+	 * Executes Stage B (secondary {@code <clinit>} guard, uninitialized guard, heap enumeration,
+	 * 3-state commit, optimistic re-verify) for a plan whose Stage A has already landed.
+	 */
+	public static StageBOutcome executePreparedStageB(
+		Class<?> targetClass,
+		PreparedPlan plan,
+		InstanceCollector collector,
+		ExecutionOptions executionOptions
+	) {
+		InstanceCollector instCollector = collector != null ? collector : InstanceCollector.defaultNative();
+		ExecutionOptions options = executionOptions != null ? executionOptions : ExecutionOptions.defaults();
+		String className = plan.className;
+		MigrationBinder.BindResult bind = plan.bind;
+		MigrationBinder.ResolvedMigration resolved = bind.binding();
+		MigrationConfig config = resolved.config();
+		StageASession session = plan.activeSession;
+		if (session == null) {
+			onStageALanded(targetClass, plan);
+			session = plan.activeSession;
+		}
+
+		// ---- Stage B: Secondary <clinit> in-flight check + Uninitialized guard (Invariant 1) ----
+		if (InitFix.isInitializationInFlight(targetClass)) {
+			return StageBOutcome.abort(MigrationReport.builder(className, Status.ABORTED_INITIALIZING)
+				.schemas(bind.fromSchema(), bind.toSchema())
+				.reason("<clinit> is in flight on another thread after Stage A; Stage C withheld")
+				.stages(true, false)
+				.build());
+		}
+		if (!InitFix.isInitialized(targetClass)) {
+			return StageBOutcome.proceed(Status.SKIPPED_UNINITIALIZED, "Class never initialized (Invariant 1)",
+				0, 0, 0, 0, 0, 0, 0, Collections.emptyList());
+		}
+
+		Map<String, ResolvedField> readAccessors;
+		Map<String, ResolvedField> writeAccessors;
+		long markerOffset;
+		try {
+			Field markerField = targetClass.getDeclaredField(plan.markerFieldName);
+			markerOffset = UNSAFE.objectFieldOffset(markerField);
+			readAccessors = resolveFieldOffsets(targetClass, resolved.readFields());
+			writeAccessors = resolveFieldOffsets(targetClass, resolved.writeFields());
+			plan.stageALayoutOffsets = snapshotDeclaredV2FieldOffsets(targetClass, plan.diff);
+		} catch (Throwable t) {
+			return StageBOutcome.abort(MigrationReport.builder(className, Status.ABORTED_VALIDATION)
+				.schemas(bind.fromSchema(), bind.toSchema())
+				.reason("Failed to resolve Stage A field offsets: " + t)
+				.stages(true, false)
+				.build());
+		}
+
+		Object[] allInstances = instCollector.collect(targetClass);
+		int totalScanned = allInstances == null ? 0 : allInstances.length;
+		if (totalScanned == 0) {
+			return StageBOutcome.proceed(Status.SKIPPED_NO_INSTANCES, "",
+				0, 0, 0, 0, 0, 0, 0, Collections.emptyList());
+		}
+
+		List<Object> preExisting = new ArrayList<>(totalScanned);
+		List<Object> partialTainted = new ArrayList<>();
+		int windowSkipped = 0;
+		for (Object obj : allInstances) {
+			if (obj == null) continue;
+			int gen = UNSAFE.getIntVolatile(obj, markerOffset);
+			if (gen == plan.roundGenId) {
+				windowSkipped++;
+				session.hadWindowInstances = true;
+				session.completedGenIds.add(plan.roundGenId);
+			} else if (gen > 0 && plan.priorCompletedGenIds.contains(gen)) {
+				windowSkipped++;
+			} else if (gen < 0) {
+				partialTainted.add(obj);
+			} else {
+				preExisting.add(obj);
+			}
+		}
+
+		if (!partialTainted.isEmpty() && !config.idempotent()) {
+			session.hadPartialCommits = true;
+			session.completedGenIds.add(plan.roundGenId);
+			return StageBOutcome.abort(MigrationReport.builder(className, Status.ABORTED_PARTIAL_TAINT)
+				.schemas(bind.fromSchema(), bind.toSchema())
+				.reason("Detected " + partialTainted.size()
+					+ " instance(s) in IN_PROGRESS/partial-write state (migGen < 0) from an interrupted prior commit; "
+					+ "non-idempotent migration refused to re-execute")
+				.counts(totalScanned, windowSkipped, 0, 0, partialTainted.size(), 0)
+				.partialTaintedCount(partialTainted.size())
+				.stages(true, false)
+				.build());
+		}
+
+		int partialTaintedCount = partialTainted.size();
+		preExisting.addAll(partialTainted);
+
+		if (preExisting.isEmpty()) {
+			return StageBOutcome.proceed(Status.SKIPPED_NO_INSTANCES,
+				"Only Stage-A window or previously completed instances present",
+				totalScanned, windowSkipped, 0, 0, 0, 0, partialTaintedCount, Collections.emptyList());
+		}
+
+		if (preExisting.size() > config.maxInstances()) {
+			return StageBOutcome.abort(MigrationReport.builder(className, Status.REJECTED_BUDGET)
+				.schemas(bind.fromSchema(), bind.toSchema())
+				.reason("Instance count " + preExisting.size() + " exceeds maxInstances=" + config.maxInstances())
+				.counts(totalScanned, windowSkipped, 0, 0, 0, 0)
+				.partialTaintedCount(partialTaintedCount)
+				.stages(true, false)
+				.build());
+		}
+		if (!config.chunked() && preExisting.size() > config.precomputeLimit()) {
+			return StageBOutcome.abort(MigrationReport.builder(className, Status.REJECTED_BUDGET)
+				.schemas(bind.fromSchema(), bind.toSchema())
+				.reason("Instance count " + preExisting.size()
+					+ " exceeds strict precomputeLimit=" + config.precomputeLimit()
+					+ " (enable chunked=true to opt into streaming mode)")
+				.counts(totalScanned, windowSkipped, 0, 0, 0, 0)
+				.partialTaintedCount(partialTaintedCount)
+				.stages(true, false)
+				.build());
+		}
+		long estimatedBytes = preExisting.size() * (64L + readAccessors.size() * 32L);
+		if (!config.chunked() && estimatedBytes > config.maxSnapshotBytes()) {
+			return StageBOutcome.abort(MigrationReport.builder(className, Status.REJECTED_BUDGET)
+				.schemas(bind.fromSchema(), bind.toSchema())
+				.reason("Estimated snapshot bytes " + estimatedBytes
+					+ " exceed maxSnapshotBytes=" + config.maxSnapshotBytes())
+				.counts(totalScanned, windowSkipped, 0, 0, 0, 0)
+				.partialTaintedCount(partialTaintedCount)
+				.stages(true, false)
+				.build());
+		}
+
+		MigrationFunction migrationFn;
+		Callable<Object> prepareAction = config.prepareAction();
+		try {
+			if (resolved.isInline()) {
+				migrationFn = bindInlineFunction(targetClass, resolved.inlineMethodName());
+				if (resolved.inlinePrepareMethodName() != null) {
+					prepareAction = bindInlinePrepare(targetClass, resolved.inlinePrepareMethodName());
+				}
+			} else {
+				migrationFn = resolved.programmaticFunction();
+			}
+		} catch (LinkageError le) {
+			return StageBOutcome.abort(MigrationReport.builder(className, Status.ABORTED_LINKAGE)
+				.schemas(bind.fromSchema(), bind.toSchema())
+				.reason("LinkageError binding migration method: " + le)
+				.counts(totalScanned, windowSkipped, 0, 0, 0, 0)
+				.partialTaintedCount(partialTaintedCount)
+				.stages(true, false)
+				.build());
+		} catch (Throwable t) {
+			return StageBOutcome.abort(MigrationReport.builder(className, Status.ABORTED_VALIDATION)
+				.schemas(bind.fromSchema(), bind.toSchema())
+				.reason("Cannot bind migration method: " + t)
+				.counts(totalScanned, windowSkipped, 0, 0, 0, 0)
+				.partialTaintedCount(partialTaintedCount)
+				.stages(true, false)
+				.build());
+		}
+
+		long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(config.timeoutMs());
+		ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
+			Thread t = new Thread(r, "remold-custom-migration");
+			t.setDaemon(true);
+			return t;
+		});
+
+		try {
+			Object sharedState = null;
+			if (prepareAction != null) {
+				final Callable<Object> prep = prepareAction;
+				Outcome<Object> prepOut = runSandboxed(worker, deadlineNanos, prep);
+				if (prepOut.status != null) {
+					return StageBOutcome.abort(MigrationReport.builder(className, prepOut.status)
+						.schemas(bind.fromSchema(), bind.toSchema())
+						.reason("Prepare action failed: " + prepOut.error)
+						.counts(totalScanned, windowSkipped, 0, 0, 1, 0)
+						.partialTaintedCount(partialTaintedCount)
+						.stages(true, false)
+						.addFailureSample("prepare: " + prepOut.error)
+						.build());
+				}
+				sharedState = prepOut.value;
+			}
+
+			if (!config.chunked()) {
+				return executeStrictModeStageB(
+					targetClass, bind, config, options, session,
+					markerOffset, plan.roundGenId, plan.priorCompletedGenIds,
+					readAccessors, writeAccessors, migrationFn, sharedState,
+					preExisting, totalScanned, windowSkipped, partialTaintedCount, worker, deadlineNanos
+				);
+			} else {
+				return executeChunkedModeStageB(
+					targetClass, bind, config, options, session,
+					markerOffset, plan.roundGenId, plan.priorCompletedGenIds,
+					readAccessors, writeAccessors, migrationFn, sharedState,
+					preExisting, totalScanned, windowSkipped, partialTaintedCount, worker, deadlineNanos
+				);
+			}
+		} finally {
+			worker.shutdownNow();
+		}
+	}
+
+	/** Finalizes a migration AFTER Stage C redefine has succeeded (layout shift check, cache eviction, session cleanup). */
+	public static MigrationReport finalizeAfterStageCLanded(
+		Class<?> targetClass, PreparedPlan plan, StageBOutcome stageB, ExecutionOptions executionOptions
+	) {
+		ExecutionOptions options = executionOptions != null ? executionOptions : ExecutionOptions.defaults();
+		ACTIVE_SESSIONS.remove(targetClass);
+		evictReflectionCachesQuietly(targetClass);
+		boolean layoutShifted = detectLayoutShift(targetClass, plan.stageALayoutOffsets);
+
+		MigrationReport.Builder rb = MigrationReport.builder(plan.className, stageB.successStatus)
+			.schemas(plan.bind.fromSchema(), plan.bind.toSchema())
+			.reason(stageB.reason)
+			.counts(stageB.totalScanned, stageB.windowSkipped, stageB.migrated,
+				stageB.conflictSkipped, stageB.failed, stageB.retries)
+			.partialTaintedCount(stageB.partialTainted)
+			.stages(true, true)
+			.layoutShiftedAtStageC(layoutShifted);
+		for (String s : stageB.samples) rb.addFailureSample(s);
+		MigrationReport finalReport = rb.build();
+
+		Consumer<MigrationReport> hook = options.reportCommitHook();
+		if (hook != null) {
+			try {
+				hook.accept(finalReport);
+			} catch (Throwable t) {
+				MigrationReport.Builder errRb = MigrationReport.builder(plan.className, Status.ABORTED_REPORT_COMMIT)
+					.schemas(plan.bind.fromSchema(), plan.bind.toSchema())
+					.reason("Heap migration converged at Stage C, but report/ledger commit hook failed: " + t)
+					.counts(stageB.totalScanned, stageB.windowSkipped, stageB.migrated,
+						stageB.conflictSkipped, stageB.failed, stageB.retries)
+					.partialTaintedCount(stageB.partialTainted)
+					.stages(true, true)
+					.layoutShiftedAtStageC(layoutShifted)
+					.addFailureSample("reportCommit: " + t);
+				for (String s : stageB.samples) errRb.addFailureSample(s);
+				return errRb.build();
+			}
+		}
+		return finalReport;
+	}
+
+	/** Classifies a Stage C redefine failure, tripping the global breaker on InternalError or Dictionary poisoning. */
+	public static MigrationReport classifyStageCFailure(
+		Class<?> targetClass, PreparedPlan plan, StageBOutcome stageB, Throwable failure, ExecutionOptions executionOptions
+	) {
+		ExecutionOptions options = executionOptions != null ? executionOptions : ExecutionOptions.defaults();
+		if (failure instanceof InternalError) {
+			String msg = "Stage C redefine hit JVMTI_ERROR_INTERNAL / InternalError: " + failure;
+			HotSwapCircuitBreaker.trip(Status.FATAL_JVM_INTERNAL, msg);
+			MigrationReport.Builder rb = MigrationReport.builder(plan.className, Status.FATAL_JVM_INTERNAL)
+				.schemas(plan.bind.fromSchema(), plan.bind.toSchema())
+				.reason(msg + "; global hot-swap circuit breaker tripped, JVM restart required")
+				.counts(stageB.totalScanned, stageB.windowSkipped, stageB.migrated,
+					stageB.conflictSkipped, stageB.failed, stageB.retries)
+				.partialTaintedCount(stageB.partialTainted)
+				.stages(true, false);
+			for (String s : stageB.samples) rb.addFailureSample(s);
+			return rb.build();
+		}
+		if (options.enforceDictionaryProbe()) {
+			String poisoned = CrossLoaderConflictGate.detectDictionaryPoisoning(targetClass);
+			if (poisoned != null) {
+				HotSwapCircuitBreaker.trip(Status.FATAL_DICTIONARY_POISONED, poisoned);
+				MigrationReport.Builder rb = MigrationReport.builder(plan.className, Status.FATAL_DICTIONARY_POISONED)
+					.schemas(plan.bind.fromSchema(), plan.bind.toSchema())
+					.reason(poisoned + " (Stage C failure: " + failure
+						+ "); global hot-swap circuit breaker tripped, JVM restart required")
+					.counts(stageB.totalScanned, stageB.windowSkipped, stageB.migrated,
+						stageB.conflictSkipped, stageB.failed, stageB.retries)
+					.partialTaintedCount(stageB.partialTainted)
+					.stages(true, false);
+				for (String s : stageB.samples) rb.addFailureSample(s);
+				return rb.build();
+			}
+		}
+		MigrationReport.Builder rb = MigrationReport.builder(plan.className, Status.ABORTED_STAGE_C)
+			.schemas(plan.bind.fromSchema(), plan.bind.toSchema())
+			.reason("Stage C redefine failed (class remains at Stage A): " + failure)
+			.counts(stageB.totalScanned, stageB.windowSkipped, stageB.migrated,
+				stageB.conflictSkipped, stageB.failed, stageB.retries)
+			.partialTaintedCount(stageB.partialTainted)
+			.stages(true, false);
+		for (String s : stageB.samples) rb.addFailureSample(s);
+		return rb.build();
+	}
+
+	private static void evictReflectionCachesQuietly(Class<?> targetClass) {
+		try {
+			ReflectionCacheManager.evictAll(Collections.singleton(targetClass), true);
+		} catch (Throwable ignored) {
+			// Best-effort cache eviction; never fails a migration round.
+		}
+	}
+
 	/** Full execution entry with explicit {@link ExecutionOptions}. */
 	public static MigrationReport execute(
 		Class<?> targetClass,
@@ -295,375 +919,50 @@ public final class CustomMigrationEngine {
 		Objects.requireNonNull(newBytes, "newBytes");
 		Objects.requireNonNull(redefineOp, "redefineOp");
 
-		String className = targetClass.getName();
-		SafetyGate gate = safetyGate != null ? safetyGate : SafetyGate.defaultConservative();
-		InstanceCollector instCollector = collector != null ? collector : InstanceCollector.defaultNative();
 		ExecutionOptions options = executionOptions != null ? executionOptions : ExecutionOptions.defaults();
-
-		// ---- Global Hot-Swap Circuit Breaker Gate (CM-X28) ----
-		HotSwapCircuitBreaker.TripState tripped = HotSwapCircuitBreaker.state();
-		if (tripped != null) {
-			return MigrationReport.builder(className, Status.REJECTED_GLOBAL_CIRCUIT_OPEN)
-				.reason("Global hot-swap circuit breaker is open (cause=" + tripped.causeStatus()
-					+ ": " + tripped.reason() + "); JVM restart required")
-				.build();
-		}
-
-		// ---- Stage 0a: Dictionary integrity probe (trips global breaker if already poisoned) ----
-		if (options.enforceDictionaryProbe()) {
-			String poisoned = CrossLoaderConflictGate.detectDictionaryPoisoning(targetClass);
-			if (poisoned != null) {
-				HotSwapCircuitBreaker.trip(Status.FATAL_DICTIONARY_POISONED, poisoned);
-				return MigrationReport.builder(className, Status.FATAL_DICTIONARY_POISONED)
-					.reason(poisoned + "; global hot-swap circuit breaker tripped, JVM restart required")
-					.build();
-			}
-		}
-
-		// ---- Stage 0b: Pre-flight Cross-ClassLoader Duplicate-Name Gate (target + all loaded subclasses) ----
-		if (options.enforceCrossLoaderGate()) {
-			CrossLoaderConflictGate.Conflict conflict =
-				CrossLoaderConflictGate.findConflict(targetClass, redefineOp.allLoadedClasses());
-			if (conflict != null) {
-				return MigrationReport.builder(className, Status.REJECTED_CROSS_LOADER_CONFLICT)
-					.reason(conflict.describe())
-					.build();
-			}
-		}
-
-		// ---- Stage 0c: Safety gates & exact schema binding (zero side effects) ----
-		SchemaFingerprint.FieldDiff diff = SchemaFingerprint.diffDeclaredInstanceFields(oldBytes, newBytes);
-		GateVerdict verdict = gate.check(diff);
-		if (!verdict.allowed()) {
-			return MigrationReport.builder(className, Status.REJECTED_SAFETY_GATE)
-				.reason(verdict.reason())
-				.build();
-		}
-		if (!diff.removed().isEmpty() && !verdict.waivedNoReaders()) {
-			return MigrationReport.builder(className, Status.REJECTED_SAFETY_GATE)
-				.reason("Removed field(s) cannot be migrated without explicit WAIVE_NO_READERS verdict")
-				.build();
-		}
-
-		MigrationBinder.BindResult bind = MigrationBinder.resolve(
-			targetClass.getClassLoader(), className, oldBytes, newBytes, superResolver
-		);
-		if (bind.kind() != MigrationBinder.OutcomeKind.MATCHED) {
-			Status status = mapBindFailure(bind.kind());
-			return MigrationReport.builder(className, status)
-				.schemas(bind.fromSchema(), bind.toSchema())
-				.reason(bind.reason())
-				.build();
-		}
-
-		MigrationBinder.ResolvedMigration resolved = bind.binding();
-		MigrationConfig config = resolved.config();
-		String planFingerprint = computePlanFingerprint(resolved);
-
-		// ---- Stage 0d: Active Stage A recovery-plan validation (CM-X23 & CM-X24) ----
-		StageASession activeSession = ACTIVE_SESSIONS.get(targetClass);
-		Set<Integer> priorCompletedGenIds = Collections.emptySet();
-		if (activeSession != null) {
-			if (activeSession.toSchema.equals(bind.fromSchema()) && !activeSession.hadPartialCommits) {
-				// Forward transition starting explicitly FROM the live additive Stage A schema (V2 -> V3):
-				// prior G1 instances belong to the previous round and MUST be migrated for the new target fields.
-				ACTIVE_SESSIONS.remove(targetClass);
-				activeSession = null;
-			} else if (!activeSession.toSchema.equals(bind.toSchema())) {
-				// CM-X24: Switching target schema (e.g. V1->V2 aborted, then retrying V1->V3) after an aborted Stage A.
-				if (activeSession.hadPartialCommits || activeSession.hadWindowInstances) {
-					return MigrationReport.builder(className, Status.REJECTED_RECOVERY_PLAN_DRIFT)
-						.schemas(bind.fromSchema(), bind.toSchema())
-						.reason("Cannot switch target schema from " + activeSession.toSchema
-							+ " to " + bind.toSchema()
-							+ " after prior Stage A already committed partial instances or constructed V2 window instances")
-						.stages(true, false)
-						.build();
-				}
-				// Safe path: prior round wrote 0 instances and observed 0 V2 window instances -> allow fresh target!
-				ACTIVE_SESSIONS.remove(targetClass);
-				activeSession = null;
-			} else {
-				// Same target schema: check whether migration function changed after partial commits (CM-X23).
-				if (activeSession.hadPartialCommits
-					&& !activeSession.planFingerprint.equals(planFingerprint)
-					&& config.recoveryPolicy() == RecoveryPolicy.STRICT_SAME_PLAN) {
-					return MigrationReport.builder(className, Status.REJECTED_RECOVERY_PLAN_DRIFT)
-						.schemas(bind.fromSchema(), bind.toSchema())
-						.reason("Prior Stage A already committed partial instances under a different migration plan; "
-							+ "opt into RecoveryPolicy.RESUME_PARTIAL to skip already-completed instances and migrate remaining ones")
-						.stages(true, false)
-						.build();
-				}
-				priorCompletedGenIds = new HashSet<>(activeSession.completedGenIds);
-			}
-		}
-
-		// Pre-Stage-A in-flight <clinit> guard: withhold before Stage A (consistent with TwoPhaseCoordinator).
-		if (InitFix.isInitializationInFlight(targetClass)) {
-			return MigrationReport.builder(className, Status.ABORTED_INITIALIZING)
-				.schemas(bind.fromSchema(), bind.toSchema())
-				.reason("<clinit> is in flight on another thread before Stage A; withheld")
-				.stages(false, false)
-				.build();
-		}
-
-		StageAMigrationSkeleton.BuiltSkeleton builtSkeleton;
+		REDEFINE_SERIAL_LOCK.lock();
 		try {
-			builtSkeleton = StageAMigrationSkeleton.buildWithGen(oldBytes, newBytes);
-		} catch (Throwable t) {
-			return MigrationReport.builder(className, Status.ABORTED_STAGE_A)
-				.schemas(bind.fromSchema(), bind.toSchema())
-				.reason("Failed to synthesize Stage A skeleton: " + t)
-				.build();
-		}
-		final byte[] stageABytes = builtSkeleton.bytes();
-		final int roundGenId = builtSkeleton.roundGenId();
-		final String markerFieldName = builtSkeleton.markerFieldName();
-
-		// ---- Stage A: Install old U new schema + per-class marker + V2 constructors ----
-		try {
-			redefineOp.redefine(targetClass, stageABytes);
-		} catch (InternalError ie) {
-			String msg = "Stage A redefine hit JVMTI_ERROR_INTERNAL / InternalError: " + ie;
-			HotSwapCircuitBreaker.trip(Status.FATAL_JVM_INTERNAL, msg);
-			return MigrationReport.builder(className, Status.FATAL_JVM_INTERNAL)
-				.schemas(bind.fromSchema(), bind.toSchema())
-				.reason(msg + "; global hot-swap circuit breaker tripped, JVM restart required")
-				.stages(false, false)
-				.build();
-		} catch (Throwable t) {
-			if (options.enforceDictionaryProbe()) {
-				String poisoned = CrossLoaderConflictGate.detectDictionaryPoisoning(targetClass);
-				if (poisoned != null) {
-					HotSwapCircuitBreaker.trip(Status.FATAL_DICTIONARY_POISONED, poisoned);
-					return MigrationReport.builder(className, Status.FATAL_DICTIONARY_POISONED)
-						.schemas(bind.fromSchema(), bind.toSchema())
-						.reason(poisoned + " (Stage A failure: " + t + "); global hot-swap circuit breaker tripped, JVM restart required")
-						.stages(false, false)
-						.build();
-				}
+			PrepareOutcome prepared = preparePlan(
+				targetClass, oldBytes, newBytes, superResolver, safetyGate,
+				redefineOp.allLoadedClasses(), options
+			);
+			if (!prepared.isReady()) {
+				return prepared.earlyReport();
 			}
-			return MigrationReport.builder(className, Status.ABORTED_STAGE_A)
-				.schemas(bind.fromSchema(), bind.toSchema())
-				.reason("Stage A redefine failed: " + t)
-				.stages(false, false)
-				.build();
-		}
+			PreparedPlan plan = prepared.plan();
 
-		// Register or update active Stage A session immediately after Stage A lands.
-		StageASession session = activeSession != null
-			? activeSession
-			: new StageASession(bind.fromSchema(), bind.toSchema(), planFingerprint);
-		ACTIVE_SESSIONS.put(targetClass, session);
-
-		if (afterStageAHook != null) {
-			afterStageAHook.run();
-		}
-
-		// ---- Stage B: Secondary <clinit> in-flight check + Uninitialized guard (Invariant 1) ----
-		if (InitFix.isInitializationInFlight(targetClass)) {
-			return MigrationReport.builder(className, Status.ABORTED_INITIALIZING)
-				.schemas(bind.fromSchema(), bind.toSchema())
-				.reason("<clinit> is in flight on another thread after Stage A; Stage C withheld")
-				.stages(true, false)
-				.build();
-		}
-		if (!InitFix.isInitialized(targetClass)) {
-			return finishStageC(targetClass, newBytes, redefineOp, bind, options, Collections.emptyMap(),
-				Status.SKIPPED_UNINITIALIZED, "Class never initialized (Invariant 1)",
-				0, 0, 0, 0, 0, 0, 0, Collections.emptyList());
-		}
-
-		// Resolve field offsets on Stage A live class (old U new fields + per-class marker all coexist).
-		Map<String, ResolvedField> readAccessors;
-		Map<String, ResolvedField> writeAccessors;
-		Map<String, Long> stageALayoutOffsets;
-		long markerOffset;
-		try {
-			Field markerField = targetClass.getDeclaredField(markerFieldName);
-			markerOffset = UNSAFE.objectFieldOffset(markerField);
-			readAccessors = resolveFieldOffsets(targetClass, resolved.readFields());
-			writeAccessors = resolveFieldOffsets(targetClass, resolved.writeFields());
-			stageALayoutOffsets = snapshotDeclaredV2FieldOffsets(targetClass, diff);
-		} catch (Throwable t) {
-			return MigrationReport.builder(className, Status.ABORTED_VALIDATION)
-				.schemas(bind.fromSchema(), bind.toSchema())
-				.reason("Failed to resolve Stage A field offsets: " + t)
-				.stages(true, false)
-				.build();
-		}
-
-		// Enumerate live instances via linear JVMTI heap scan (never FollowReferences).
-		Object[] allInstances = instCollector.collect(targetClass);
-		int totalScanned = allInstances == null ? 0 : allInstances.length;
-		if (totalScanned == 0) {
-			return finishStageC(targetClass, newBytes, redefineOp, bind, options, stageALayoutOffsets,
-				Status.SKIPPED_NO_INSTANCES, "", 0, 0, 0, 0, 0, 0, 0, Collections.emptyList());
-		}
-
-		// Partition instances by 3-state per-class generation marker:
-		//   +roundGenId                        -> this round's V2 window instance (skip)
-		//   +G (G in priorCompletedGenIds)     -> already completed in a prior round on this Stage A (skip; no double-run)
-		//   < 0 (-G)                           -> interrupted mid-commit in a prior round (partial-taint!)
-		//   0 (or unknown non-completed gen)   -> pre-existing unmigrated instance
-		List<Object> preExisting = new ArrayList<>(totalScanned);
-		List<Object> partialTainted = new ArrayList<>();
-		int windowSkipped = 0;
-		for (Object obj : allInstances) {
-			if (obj == null) continue;
-			int gen = UNSAFE.getIntVolatile(obj, markerOffset);
-			if (gen == roundGenId) {
-				windowSkipped++;
-				session.hadWindowInstances = true;
-				session.completedGenIds.add(roundGenId);
-			} else if (gen > 0 && priorCompletedGenIds.contains(gen)) {
-				windowSkipped++;
-			} else if (gen < 0) {
-				partialTainted.add(obj);
-			} else {
-				preExisting.add(obj);
+			// ---- Stage A: Install old U new schema + per-class marker + V2 constructors ----
+			try {
+				redefineOp.redefine(targetClass, plan.stageABytes);
+			} catch (Throwable t) {
+				return classifyStageAFailure(targetClass, plan, t, options);
 			}
-		}
+			onStageALanded(targetClass, plan);
 
-		// Non-idempotent migrations fail closed immediately if any instance was left IN_PROGRESS (< 0) by a prior crash.
-		if (!partialTainted.isEmpty() && !config.idempotent()) {
-			session.hadPartialCommits = true;
-			session.completedGenIds.add(roundGenId);
-			return MigrationReport.builder(className, Status.ABORTED_PARTIAL_TAINT)
-				.schemas(bind.fromSchema(), bind.toSchema())
-				.reason("Detected " + partialTainted.size()
-					+ " instance(s) in IN_PROGRESS/partial-write state (migGen < 0) from an interrupted prior commit; "
-					+ "non-idempotent migration refused to re-execute")
-				.counts(totalScanned, windowSkipped, 0, 0, partialTainted.size(), 0)
-				.partialTaintedCount(partialTainted.size())
-				.stages(true, false)
-				.build();
-		}
-
-		// Idempotent recovery: append partial-tainted instances so zero-guarded CAS completes any missing fields
-		// without overwriting already-written non-zero values.
-		int partialTaintedCount = partialTainted.size();
-		preExisting.addAll(partialTainted);
-
-		if (preExisting.isEmpty()) {
-			return finishStageC(targetClass, newBytes, redefineOp, bind, options, stageALayoutOffsets,
-				Status.SKIPPED_NO_INSTANCES, "Only Stage-A window or previously completed instances present",
-				totalScanned, windowSkipped, 0, 0, 0, 0, partialTaintedCount, Collections.emptyList());
-		}
-
-		// Resource budget hard gates.
-		if (preExisting.size() > config.maxInstances()) {
-			return MigrationReport.builder(className, Status.REJECTED_BUDGET)
-				.schemas(bind.fromSchema(), bind.toSchema())
-				.reason("Instance count " + preExisting.size() + " exceeds maxInstances=" + config.maxInstances())
-				.counts(totalScanned, windowSkipped, 0, 0, 0, 0)
-				.partialTaintedCount(partialTaintedCount)
-				.stages(true, false)
-				.build();
-		}
-		if (!config.chunked() && preExisting.size() > config.precomputeLimit()) {
-			return MigrationReport.builder(className, Status.REJECTED_BUDGET)
-				.schemas(bind.fromSchema(), bind.toSchema())
-				.reason("Instance count " + preExisting.size()
-					+ " exceeds strict precomputeLimit=" + config.precomputeLimit()
-					+ " (enable chunked=true to opt into streaming mode)")
-				.counts(totalScanned, windowSkipped, 0, 0, 0, 0)
-				.partialTaintedCount(partialTaintedCount)
-				.stages(true, false)
-				.build();
-		}
-		long estimatedBytes = preExisting.size() * (64L + readAccessors.size() * 32L);
-		if (!config.chunked() && estimatedBytes > config.maxSnapshotBytes()) {
-			return MigrationReport.builder(className, Status.REJECTED_BUDGET)
-				.schemas(bind.fromSchema(), bind.toSchema())
-				.reason("Estimated snapshot bytes " + estimatedBytes
-					+ " exceed maxSnapshotBytes=" + config.maxSnapshotBytes())
-				.counts(totalScanned, windowSkipped, 0, 0, 0, 0)
-				.partialTaintedCount(partialTaintedCount)
-				.stages(true, false)
-				.build();
-		}
-
-		// Link inline or programmatic migration function & optional once-per-round prepare action.
-		MigrationFunction migrationFn;
-		Callable<Object> prepareAction = config.prepareAction();
-		try {
-			if (resolved.isInline()) {
-				migrationFn = bindInlineFunction(targetClass, resolved.inlineMethodName());
-				if (resolved.inlinePrepareMethodName() != null) {
-					prepareAction = bindInlinePrepare(targetClass, resolved.inlinePrepareMethodName());
-				}
-			} else {
-				migrationFn = resolved.programmaticFunction();
-			}
-		} catch (LinkageError le) {
-			return MigrationReport.builder(className, Status.ABORTED_LINKAGE)
-				.schemas(bind.fromSchema(), bind.toSchema())
-				.reason("LinkageError binding migration method: " + le)
-				.counts(totalScanned, windowSkipped, 0, 0, 0, 0)
-				.partialTaintedCount(partialTaintedCount)
-				.stages(true, false)
-				.build();
-		} catch (Throwable t) {
-			return MigrationReport.builder(className, Status.ABORTED_VALIDATION)
-				.schemas(bind.fromSchema(), bind.toSchema())
-				.reason("Cannot bind migration method: " + t)
-				.counts(totalScanned, windowSkipped, 0, 0, 0, 0)
-				.partialTaintedCount(partialTaintedCount)
-				.stages(true, false)
-				.build();
-		}
-
-		long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(config.timeoutMs());
-		ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
-			Thread t = new Thread(r, "remold-custom-migration");
-			t.setDaemon(true);
-			return t;
-		});
-
-		try {
-			Object sharedState = null;
-			if (prepareAction != null) {
-				final Callable<Object> prep = prepareAction;
-				Outcome<Object> prepOut = runSandboxed(worker, deadlineNanos, prep);
-				if (prepOut.status != null) {
-					return MigrationReport.builder(className, prepOut.status)
-						.schemas(bind.fromSchema(), bind.toSchema())
-						.reason("Prepare action failed: " + prepOut.error)
-						.counts(totalScanned, windowSkipped, 0, 0, 1, 0)
-						.partialTaintedCount(partialTaintedCount)
-						.stages(true, false)
-						.addFailureSample("prepare: " + prepOut.error)
-						.build();
-				}
-				sharedState = prepOut.value;
+			if (afterStageAHook != null) {
+				afterStageAHook.run();
 			}
 
-			if (!config.chunked()) {
-				return executeStrictMode(
-					targetClass, newBytes, redefineOp, bind, config, options, session,
-					markerOffset, roundGenId, priorCompletedGenIds, stageALayoutOffsets,
-					readAccessors, writeAccessors, migrationFn, sharedState,
-					preExisting, totalScanned, windowSkipped, partialTaintedCount, worker, deadlineNanos
-				);
-			} else {
-				return executeChunkedMode(
-					targetClass, newBytes, redefineOp, bind, config, options, session,
-					markerOffset, roundGenId, priorCompletedGenIds, stageALayoutOffsets,
-					readAccessors, writeAccessors, migrationFn, sharedState,
-					preExisting, totalScanned, windowSkipped, partialTaintedCount, worker, deadlineNanos
-				);
+			// ---- Stage B ----
+			StageBOutcome stageB = executePreparedStageB(targetClass, plan, collector, options);
+			if (!stageB.proceedToStageC()) {
+				return stageB.abortReport();
 			}
+
+			// ---- Stage C ----
+			try {
+				redefineOp.redefine(targetClass, newBytes);
+			} catch (Throwable t) {
+				return classifyStageCFailure(targetClass, plan, stageB, t, options);
+			}
+			return finalizeAfterStageCLanded(targetClass, plan, stageB, options);
 		} finally {
-			worker.shutdownNow();
+			REDEFINE_SERIAL_LOCK.unlock();
 		}
 	}
 
-	private static MigrationReport executeStrictMode(
+	private static StageBOutcome executeStrictModeStageB(
 		Class<?> targetClass,
-		byte[] newBytes,
-		RedefineOp redefineOp,
 		MigrationBinder.BindResult bind,
 		MigrationConfig config,
 		ExecutionOptions options,
@@ -671,7 +970,6 @@ public final class CustomMigrationEngine {
 		long markerOffset,
 		int roundGenId,
 		Set<Integer> priorCompletedGenIds,
-		Map<String, Long> stageALayoutOffsets,
 		Map<String, ResolvedField> readAccessors,
 		Map<String, ResolvedField> writeAccessors,
 		MigrationFunction migrationFn,
@@ -700,26 +998,26 @@ public final class CustomMigrationEngine {
 			);
 			Outcome<MigrationResult> out = runSandboxed(worker, deadlineNanos, () -> migrationFn.migrate(snap, ctx));
 			if (out.status != null) {
-				return MigrationReport.builder(className, out.status)
+				return StageBOutcome.abort(MigrationReport.builder(className, out.status)
 					.schemas(bind.fromSchema(), bind.toSchema())
 					.reason("Instance #" + idx + " failed before commit (0 instances written): " + out.error)
 					.counts(totalScanned, windowSkipped, 0, 0, 1, 0)
 					.partialTaintedCount(partialTaintedCount)
 					.stages(true, false)
 					.addFailureSample("instance#" + idx + ": " + out.error)
-					.build();
+					.build());
 			}
 			MigrationResult res = out.value;
 			String valError = validateResult(res, writeAccessors);
 			if (valError != null) {
-				return MigrationReport.builder(className, Status.ABORTED_VALIDATION)
+				return StageBOutcome.abort(MigrationReport.builder(className, Status.ABORTED_VALIDATION)
 					.schemas(bind.fromSchema(), bind.toSchema())
 					.reason("V1 validation failed on instance #" + idx + " (0 instances written): " + valError)
 					.counts(totalScanned, windowSkipped, 0, 0, 1, 0)
 					.partialTaintedCount(partialTaintedCount)
 					.stages(true, false)
 					.addFailureSample("instance#" + idx + ": " + valError)
-					.build();
+					.build());
 			}
 			results.add(res);
 		}
@@ -747,14 +1045,14 @@ public final class CustomMigrationEngine {
 				session.completedGenIds.add(roundGenId);
 			}
 			if (co.abortStatus != null) {
-				return MigrationReport.builder(className, co.abortStatus)
+				return StageBOutcome.abort(MigrationReport.builder(className, co.abortStatus)
 					.schemas(bind.fromSchema(), bind.toSchema())
 					.reason("Aborted during commit on instance #" + i + ": " + co.error)
 					.counts(totalScanned, windowSkipped + extraSkipped, migrated, conflictSkipped, 1, retries)
 					.partialTaintedCount(partialTaintedCount + (co.leftInProgress ? 1 : 0))
 					.stages(true, false)
 					.addFailureSample("instance#" + i + ": " + co.error)
-					.build();
+					.build());
 			}
 			if (co.alreadyCompletedSkipped) {
 				extraSkipped++;
@@ -776,20 +1074,18 @@ public final class CustomMigrationEngine {
 				.partialTaintedCount(partialTaintedCount)
 				.stages(true, false);
 			for (String s : samples) rb.addFailureSample(s);
-			return rb.build();
+			return StageBOutcome.abort(rb.build());
 		}
 
 		Status finalStatus = conflictSkipped > 0 ? Status.PARTIAL_COMMIT : Status.APPLIED;
-		return finishStageC(targetClass, newBytes, redefineOp, bind, options, stageALayoutOffsets, finalStatus,
+		return StageBOutcome.proceed(finalStatus,
 			conflictSkipped > 0 ? "Committed with " + conflictSkipped + " conflict-skipped instance(s)" : "",
 			totalScanned, windowSkipped + extraSkipped, migrated, conflictSkipped, 0, retries,
 			partialTaintedCount, samples);
 	}
 
-	private static MigrationReport executeChunkedMode(
+	private static StageBOutcome executeChunkedModeStageB(
 		Class<?> targetClass,
-		byte[] newBytes,
-		RedefineOp redefineOp,
 		MigrationBinder.BindResult bind,
 		MigrationConfig config,
 		ExecutionOptions options,
@@ -797,7 +1093,6 @@ public final class CustomMigrationEngine {
 		long markerOffset,
 		int roundGenId,
 		Set<Integer> priorCompletedGenIds,
-		Map<String, Long> stageALayoutOffsets,
 		Map<String, ResolvedField> readAccessors,
 		Map<String, ResolvedField> writeAccessors,
 		MigrationFunction migrationFn,
@@ -833,21 +1128,22 @@ public final class CustomMigrationEngine {
 				);
 				Outcome<MigrationResult> out = runSandboxed(worker, deadlineNanos, () -> migrationFn.migrate(snap, ctx));
 				if (out.status == Status.ABORTED_LINKAGE || out.status == Status.ABORTED_TIMEOUT) {
-					return MigrationReport.builder(className, out.status)
+					return StageBOutcome.abort(MigrationReport.builder(className, out.status)
 						.schemas(bind.fromSchema(), bind.toSchema())
 						.reason("Chunked migration aborted on instance #" + idx + ": " + out.error)
 						.counts(totalScanned, windowSkipped + extraSkipped, migrated, conflictSkipped, failed + 1, retries)
 						.partialTaintedCount(leftTainted)
 						.stages(true, false)
 						.addFailureSample("instance#" + idx + ": " + out.error)
-						.build();
+						.build());
 				}
 				if (out.status != null) {
 					failed++;
 					if (samples.size() < 8) samples.add("instance#" + idx + ": " + out.error);
 					if (failed >= maxFailures) {
-						return buildFailureQuotaAbort(className, bind, totalScanned, windowSkipped + extraSkipped,
-							migrated, conflictSkipped, failed, retries, leftTainted, maxFailures, samples);
+						return StageBOutcome.abort(buildFailureQuotaAbort(className, bind, totalScanned,
+							windowSkipped + extraSkipped, migrated, conflictSkipped, failed, retries,
+							leftTainted, maxFailures, samples));
 					}
 					continue;
 				}
@@ -856,8 +1152,9 @@ public final class CustomMigrationEngine {
 					failed++;
 					if (samples.size() < 8) samples.add("instance#" + idx + ": " + valError);
 					if (failed >= maxFailures) {
-						return buildFailureQuotaAbort(className, bind, totalScanned, windowSkipped + extraSkipped,
-							migrated, conflictSkipped, failed, retries, leftTainted, maxFailures, samples);
+						return StageBOutcome.abort(buildFailureQuotaAbort(className, bind, totalScanned,
+							windowSkipped + extraSkipped, migrated, conflictSkipped, failed, retries,
+							leftTainted, maxFailures, samples));
 					}
 					continue;
 				}
@@ -876,21 +1173,22 @@ public final class CustomMigrationEngine {
 					leftTainted++;
 				}
 				if (co.abortStatus == Status.ABORTED_LINKAGE || co.abortStatus == Status.ABORTED_TIMEOUT) {
-					return MigrationReport.builder(className, co.abortStatus)
+					return StageBOutcome.abort(MigrationReport.builder(className, co.abortStatus)
 						.schemas(bind.fromSchema(), bind.toSchema())
 						.reason("Chunked migration commit aborted on instance #" + idx + ": " + co.error)
 						.counts(totalScanned, windowSkipped + extraSkipped, migrated, conflictSkipped, failed + 1, retries)
 						.partialTaintedCount(leftTainted)
 						.stages(true, false)
 						.addFailureSample("instance#" + idx + ": " + co.error)
-						.build();
+						.build());
 				}
 				if (co.abortStatus != null) {
 					failed++;
 					if (samples.size() < 8) samples.add("instance#" + idx + ": " + co.error);
 					if (failed >= maxFailures) {
-						return buildFailureQuotaAbort(className, bind, totalScanned, windowSkipped + extraSkipped,
-							migrated, conflictSkipped, failed, retries, leftTainted, maxFailures, samples);
+						return StageBOutcome.abort(buildFailureQuotaAbort(className, bind, totalScanned,
+							windowSkipped + extraSkipped, migrated, conflictSkipped, failed, retries,
+							leftTainted, maxFailures, samples));
 					}
 				} else if (co.alreadyCompletedSkipped) {
 					extraSkipped++;
@@ -908,7 +1206,7 @@ public final class CustomMigrationEngine {
 			? "Chunked partial commit (migrated=" + migrated + ", failed=" + failed
 				+ ", conflictSkipped=" + conflictSkipped + ")"
 			: "";
-		return finishStageC(targetClass, newBytes, redefineOp, bind, options, stageALayoutOffsets, finalStatus, reason,
+		return StageBOutcome.proceed(finalStatus, reason,
 			totalScanned, windowSkipped + extraSkipped, migrated, conflictSkipped, failed, retries,
 			leftTainted, samples);
 	}
@@ -926,99 +1224,6 @@ public final class CustomMigrationEngine {
 			.stages(true, false);
 		for (String s : samples) rb.addFailureSample(s);
 		return rb.build();
-	}
-
-	private static MigrationReport finishStageC(
-		Class<?> targetClass,
-		byte[] newBytes,
-		RedefineOp redefineOp,
-		MigrationBinder.BindResult bind,
-		ExecutionOptions options,
-		Map<String, Long> stageALayoutOffsets,
-		Status successStatus,
-		String reason,
-		int totalScanned,
-		int windowSkipped,
-		int migrated,
-		int conflictSkipped,
-		int failed,
-		int retries,
-		int partialTainted,
-		List<String> samples
-	) {
-		String className = targetClass.getName();
-		try {
-			redefineOp.redefine(targetClass, newBytes);
-		} catch (InternalError ie) {
-			String msg = "Stage C redefine hit JVMTI_ERROR_INTERNAL / InternalError: " + ie;
-			HotSwapCircuitBreaker.trip(Status.FATAL_JVM_INTERNAL, msg);
-			MigrationReport.Builder rb = MigrationReport.builder(className, Status.FATAL_JVM_INTERNAL)
-				.schemas(bind.fromSchema(), bind.toSchema())
-				.reason(msg + "; global hot-swap circuit breaker tripped, JVM restart required")
-				.counts(totalScanned, windowSkipped, migrated, conflictSkipped, failed, retries)
-				.partialTaintedCount(partialTainted)
-				.stages(true, false);
-			for (String s : samples) rb.addFailureSample(s);
-			return rb.build();
-		} catch (Throwable t) {
-			if (options.enforceDictionaryProbe()) {
-				String poisoned = CrossLoaderConflictGate.detectDictionaryPoisoning(targetClass);
-				if (poisoned != null) {
-					HotSwapCircuitBreaker.trip(Status.FATAL_DICTIONARY_POISONED, poisoned);
-					MigrationReport.Builder rb = MigrationReport.builder(className, Status.FATAL_DICTIONARY_POISONED)
-						.schemas(bind.fromSchema(), bind.toSchema())
-						.reason(poisoned + " (Stage C failure: " + t + "); global hot-swap circuit breaker tripped, JVM restart required")
-						.counts(totalScanned, windowSkipped, migrated, conflictSkipped, failed, retries)
-						.partialTaintedCount(partialTainted)
-						.stages(true, false);
-					for (String s : samples) rb.addFailureSample(s);
-					return rb.build();
-				}
-			}
-			MigrationReport.Builder rb = MigrationReport.builder(className, Status.ABORTED_STAGE_C)
-				.schemas(bind.fromSchema(), bind.toSchema())
-				.reason("Stage C redefine failed (class remains at Stage A): " + t)
-				.counts(totalScanned, windowSkipped, migrated, conflictSkipped, failed, retries)
-				.partialTaintedCount(partialTainted)
-				.stages(true, false);
-			for (String s : samples) rb.addFailureSample(s);
-			return rb.build();
-		}
-
-		// Stage C landed cleanly -> retire active Stage A recovery session & detect Stage A -> Stage C layout shift.
-		ACTIVE_SESSIONS.remove(targetClass);
-		boolean layoutShifted = detectLayoutShift(targetClass, stageALayoutOffsets);
-
-		MigrationReport.Builder rb = MigrationReport.builder(className, successStatus)
-			.schemas(bind.fromSchema(), bind.toSchema())
-			.reason(reason)
-			.counts(totalScanned, windowSkipped, migrated, conflictSkipped, failed, retries)
-			.partialTaintedCount(partialTainted)
-			.stages(true, true)
-			.layoutShiftedAtStageC(layoutShifted);
-		for (String s : samples) rb.addFailureSample(s);
-		MigrationReport finalReport = rb.build();
-
-		// Optional report/ledger commit hook (CM-X32): if it fails AFTER Stage C already converged the heap,
-		// surface ABORTED_REPORT_COMMIT with the exact real migratedCount and stage flags (never lie).
-		Consumer<MigrationReport> hook = options.reportCommitHook();
-		if (hook != null) {
-			try {
-				hook.accept(finalReport);
-			} catch (Throwable t) {
-				MigrationReport.Builder errRb = MigrationReport.builder(className, Status.ABORTED_REPORT_COMMIT)
-					.schemas(bind.fromSchema(), bind.toSchema())
-					.reason("Heap migration converged at Stage C, but report/ledger commit hook failed: " + t)
-					.counts(totalScanned, windowSkipped, migrated, conflictSkipped, failed, retries)
-					.partialTaintedCount(partialTainted)
-					.stages(true, true)
-					.layoutShiftedAtStageC(layoutShifted)
-					.addFailureSample("reportCommit: " + t);
-				for (String s : samples) errRb.addFailureSample(s);
-				return errRb.build();
-			}
-		}
-		return finalReport;
 	}
 
 	// ---- Optimistic source re-verification & 3-state per-instance commit ----

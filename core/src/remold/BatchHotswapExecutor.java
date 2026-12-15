@@ -134,6 +134,11 @@ final class BatchHotswapExecutor {
 	 * 处理文件变化的核心逻辑（批次主体；看门狗由 {@link RemoldAgent#processChanges} 负责登记/注销）。
 	 */
 	static void processChangesBatch(Set<Path> changedFiles, Class<?>[] classes) {
+		// Global hot-swap circuit breaker (CM-X28): refuse entire batch if JVM state is fatally compromised.
+		if (CustomMigrationCoordinator.isCircuitBreakerOpen()) {
+			error("[HOTSWAP] Global hot-swap circuit breaker is open; batch refused. RESTART required.");
+			return;
+		}
 		// 旁路字节表按批清空：必须在对齐/注入**之前**，否则本轮注入的类会在注入后被抹掉（探针实测 A1）。
 		InitFix.clearExtraBatchBytes();
 		final long batchStartNanos = System.nanoTime();
@@ -952,6 +957,29 @@ final class BatchHotswapExecutor {
 						if (diff.structureChanged()) {
 							log("[DCEVM] Structure change detected, proceeding with enhanced redefinition.");
 						}
+						// Custom Migration Stage 0 preparation (after LayoutGate / RemovedMemberReaders, before InitFix.transform).
+						// Classes with removed fields reaching this point have already passed applyRedefineLayoutGate (WAIVE_NO_READERS/WAIVE).
+						CustomMigrationCoordinator.PrepareVerdict customVerdict = CustomMigrationCoordinator.prepare(
+							targetClass, oldBytecode, newBytecode,
+							CustomMigrationCoordinator.superResolver(newBatchBytes),
+							true,
+							classes
+						);
+						if (customVerdict.kind() == CustomMigrationCoordinator.PrepareKind.REJECTED) {
+							AlignmentTransaction tx = transactions.get(className);
+							if (tx != null) {
+								tx.rollback(true);
+								transactions.remove(className);
+							}
+							String statusTag = customVerdict.report() != null
+								? customVerdict.report().status().name() : "CUSTOM-MIGRATION-REJECTED";
+							String reason = customVerdict.report() != null
+								? customVerdict.report().reason() : "custom migration pre-flight rejected";
+							skips.add(className, RoundSkips.verdict(statusTag, reason,
+								customVerdict.report() != null && customVerdict.report().requiresJvmRestart()
+									? "restart required" : "fix migration binding and retry"));
+							continue;
+						}
 						long initFixT0 = System.nanoTime();
 						if (!fullNodesLoaded && InitFix.needsMethodBodies(targetClass, diff)) {
 							ClassDiffUtil.ensureFullClassNodes(diff, oldBytecode, newBytecode);
@@ -1076,7 +1104,8 @@ final class BatchHotswapExecutor {
 		pruneSkippedDefinitions(definitions, skips);
 		if (TWO_PHASE) {
 			for (ClassDefinition definition : definitions) {
-				if (InitFix.requiresTwoPhase(definition.getDefinitionClass())) {
+				Class<?> cls = definition.getDefinitionClass();
+				if (CustomMigrationCoordinator.hasPending(cls) || InitFix.requiresTwoPhase(cls)) {
 					needsTwoPhase = true;
 					break;
 				}
@@ -2423,6 +2452,7 @@ final class BatchHotswapExecutor {
 			pruneRetryCandidates(retryCandidates, hostName);
 			// 只丢暂存补丁：这个类根本没进 redefine，记成"redefine failed"债务是误导。
 			InitFix.discardPending(host);
+			CustomMigrationCoordinator.discardPending(host);
 		}
 		if (kept.size() == definitions.size()) return;
 
@@ -2459,6 +2489,7 @@ final class BatchHotswapExecutor {
 				droppedHosts.add(hostName);
 				pruneRetryCandidates(retryCandidates, hostName);
 				InitFix.discardPending(host);
+				CustomMigrationCoordinator.discardPending(host);
 				continue;
 			}
 			survivors.add(def);

@@ -143,7 +143,10 @@ final class TwoPhaseCoordinator {
 					"<clinit> in flight; class withheld before stage A", "restart required"));
 				// 从未执行过 redefine：只丢暂存补丁，不记"redefine failed"台账（discardPending 的语义）。
 				Class<?> c = loadedClassesMap.get(name);
-				if (c != null) InitFix.discardPending(c);
+				if (c != null) {
+					InitFix.discardPending(c);
+					CustomMigrationCoordinator.discardPending(c);
+				}
 			}
 			List<AlignmentTransaction> kept = new ArrayList<>(transactions.size());
 			for (AlignmentTransaction tx : transactions) {
@@ -162,7 +165,9 @@ final class TwoPhaseCoordinator {
 			byte[]   target = def.getDefinitionClassFile();
 			byte[]   old    = oldEffectiveBytes.get(name);
 			byte[]   skeleton;
-			if (old == null) {
+			if (CustomMigrationCoordinator.hasPending(clazz)) {
+				skeleton = CustomMigrationCoordinator.stageABytes(clazz);
+			} else if (old == null) {
 				// 没有可信旧字节就合成不出「旧方法体」；该类退化为直接提交目标字节（带告警）。
 				warn("[HOTSWAP-2P] No old bytecode for " + name
 				     + "; stage A falls back to the target bytes for this class.");
@@ -200,10 +205,21 @@ final class TwoPhaseCoordinator {
 		if (stageAOk.isEmpty()) {
 			// stage A 一个类都没生效：preRegister 已经登记过本轮的对齐字节，必须整轮回滚。
 			// 不撤的话这些"从未加载过的字节"会留在 pending 里，成为下一次首次加载的基线。
+			for (ClassDefinition def : stageADefinitions) {
+				CustomMigrationCoordinator.discardPending(def.getDefinitionClass());
+			}
 			for (AlignmentTransaction tx : transactions) tx.rollback(true);
 			warn("[HOTSWAP-2P] Stage A did not apply any class; the two-phase transaction is abandoned.");
 			skips.report();
 			return new RedefineOutcome(Set.of(), Set.of());
+		}
+		for (ClassDefinition def : stageADefinitions) {
+			Class<?> clazz = def.getDefinitionClass();
+			if (stageAOk.contains(clazz.getName())) {
+				CustomMigrationCoordinator.onStageALanded(clazz);
+			} else {
+				CustomMigrationCoordinator.discardPending(clazz);
+			}
 		}
 		if (HeapFieldWatch.enabled()) {
 			HeapFieldWatch.snapshot("after-stage-a", batchWatchLabel(stageADefinitions));
@@ -253,6 +269,7 @@ final class TwoPhaseCoordinator {
 		// 阶段 B 失败的类：阶段 C 仍会提交新方法体，于是"新代码 + 旧数据"。这批类既不能算干净成功，
 		// 也不能只留一条 per-class error —— 收集起来在事务摘要里点名（见 stageBFailureSummary）。
 		Set<String> stageBFailed = new LinkedHashSet<>();
+		Set<String> customMigrationAborted = new LinkedHashSet<>();
 		try {
 			for (Class<?> clazz : InitFix.orderBatchHosts(patchTargets)) {
 				try {
@@ -261,6 +278,9 @@ final class TwoPhaseCoordinator {
 					// afterRedefine 自己已兜住 LinkageError 等致命异常并记账；这里只防御它自身抛错。
 					handleStageBFailure(clazz, t, stageBFailed);
 				}
+				if (CustomMigrationCoordinator.hasPending(clazz) && !CustomMigrationCoordinator.executeStageB(clazz)) {
+					customMigrationAborted.add(clazz.getName());
+				}
 			}
 		} finally {
 			InitFix.endBatchInstanceCollection();
@@ -268,6 +288,14 @@ final class TwoPhaseCoordinator {
 			// processChangesBatch still runs InitFix.orderBatchHosts over every redefined class, and clearing
 			// the view here would silently drop cross-class ordering for any class that still holds a pending
 			// patch (mixed two-phase / single-phase batches).
+		}
+		if (!customMigrationAborted.isEmpty()) {
+			for (String abortedName : customMigrationAborted) {
+				skips.add(abortedName, RoundSkips.verdict("CUSTOM-MIGRATION-ABORTED",
+					"Custom Migration Stage B aborted; Stage C withheld", "retry or fix migration"));
+			}
+			stageAAbandoned.addAll(customMigrationAborted);
+			stageAOk.removeAll(customMigrationAborted);
 		}
 		long patchMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - patchStart);
 		BATCH_STAGE_B_MILLIS.addAndGet(patchMs);
@@ -290,6 +318,15 @@ final class TwoPhaseCoordinator {
 		RedefineOperation stageCOp = STAGE_C_OPERATION;
 		RedefineOutcome stageCOutcome = applyRedefinitions(stageCDefinitions, changedNames, activeTransactions, skips,
 		                                                   stageCOp);
+		for (ClassDefinition def : stageCDefinitions) {
+			Class<?> clazz = def.getDefinitionClass();
+			if (stageCOutcome.successful().contains(clazz.getName())) {
+				CustomMigrationCoordinator.onStageCLanded(clazz);
+			} else if (CustomMigrationCoordinator.hasPending(clazz)) {
+				CustomMigrationCoordinator.onStageCFailed(clazz,
+					new IllegalStateException("Stage C redefine did not apply for " + clazz.getName()));
+			}
+		}
 		if (PERF_LOG) {
 			BATCH_STAGE_C_MILLIS.addAndGet(BATCH_REDEFINE_MILLIS.get() - redefBeforeC);
 		}

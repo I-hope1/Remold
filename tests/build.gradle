@@ -1876,6 +1876,37 @@ tasks.register("migrationJitAndObsoleteProbe", JavaExec) {
 	}
 }
 
+// Composite adversarial torture test: dual loaders + hierarchy + cycles + C2 + concurrency + GC + partial abort + Round 2 + unload.
+tasks.register("adversarialCompositeMigrationProbe", JavaExec) {
+	group = "verification"
+	description = "Run composite adversarial migration torture test on real JBR"
+	dependsOn classes
+	dependsOn p05AgentJar
+	dependsOn nativeToolLib
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = "AdversarialCompositeMigrationProbe"
+	maxHeapSize = "1g"
+	def jbrHome = (project.findProperty("p05.jbr") as String)
+		?: System.getenv("JBR_HOME") ?: System.getenv("JAVA_HOME_DCEVM")
+	if (jbrHome != null) {
+		def javaBin = new File(jbrHome, probeIsWindows ? "bin/java.exe" : "bin/java")
+		if (javaBin.exists()) {
+			executable = javaBin.absolutePath
+			javaLauncher.set((JavaLauncher) null)
+		}
+	}
+	doFirst {
+		def lib = nativeToolLibFile.exists() ? nativeToolLibFile.absolutePath : nativeLibPath
+		jvmArgs "-javaagent:${p05AgentJar.get().archiveFile.get().asFile.absolutePath}",
+		        "-XX:+AllowEnhancedClassRedefinition",
+		        "--add-exports", "java.base/jdk.internal.misc=ALL-UNNAMED",
+		        "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8"
+		if (lib != null) {
+			jvmArgs "-Dremold.path.libtool=${lib}"
+		}
+	}
+}
+
 // PR2 派生数据量化基准：对齐侧每个类的真实成本。只测量、不断言，测量型任务刻意不做 up-to-date。
 tasks.register("derivedDataBench", JavaExec) {
 	group = "verification"

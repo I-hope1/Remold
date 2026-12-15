@@ -1594,6 +1594,506 @@ JNIEXPORT jobjectArray JNICALL Java_remold_util_LibTool_nGetReferrers(
     return *res;
 }
 
+// ============================================================================================
+// Experimental probe helpers: FollowReferences snapshot vs IterateThroughHeap + Unsafe
+// (Diagnostic / empirical benchmark only; not invoked by production hot-swap paths.)
+// ============================================================================================
+
+struct FollowSnapPrimRecord {
+    jint  owner_slot;
+    jint  field_index;
+    jlong raw_bits;
+};
+
+struct FollowSnapRefRecord {
+    jint owner_slot;
+    jint field_index;
+    jint value_slot;
+};
+
+struct FollowSnapContext {
+    jlong target_class_tag{0};
+    jlong obj_tag_base{0};
+    jint  max_slots{0};
+    jint  next_slot{0};
+    bool  include_refs{false};
+    bool  overflow{false};
+    jlong prim_callbacks{0};
+    jlong total_ref_callbacks{0};
+    jlong matched_ref_fields{0};
+    std::vector<uint8_t> is_target_inst;
+    std::vector<FollowSnapPrimRecord> prims;
+    std::vector<FollowSnapRefRecord> refs;
+
+    jint ensureSlot(jlong* tag_ptr) {
+        if (!tag_ptr) return -1;
+        const jlong existing = *tag_ptr;
+        if (existing >= obj_tag_base && existing < obj_tag_base + next_slot) {
+            return static_cast<jint>(existing - obj_tag_base);
+        }
+        if (next_slot >= max_slots) {
+            overflow = true;
+            return -1;
+        }
+        const jint slot = next_slot++;
+        *tag_ptr = obj_tag_base + slot;
+        is_target_inst.push_back(0);
+        return slot;
+    }
+};
+
+static inline jlong packJValueBits(jvalue value, jvmtiPrimitiveType type) {
+    switch (type) {
+        case JVMTI_PRIMITIVE_TYPE_BOOLEAN: return value.z ? 1LL : 0LL;
+        case JVMTI_PRIMITIVE_TYPE_BYTE:    return static_cast<jlong>(value.b);
+        case JVMTI_PRIMITIVE_TYPE_CHAR:    return static_cast<jlong>(value.c);
+        case JVMTI_PRIMITIVE_TYPE_SHORT:   return static_cast<jlong>(value.s);
+        case JVMTI_PRIMITIVE_TYPE_INT:     return static_cast<jlong>(value.i);
+        case JVMTI_PRIMITIVE_TYPE_LONG:    return value.j;
+        case JVMTI_PRIMITIVE_TYPE_FLOAT: {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &value.f, sizeof(bits));
+            return static_cast<jlong>(bits);
+        }
+        case JVMTI_PRIMITIVE_TYPE_DOUBLE: {
+            uint64_t bits = 0;
+            std::memcpy(&bits, &value.d, sizeof(bits));
+            return static_cast<jlong>(bits);
+        }
+        default: return 0LL;
+    }
+}
+
+static jint JNICALL FollowSnapPrimCallback(
+    jvmtiHeapReferenceKind kind,
+    const jvmtiHeapReferenceInfo* info,
+    jlong object_class_tag,
+    jlong* object_tag_ptr,
+    jvalue value,
+    jvmtiPrimitiveType value_type,
+    void* user_data
+) {
+    auto* ctx = static_cast<FollowSnapContext*>(user_data);
+    if (kind != JVMTI_HEAP_REFERENCE_FIELD || object_class_tag != ctx->target_class_tag) {
+        return JVMTI_VISIT_OBJECTS;
+    }
+    const jint slot = ctx->ensureSlot(object_tag_ptr);
+    if (slot < 0) return ctx->overflow ? JVMTI_VISIT_ABORT : JVMTI_VISIT_OBJECTS;
+    ctx->is_target_inst[static_cast<size_t>(slot)] = 1;
+    ctx->prim_callbacks++;
+    const jint field_index = info ? info->field.index : -1;
+    ctx->prims.push_back({slot, field_index, packJValueBits(value, value_type)});
+    return JVMTI_VISIT_OBJECTS;
+}
+
+static jint JNICALL FollowSnapRefCallback(
+    jvmtiHeapReferenceKind reference_kind,
+    const jvmtiHeapReferenceInfo* reference_info,
+    jlong /*class_tag*/,
+    jlong referrer_class_tag,
+    jlong /*size*/,
+    jlong* tag_ptr,
+    jlong* referrer_tag_ptr,
+    jint /*length*/,
+    void* user_data
+) {
+    auto* ctx = static_cast<FollowSnapContext*>(user_data);
+    ctx->total_ref_callbacks++;
+    if (reference_kind != JVMTI_HEAP_REFERENCE_FIELD || referrer_class_tag != ctx->target_class_tag) {
+        return JVMTI_VISIT_OBJECTS;
+    }
+    const jint owner_slot = ctx->ensureSlot(referrer_tag_ptr);
+    if (owner_slot < 0) return ctx->overflow ? JVMTI_VISIT_ABORT : JVMTI_VISIT_OBJECTS;
+    ctx->is_target_inst[static_cast<size_t>(owner_slot)] = 1;
+    const jint val_slot = ctx->ensureSlot(tag_ptr);
+    if (val_slot < 0) return ctx->overflow ? JVMTI_VISIT_ABORT : JVMTI_VISIT_OBJECTS;
+    ctx->matched_ref_fields++;
+    const jint field_index = reference_info ? reference_info->field.index : -1;
+    ctx->refs.push_back({owner_slot, field_index, val_slot});
+    return JVMTI_VISIT_OBJECTS;
+}
+
+JNIEXPORT jobjectArray JNICALL Java_remold_util_LibTool_nFollowReferencesSnapshotProbe(
+    JNIEnv* env,
+    jclass,
+    jclass target_clazz,
+    jboolean include_refs,
+    jlongArray stats_out
+) {
+    if (!env || !target_clazz) return nullptr;
+    auto jvmti_res = getOrAcquireJvmti(env);
+    if (!jvmti_res) {
+        throwJvmtiException(env, "Failed to acquire JVMTI environment", jvmti_res.error());
+        return nullptr;
+    }
+    jvmtiEnv* jvmti = *jvmti_res;
+
+    NativeLockGuard lock(g_heap_mutex);
+
+    static constexpr jint kMaxSnapSlots = 262144;
+    const jlong class_tag = allocateTagRange(1);
+    const jlong obj_tag_base = allocateTagRange(kMaxSnapSlots);
+
+    if (auto e = jvmti->SetTag(target_clazz, class_tag); e != JVMTI_ERROR_NONE) {
+        throwJvmtiException(env, "JVMTI SetTag(class) failed", e);
+        return nullptr;
+    }
+
+    bool obj_tags_dirty = false;
+    jint max_assigned_slots = 0;
+    SCOPE_EXIT([&] {
+        jvmti->SetTag(target_clazz, 0);
+        if (obj_tags_dirty && max_assigned_slots > 0) {
+            clearTagRangeFromHeap(jvmti, obj_tag_base, max_assigned_slots);
+            obj_tags_dirty = false;
+        }
+    });
+
+    FollowSnapContext ctx;
+    ctx.target_class_tag = class_tag;
+    ctx.obj_tag_base = obj_tag_base;
+    ctx.max_slots = kMaxSnapSlots;
+    ctx.include_refs = (include_refs == JNI_TRUE);
+    ctx.is_target_inst.reserve(16384);
+    ctx.prims.reserve(32768);
+    if (ctx.include_refs) ctx.refs.reserve(32768);
+
+    jvmtiHeapCallbacks cbs{};
+    cbs.primitive_field_callback = FollowSnapPrimCallback;
+    if (ctx.include_refs) {
+        cbs.heap_reference_callback = FollowSnapRefCallback;
+    }
+
+    const jlong t0 = monotonicNowNs();
+    // When include_refs is true, JVMTI `klass` filters the referree (not the referrer),
+    // so capturing reference fields of target_clazz requires klass == nullptr.
+    // When include_refs is false, passing target_clazz restricts primitive callbacks to target_clazz.
+    const jvmtiError err_follow = jvmti->FollowReferences(
+        0,
+        ctx.include_refs ? nullptr : target_clazz,
+        nullptr,
+        &cbs,
+        &ctx
+    );
+    const jlong t1 = monotonicNowNs();
+    max_assigned_slots = ctx.next_slot;
+    obj_tags_dirty = (ctx.next_slot > 0);
+    if (err_follow != JVMTI_ERROR_NONE) {
+        throwJvmtiException(env, "JVMTI FollowReferences snapshot failed", err_follow);
+        return nullptr;
+    }
+    if (ctx.overflow) {
+        throwJvmtiException(env, "FollowReferences snapshot exceeded tag slot budget", JVMTI_ERROR_OUT_OF_MEMORY);
+        return nullptr;
+    }
+
+    const jint total_slots = ctx.next_slot;
+    std::vector<jlong> query_tags(static_cast<size_t>(total_slots));
+    for (jint s = 0; s < total_slots; ++s) {
+        query_tags[static_cast<size_t>(s)] = obj_tag_base + s;
+    }
+
+    jint collected = 0;
+    jobject* objects = nullptr;
+    jlong* out_tags = nullptr;
+    bool has_frame = (env->PushLocalFrame(64) == JNI_OK);
+    if (!has_frame && env->ExceptionCheck()) env->ExceptionClear();
+    SCOPE_EXIT([&] {
+        if (objects) { jvmti->Deallocate(reinterpret_cast<unsigned char*>(objects)); objects = nullptr; }
+        if (out_tags) { jvmti->Deallocate(reinterpret_cast<unsigned char*>(out_tags)); out_tags = nullptr; }
+        if (has_frame) { env->PopLocalFrame(nullptr); has_frame = false; }
+    });
+
+    if (total_slots > 0) {
+        const jvmtiError err_get = jvmti->GetObjectsWithTags(
+            total_slots, query_tags.data(), &collected, &objects, &out_tags);
+        if (err_get != JVMTI_ERROR_NONE) {
+            throwJvmtiException(env, "JVMTI GetObjectsWithTags failed", err_get);
+            return nullptr;
+        }
+    }
+    const jlong t2 = monotonicNowNs();
+
+    std::vector<jobject> slot_obj(static_cast<size_t>(total_slots), nullptr);
+    for (jint i = 0; i < collected; ++i) {
+        if (!objects || !objects[i] || !out_tags) continue;
+        const jlong rel = out_tags[i] - obj_tag_base;
+        if (rel >= 0 && rel < total_slots) {
+            slot_obj[static_cast<size_t>(rel)] = objects[i];
+        }
+    }
+
+    std::vector<jint> slot_to_inst(static_cast<size_t>(total_slots), -1);
+    std::vector<jint> inst_slots;
+    inst_slots.reserve(static_cast<size_t>(total_slots));
+    for (jint s = 0; s < total_slots; ++s) {
+        if (ctx.is_target_inst[static_cast<size_t>(s)]) {
+            slot_to_inst[static_cast<size_t>(s)] = static_cast<jint>(inst_slots.size());
+            inst_slots.push_back(s);
+        }
+    }
+    const jint inst_count = static_cast<jint>(inst_slots.size());
+
+    std::vector<jint> slot_to_ref(static_cast<size_t>(total_slots), -1);
+    std::vector<jint> ref_slots;
+    if (ctx.include_refs) {
+        ref_slots.reserve(static_cast<size_t>(total_slots));
+        for (const auto& rec : ctx.refs) {
+            if (slot_to_ref[static_cast<size_t>(rec.value_slot)] < 0) {
+                slot_to_ref[static_cast<size_t>(rec.value_slot)] = static_cast<jint>(ref_slots.size());
+                ref_slots.push_back(rec.value_slot);
+            }
+        }
+    }
+    const jint ref_obj_count = static_cast<jint>(ref_slots.size());
+
+    jclass obj_clazz = getObjectClass(env);
+    if (!obj_clazz) {
+        throwJvmtiException(env, "Cannot resolve java/lang/Object", JVMTI_ERROR_CLASS_NOT_PREPARED);
+        return nullptr;
+    }
+
+    jobjectArray inst_arr = env->NewObjectArray(inst_count, obj_clazz, nullptr);
+    jlongArray prim_arr = env->NewLongArray(static_cast<jsize>(ctx.prims.size() * 3));
+    jintArray ref_meta_arr = env->NewIntArray(static_cast<jsize>(ctx.refs.size() * 3));
+    jobjectArray ref_obj_arr = env->NewObjectArray(ref_obj_count, obj_clazz, nullptr);
+    jobjectArray pack = env->NewObjectArray(4, obj_clazz, nullptr);
+    if (!inst_arr || !prim_arr || !ref_meta_arr || !ref_obj_arr || !pack) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        throwJvmtiException(env, "OOM allocating FollowReferences snapshot arrays", JVMTI_ERROR_OUT_OF_MEMORY);
+        return nullptr;
+    }
+
+    for (jint i = 0; i < inst_count; ++i) {
+        jobject o = slot_obj[static_cast<size_t>(inst_slots[static_cast<size_t>(i)])];
+        if (o) env->SetObjectArrayElement(inst_arr, i, o);
+    }
+    if (!ctx.prims.empty()) {
+        std::vector<jlong> flat_prims(ctx.prims.size() * 3);
+        for (size_t i = 0; i < ctx.prims.size(); ++i) {
+            flat_prims[i * 3]     = slot_to_inst[static_cast<size_t>(ctx.prims[i].owner_slot)];
+            flat_prims[i * 3 + 1] = ctx.prims[i].field_index;
+            flat_prims[i * 3 + 2] = ctx.prims[i].raw_bits;
+        }
+        env->SetLongArrayRegion(prim_arr, 0, static_cast<jsize>(flat_prims.size()), flat_prims.data());
+    }
+    if (!ctx.refs.empty()) {
+        std::vector<jint> flat_refs(ctx.refs.size() * 3);
+        for (size_t i = 0; i < ctx.refs.size(); ++i) {
+            flat_refs[i * 3]     = slot_to_inst[static_cast<size_t>(ctx.refs[i].owner_slot)];
+            flat_refs[i * 3 + 1] = ctx.refs[i].field_index;
+            flat_refs[i * 3 + 2] = slot_to_ref[static_cast<size_t>(ctx.refs[i].value_slot)];
+        }
+        env->SetIntArrayRegion(ref_meta_arr, 0, static_cast<jsize>(flat_refs.size()), flat_refs.data());
+    }
+    for (jint i = 0; i < ref_obj_count; ++i) {
+        jobject o = slot_obj[static_cast<size_t>(ref_slots[static_cast<size_t>(i)])];
+        if (o) env->SetObjectArrayElement(ref_obj_arr, i, o);
+    }
+
+    env->SetObjectArrayElement(pack, 0, inst_arr);
+    env->SetObjectArrayElement(pack, 1, prim_arr);
+    env->SetObjectArrayElement(pack, 2, ref_meta_arr);
+    env->SetObjectArrayElement(pack, 3, ref_obj_arr);
+    const jlong t3 = monotonicNowNs();
+
+    // Clean all object tags + class tag.
+    if (collected <= kTagClearWalkThreshold) {
+        for (jint i = 0; i < collected; ++i) {
+            if (objects && objects[i]) jvmti->SetTag(objects[i], 0);
+        }
+    } else if (total_slots > 0) {
+        clearTagRangeFromHeap(jvmti, obj_tag_base, total_slots);
+    }
+    jvmti->SetTag(target_clazz, 0);
+    obj_tags_dirty = false;
+    const jlong t4 = monotonicNowNs();
+
+    if (stats_out && env->GetArrayLength(stats_out) >= 9) {
+        const jlong stats[9] = {
+            t1 - t0,                               // follow_ns
+            t2 - t1,                               // collect_ns
+            t3 - t2,                               // build_ns
+            t4 - t3,                               // cleanup_ns
+            static_cast<jlong>(inst_count),        // instance_count
+            ctx.prim_callbacks,                    // prim_callbacks
+            ctx.total_ref_callbacks,               // total_ref_callbacks
+            ctx.matched_ref_fields,                // matched_ref_fields
+            static_cast<jlong>(total_slots + 1),   // total_tags_assigned (class + objects)
+        };
+        env->SetLongArrayRegion(stats_out, 0, 9, stats);
+    }
+
+    if (objects) { jvmti->Deallocate(reinterpret_cast<unsigned char*>(objects)); objects = nullptr; }
+    if (out_tags) { jvmti->Deallocate(reinterpret_cast<unsigned char*>(out_tags)); out_tags = nullptr; }
+    if (has_frame) {
+        pack = reinterpret_cast<jobjectArray>(env->PopLocalFrame(pack));
+        has_frame = false;
+    }
+    return pack;
+}
+
+struct PerObjectFollowContext {
+    jlong root_tag{0};
+    jlong prim_count{0};
+    jlong ref_count{0};
+};
+
+static jint JNICALL PerObjPrimCallback(
+    jvmtiHeapReferenceKind kind,
+    const jvmtiHeapReferenceInfo* /*info*/,
+    jlong /*object_class_tag*/,
+    jlong* object_tag_ptr,
+    jvalue /*value*/,
+    jvmtiPrimitiveType /*value_type*/,
+    void* user_data
+) {
+    auto* ctx = static_cast<PerObjectFollowContext*>(user_data);
+    if (kind == JVMTI_HEAP_REFERENCE_FIELD && object_tag_ptr && *object_tag_ptr == ctx->root_tag) {
+        ctx->prim_count++;
+    }
+    return JVMTI_VISIT_OBJECTS;
+}
+
+static jint JNICALL PerObjRefCallback(
+    jvmtiHeapReferenceKind reference_kind,
+    const jvmtiHeapReferenceInfo* /*reference_info*/,
+    jlong /*class_tag*/,
+    jlong /*referrer_class_tag*/,
+    jlong /*size*/,
+    jlong* /*tag_ptr*/,
+    jlong* referrer_tag_ptr,
+    jint /*length*/,
+    void* user_data
+) {
+    auto* ctx = static_cast<PerObjectFollowContext*>(user_data);
+    if (reference_kind == JVMTI_HEAP_REFERENCE_FIELD && referrer_tag_ptr && *referrer_tag_ptr == ctx->root_tag) {
+        ctx->ref_count++;
+    }
+    // Return 0 (without JVMTI_VISIT_OBJECTS) so FollowReferences stays 1-hop shallow.
+    return 0;
+}
+
+JNIEXPORT jint JNICALL Java_remold_util_LibTool_nFollowReferencesPerObjectProbe(
+    JNIEnv* env,
+    jclass,
+    jobjectArray instances,
+    jlongArray stats_out
+) {
+    if (!env || !instances) return JVMTI_ERROR_NULL_POINTER;
+    auto jvmti_res = getOrAcquireJvmti(env);
+    if (!jvmti_res) return static_cast<jint>(jvmti_res.error());
+    jvmtiEnv* jvmti = *jvmti_res;
+
+    NativeLockGuard lock(g_heap_mutex);
+    const jint len = env->GetArrayLength(instances);
+    const jlong root_tag = allocateTagRange(1);
+
+    PerObjectFollowContext ctx;
+    ctx.root_tag = root_tag;
+
+    jvmtiHeapCallbacks cbs{};
+    cbs.primitive_field_callback = PerObjPrimCallback;
+    cbs.heap_reference_callback = PerObjRefCallback;
+
+    const jlong t0 = monotonicNowNs();
+    for (jint i = 0; i < len; ++i) {
+        jobject obj = env->GetObjectArrayElement(instances, i);
+        if (!obj) continue;
+        jvmti->SetTag(obj, root_tag);
+        const jvmtiError e = jvmti->FollowReferences(0, nullptr, obj, &cbs, &ctx);
+        jvmti->SetTag(obj, 0);
+        env->DeleteLocalRef(obj);
+        if (e != JVMTI_ERROR_NONE) return static_cast<jint>(e);
+    }
+    const jlong t1 = monotonicNowNs();
+
+    if (stats_out && env->GetArrayLength(stats_out) >= 4) {
+        const jlong stats[4] = { t1 - t0, static_cast<jlong>(len), ctx.prim_count, ctx.ref_count };
+        env->SetLongArrayRegion(stats_out, 0, 4, stats);
+    }
+    return JVMTI_ERROR_NONE;
+}
+
+struct RootBlindspotContext {
+    jlong target_tag{0};
+    jlong heap_refs{0};
+    jlong stack_local_null_ref{0};
+    jlong jni_local_null_ref{0};
+    jlong jni_global_null_ref{0};
+    jlong monitor_null_ref{0};
+    jlong other_null_ref{0};
+};
+
+static jint JNICALL RootBlindspotCallback(
+    jvmtiHeapReferenceKind reference_kind,
+    const jvmtiHeapReferenceInfo* /*reference_info*/,
+    jlong /*class_tag*/,
+    jlong /*referrer_class_tag*/,
+    jlong /*size*/,
+    jlong* tag_ptr,
+    jlong* referrer_tag_ptr,
+    jint /*length*/,
+    void* user_data
+) {
+    auto* ctx = static_cast<RootBlindspotContext*>(user_data);
+    if (!tag_ptr || *tag_ptr != ctx->target_tag) return JVMTI_VISIT_OBJECTS;
+    if (referrer_tag_ptr != nullptr) {
+        if (reference_kind == JVMTI_HEAP_REFERENCE_FIELD
+            || reference_kind == JVMTI_HEAP_REFERENCE_STATIC_FIELD
+            || reference_kind == JVMTI_HEAP_REFERENCE_ARRAY_ELEMENT) {
+            ctx->heap_refs++;
+        }
+    } else {
+        switch (reference_kind) {
+            case JVMTI_HEAP_REFERENCE_STACK_LOCAL: ctx->stack_local_null_ref++; break;
+            case JVMTI_HEAP_REFERENCE_JNI_LOCAL:   ctx->jni_local_null_ref++; break;
+            case JVMTI_HEAP_REFERENCE_JNI_GLOBAL:  ctx->jni_global_null_ref++; break;
+            case JVMTI_HEAP_REFERENCE_MONITOR:     ctx->monitor_null_ref++; break;
+            default:                               ctx->other_null_ref++; break;
+        }
+    }
+    return JVMTI_VISIT_OBJECTS;
+}
+
+JNIEXPORT jint JNICALL Java_remold_util_LibTool_nFollowReferencesRootBlindspotProbe(
+    JNIEnv* env,
+    jclass,
+    jobject target_object,
+    jlongArray stats_out
+) {
+    if (!env || !target_object) return JVMTI_ERROR_NULL_POINTER;
+    auto jvmti_res = getOrAcquireJvmti(env);
+    if (!jvmti_res) return static_cast<jint>(jvmti_res.error());
+    jvmtiEnv* jvmti = *jvmti_res;
+
+    NativeLockGuard lock(g_heap_mutex);
+    const jlong target_tag = allocateTagRange(1);
+    if (auto e = jvmti->SetTag(target_object, target_tag); e != JVMTI_ERROR_NONE) {
+        return static_cast<jint>(e);
+    }
+    SCOPE_EXIT([&] { jvmti->SetTag(target_object, 0); });
+
+    RootBlindspotContext ctx;
+    ctx.target_tag = target_tag;
+    jvmtiHeapCallbacks cbs{ .heap_reference_callback = RootBlindspotCallback };
+    const jvmtiError e = jvmti->FollowReferences(JVMTI_HEAP_FILTER_UNTAGGED, nullptr, nullptr, &cbs, &ctx);
+    if (e != JVMTI_ERROR_NONE) return static_cast<jint>(e);
+
+    if (stats_out && env->GetArrayLength(stats_out) >= 6) {
+        const jlong stats[6] = {
+            ctx.heap_refs,
+            ctx.stack_local_null_ref,
+            ctx.jni_local_null_ref,
+            ctx.jni_global_null_ref,
+            ctx.monitor_null_ref,
+            ctx.other_null_ref,
+        };
+        env->SetLongArrayRegion(stats_out, 0, 6, stats);
+    }
+    return JVMTI_ERROR_NONE;
+}
+
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     if (!vm) return JNI_ERR;
     g_jvm.store(vm, std::memory_order_release);
@@ -1664,6 +2164,21 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
                 .name = const_cast<char*>("nHeapWalkCount"),
                 .signature = const_cast<char*>("()J"),
                 .fnPtr = reinterpret_cast<void*>(&Java_remold_util_LibTool_nHeapWalkCount),
+            },
+            {
+                .name = const_cast<char*>("nFollowReferencesSnapshotProbe"),
+                .signature = const_cast<char*>("(Ljava/lang/Class;Z[J)[Ljava/lang/Object;"),
+                .fnPtr = reinterpret_cast<void*>(&Java_remold_util_LibTool_nFollowReferencesSnapshotProbe),
+            },
+            {
+                .name = const_cast<char*>("nFollowReferencesPerObjectProbe"),
+                .signature = const_cast<char*>("([Ljava/lang/Object;[J)I"),
+                .fnPtr = reinterpret_cast<void*>(&Java_remold_util_LibTool_nFollowReferencesPerObjectProbe),
+            },
+            {
+                .name = const_cast<char*>("nFollowReferencesRootBlindspotProbe"),
+                .signature = const_cast<char*>("(Ljava/lang/Object;[J)I"),
+                .fnPtr = reinterpret_cast<void*>(&Java_remold_util_LibTool_nFollowReferencesRootBlindspotProbe),
             },
         };
         for (auto& m : methods) {

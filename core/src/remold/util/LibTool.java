@@ -224,6 +224,12 @@ public class LibTool {
 	/** 诊断：堆上仍带非零 tag 的对象总数（含类镜像）；不可用或失败返回 {@code -1}。产品路径不调用。 */
 	private static native long nTaggedObjectCount();
 	private static native long nHeapWalkCount();
+	/** Experimental probe: FollowReferences snapshot (primitive-only or primitive+reference). */
+	private static native Object[] nFollowReferencesSnapshotProbe(Class<?> target, boolean includeRefs, long[] statsOut);
+	/** Experimental probe: per-object 1-hop FollowReferences(initial_object). */
+	private static native int nFollowReferencesPerObjectProbe(Object[] instances, long[] statsOut);
+	/** Experimental probe: classify FollowReferences incoming edges (heap vs null-referrer GC roots). */
+	private static native int nFollowReferencesRootBlindspotProbe(Object target, long[] statsOut);
 	private static volatile boolean enumPlanSupported = true;
 
 	/**
@@ -520,6 +526,24 @@ public class LibTool {
 		} catch (UnsatisfiedLinkError e) {
 			return -1L;
 		}
+	}
+
+	/** Experimental probe entry: capture target class fields inside JVMTI FollowReferences. */
+	public synchronized static Object[] followReferencesSnapshotProbe(Class<?> target, boolean includeRefs, long[] statsOut) {
+		if (!initialized) init();
+		return nFollowReferencesSnapshotProbe(target, includeRefs, statsOut);
+	}
+
+	/** Experimental probe entry: run 1-hop FollowReferences per instance and record total latency. */
+	public synchronized static int followReferencesPerObjectProbe(Object[] instances, long[] statsOut) {
+		if (!initialized) init();
+		return nFollowReferencesPerObjectProbe(instances, statsOut);
+	}
+
+	/** Experimental probe entry: count heap vs GC-root (null referrer_tag_ptr) edges to target. */
+	public synchronized static int followReferencesRootBlindspotProbe(Object target, long[] statsOut) {
+		if (!initialized) init();
+		return nFollowReferencesRootBlindspotProbe(target, statsOut);
 	}
 
 	private static void warnBatchFallbackOnce() {

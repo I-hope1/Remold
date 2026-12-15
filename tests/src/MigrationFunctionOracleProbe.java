@@ -5,6 +5,9 @@ import remold.migration.MigrationReport;
 import remold.migration.MigrationReport.Status;
 import remold.migration.MigrationResult;
 import remold.migration.RemoldMigrations;
+import remold.ref.RemovedMemberReaders;
+import remold.ref.RemovedMemberReaders.RemovedMember;
+import remold.ref.RemovedMemberReaders.TypeInfo;
 import remold.ref.migration.CustomMigrationEngine;
 import remold.ref.migration.CustomMigrationEngine.GateVerdict;
 import remold.ref.migration.CustomMigrationEngine.RedefineOp;
@@ -82,10 +85,11 @@ public final class MigrationFunctionOracleProbe {
 		testMigX13WindowInstancesDistinguishedByMarker();
 		testMigX14RemovedFieldWithoutWaiveRejected();
 		testMigX15RecursionBlockedAndWeakLoaderGC();
+		testMigX16FloatXYToPointMerge();
 
 		check("final JVMTI taggedObjectCount == 0", LibTool.taggedObjectCount() == 0);
 		System.out.println("\n=== MIGRATION ORACLE SUMMARY: "
-			+ (failures == 0 ? "ALL 15 SCENARIOS PASSED" : failures + " CHECK(S) FAILED") + " ===");
+			+ (failures == 0 ? "ALL 16 SCENARIOS PASSED" : failures + " CHECK(S) FAILED") + " ===");
 		if (failures != 0) System.exit(1);
 	}
 
@@ -721,6 +725,337 @@ public final class MigrationFunctionOracleProbe {
 			Thread.sleep(15);
 		}
 		check("MIG-X15: ephemeral ClassLoader reclaimed by GC (Invariant 2)", weak.get() == null);
+	}
+
+	// ---- MIG-X16: float x, y -> Point p (field merge + raw-bits NaN/-0.0f + real RemovedMemberReaders) ----
+	private static void testMigX16FloatXYToPointMerge() throws Exception {
+		String pointName = "probe.oracle.Point";
+		String entityName = "probe.oracle.Entity";
+		String hudName = "probe.oracle.LegacyHud";
+
+		String pointSrc = """
+			package probe.oracle;
+			public final class Point {
+				public final float x;
+				public final float y;
+				public Point(float x, float y) { this.x = x; this.y = y; }
+			}
+			""";
+		String entityV1Src = """
+			package probe.oracle;
+			public class Entity {
+				public float x;
+				public float y;
+				public String tag;
+				public Entity(float x, float y, String tag) {
+					this.x = x; this.y = y; this.tag = tag;
+				}
+				public Entity() { this.tag = "empty"; }
+				public void moveTo(float nx, float ny) { this.x = nx; this.y = ny; }
+				public float distSq() { return x * x + y * y; }
+				public String pos() { return "V1(" + x + "," + y + ")"; }
+			}
+			""";
+		String entityV2Src = """
+			package probe.oracle;
+			import remold.annotation.RemoldMigration;
+			import remold.migration.MigrationContext;
+			import remold.migration.MigrationResult;
+			import remold.migration.OldStateSnapshot;
+			public class Entity {
+				public Point p;
+				public String tag;
+				public Entity(float x, float y, String tag) {
+					this.p = new Point(x, y);
+					this.tag = tag;
+				}
+				public Entity() {
+					this.p = null;
+					this.tag = "window-null";
+				}
+				@RemoldMigration(
+					reads  = { "x:F", "y:F" },
+					writes = { "p:Lprobe/oracle/Point;" }
+				)
+				private static MigrationResult mergeXYToPoint(OldStateSnapshot old, MigrationContext ctx) {
+					return MigrationResult.builder()
+						.setRef("p", new Point(old.getFloat("x"), old.getFloat("y")))
+						.build();
+				}
+				public float distSq() { return p.x * p.x + p.y * p.y; }
+				public String pos() { return "V2(" + p.x + "," + p.y + ")"; }
+			}
+			""";
+		String hudOldSrc = """
+			package probe.oracle;
+			public class LegacyHud {
+				public static float readX(Entity e) { return e.x; }
+			}
+			""";
+		String hudNewSrc = """
+			package probe.oracle;
+			public class LegacyHud {
+				public static float readX(Entity e) { return e.p.x; }
+			}
+			""";
+
+		Map<String, String> v1Sources = new LinkedHashMap<>();
+		v1Sources.put(pointName, pointSrc);
+		v1Sources.put(entityName, entityV1Src);
+		v1Sources.put(hudName, hudOldSrc);
+		Map<String, byte[]> v1Compiled = compileAll(v1Sources);
+
+		Map<String, String> v2Sources = new LinkedHashMap<>();
+		v2Sources.put(pointName, pointSrc);
+		v2Sources.put(entityName, entityV2Src);
+		v2Sources.put(hudName, hudNewSrc);
+		Map<String, byte[]> v2Compiled = compileAll(v2Sources);
+
+		byte[] pointBytes = v1Compiled.get(pointName);
+		byte[] entityV1 = v1Compiled.get(entityName);
+		byte[] entityV2 = v2Compiled.get(entityName);
+		byte[] hudOld = v1Compiled.get(hudName);
+		byte[] hudNew = v2Compiled.get(hudName);
+
+		// Sub-case B: REAL RemovedMemberReaders blocks merge when out-of-batch LegacyHud still reads Entity.x!
+		ClassLoader blockedLoader = new MapClassLoader(Map.of(pointName, pointBytes, entityName, entityV1));
+		Class<?> blockedEntityCls = Class.forName(entityName, true, blockedLoader);
+		Object blockedInst = blockedEntityCls.getConstructor(float.class, float.class, String.class)
+			.newInstance(3.0f, 4.0f, "blocked");
+
+		SafetyGate blockedReaderGate = removedReadersGate(
+			"probe/oracle/Entity", entityV1, entityV2, pointBytes, hudOld // out-of-batch old LegacyHud reads e.x!
+		);
+		MigrationReport blockedReport = CustomMigrationEngine.execute(
+			blockedEntityCls, entityV1, entityV2, null, blockedReaderGate,
+			RedefineOp.of(inst), CustomMigrationEngine.InstanceCollector.defaultNative(), null
+		);
+		check("MIG-X16B: real RemovedMemberReaders rejects float x,y -> Point p while LegacyHud reads e.x ("
+			+ blockedReport.reason() + ")",
+			blockedReport.status() == Status.REJECTED_SAFETY_GATE && !blockedReport.stageAApplied());
+		check("MIG-X16B: blocked entity stays intact on V1",
+			"V1(3.0,4.0)".equals(blockedEntityCls.getMethod("pos").invoke(blockedInst)));
+
+		// Sub-case A: No out-of-batch reader (LegacyHud updated to e.p.x) -> full Stage A/B/C merge!
+		ClassLoader okLoader = new MapClassLoader(Map.of(pointName, pointBytes, entityName, entityV1));
+		Class<?> pointCls = Class.forName(pointName, true, okLoader);
+		Class<?> entityCls = Class.forName(entityName, true, okLoader);
+		Constructor<?> ctor3 = entityCls.getConstructor(float.class, float.class, String.class);
+		Constructor<?> ctor0 = entityCls.getConstructor();
+		Method distSq = entityCls.getMethod("distSq");
+		Method pos = entityCls.getMethod("pos");
+
+		Object eNormal = ctor3.newInstance(3.0f, 4.0f, "normal");
+		Object eFrac = ctor3.newInstance(-1.5f, 2.25f, "frac");
+		Object eNegZero = ctor3.newInstance(0.0f, -0.0f, "negzero");
+		Object eNan = ctor3.newInstance(Float.NaN, 1.0f, "nan");
+		check("MIG-X16A: V1 baseline distSq(3,4) == 25.0", ((Float) distSq.invoke(eNormal)) == 25.0f);
+
+		List<Object> windowCreated = new ArrayList<>();
+		AtomicBoolean stageAAliveVerified = new AtomicBoolean(false);
+		SafetyGate cleanReaderGate = removedReadersGate(
+			"probe/oracle/Entity", entityV1, entityV2, pointBytes, hudNew // updated hud reads e.p.x -> 0 hits!
+		);
+		MigrationReport okReport = CustomMigrationEngine.execute(
+			entityCls, entityV1, entityV2, null, cleanReaderGate,
+			RedefineOp.of(inst), CustomMigrationEngine.InstanceCollector.defaultNative(),
+			() -> {
+				try {
+					// During Stage A: V1 distSq() still reads x,y (no NPE while p == null on pre-existing!)
+					float stageADist = (Float) distSq.invoke(eNormal);
+					stageAAliveVerified.set(stageADist == 25.0f);
+					// Create two Stage-A window instances: one normal Point(10,20) and one legitimate p == null!
+					windowCreated.add(ctor3.newInstance(10.0f, 20.0f, "win-pt"));
+					windowCreated.add(ctor0.newInstance());
+				} catch (Exception ex) {
+					throw new RuntimeException(ex);
+				}
+			}
+		);
+		check("MIG-X16A: status == APPLIED, 4 pre-existing migrated + 2 window skipped (" + okReport + ")",
+			okReport.status() == Status.APPLIED && okReport.migratedCount() == 4 && okReport.windowSkipped() == 2);
+		check("MIG-X16A: during Stage A old distSq() worked without NPE", stageAAliveVerified.get());
+
+		// Stage C dropped x, y, and $remold$migGen.
+		check("MIG-X16A: Stage C dropped old field x", fieldAbsent(entityCls, "x"));
+		check("MIG-X16A: Stage C dropped old field y", fieldAbsent(entityCls, "y"));
+		check("MIG-X16A: Stage C dropped temp marker $remold$migGen",
+			fieldAbsent(entityCls, StageAMigrationSkeleton.MIGRATION_GEN_FIELD));
+
+		// Verify migrated Point values on all 4 pre-existing instances (including -0.0f raw bits & NaN!).
+		Field fP = entityCls.getField("p");
+		Field fPx = pointCls.getField("x");
+		Field fPy = pointCls.getField("y");
+		check("MIG-X16A: (3,4) migrated -> V2 distSq() == 25.0, pos == V2(3.0,4.0)",
+			((Float) distSq.invoke(eNormal)) == 25.0f && "V2(3.0,4.0)".equals(pos.invoke(eNormal)));
+		Object pFrac = fP.get(eFrac);
+		check("MIG-X16A: (-1.5, 2.25) migrated accurately",
+			fPx.getFloat(pFrac) == -1.5f && fPy.getFloat(pFrac) == 2.25f);
+		Object pNegZero = fP.get(eNegZero);
+		check("MIG-X16A: (0.0f, -0.0f) preserved exact sign bit (raw bits 0x80000000)",
+			Float.floatToRawIntBits(fPx.getFloat(pNegZero)) == 0
+				&& Float.floatToRawIntBits(fPy.getFloat(pNegZero)) == Float.floatToRawIntBits(-0.0f));
+		Object pNan = fP.get(eNan);
+		check("MIG-X16A: (Float.NaN, 1.0f) migrated without NaN!=NaN re-verify false conflict",
+			Float.isNaN(fPx.getFloat(pNan)) && fPy.getFloat(pNan) == 1.0f);
+
+		// Verify both Stage-A window instances kept their exact V2 ctor state!
+		Object pWin = fP.get(windowCreated.get(0));
+		check("MIG-X16A: window-created (10,20) preserved V2 ctor Point(10,20)",
+			fPx.getFloat(pWin) == 10.0f && fPy.getFloat(pWin) == 20.0f);
+		check("MIG-X16A: window-created null-Point instance stayed null (not overwritten by Point(0,0))",
+			fP.get(windowCreated.get(1)) == null);
+
+		// Sub-case C: Concurrent x/y mutation during P2 via real V1 bytecode moveTo() -> optimistic Re-Verify retries!
+		ClassLoader concLoader = new MapClassLoader(Map.of(pointName, pointBytes, entityName, entityV1));
+		Class<?> concPointCls = Class.forName(pointName, true, concLoader);
+		Class<?> concEntityCls = Class.forName(entityName, true, concLoader);
+		Constructor<?> concPointCtor = concPointCls.getConstructor(float.class, float.class);
+		Object concObj = concEntityCls.getConstructor(float.class, float.class, String.class)
+			.newInstance(3.0f, 4.0f, "conc");
+		Method concMoveTo = concEntityCls.getMethod("moveTo", float.class, float.class);
+		// Use a clean V2 without inline @RemoldMigration so we register our drift-injecting programmatic migration.
+		byte[] concEntityV2 = compileAll(Map.of(
+			pointName, pointSrc,
+			entityName, """
+				package probe.oracle;
+				public class Entity {
+					public Point p;
+					public String tag;
+					public Entity(float x, float y, String tag) { this.p = new Point(x, y); this.tag = tag; }
+					public void moveTo(float nx, float ny) { this.p = new Point(nx, ny); }
+					public float distSq() { return p.x * p.x + p.y * p.y; }
+				}
+				"""
+		)).get(entityName);
+		AtomicBoolean driftedOnce = new AtomicBoolean(false);
+		try (MigrationHandle ignored = RemoldMigrations.register(
+			concLoader, entityName,
+			MigrationKey.of(SchemaFingerprint.compute(entityV1), SchemaFingerprint.compute(concEntityV2),
+				Set.of("x:F", "y:F"), Set.of("p:Lprobe/oracle/Point;")),
+			(old, ctx) -> {
+				float ox = old.getFloat("x");
+				float oy = old.getFloat("y");
+				if (driftedOnce.compareAndSet(false, true)) {
+					// Concurrent V1 bytecode execution during Stage A updates x, y to (6, 8)!
+					concMoveTo.invoke(concObj, 6.0f, 8.0f);
+				}
+				return MigrationResult.builder()
+					.setRef("p", concPointCtor.newInstance(ox, oy))
+					.build();
+			}
+		)) {
+			MigrationReport cr = CustomMigrationEngine.execute(
+				concEntityCls, entityV1, concEntityV2, null, cleanReaderGate,
+				RedefineOp.of(inst), CustomMigrationEngine.InstanceCollector.defaultNative(), null
+			);
+			check("MIG-X16C: concurrent float x,y drift retried cleanly (" + cr + ")",
+				cr.status() == Status.APPLIED && cr.retryCount() == 1);
+			check("MIG-X16C: committed Point matches post-drift (6,8) -> distSq == 100.0 (NOT stale 25.0)",
+				((Float) concEntityCls.getMethod("distSq").invoke(concObj)) == 100.0f);
+		}
+	}
+
+	private static SafetyGate removedReadersGate(
+		String ownerInternal, byte[] entityV1, byte[] entityV2, byte[] pointBytes, byte[] hudBytes
+	) {
+		return diff -> {
+			if (!diff.typeChanged().isEmpty()) {
+				return GateVerdict.reject("Field type change forbidden: " + diff.typeChanged().keySet());
+			}
+			if (diff.removed().isEmpty()) return GateVerdict.pass();
+
+			Map<String, TypeInfo> preWorld = RemovedMemberReaders.universe(Map.of(
+				ownerInternal, entityV1,
+				"probe/oracle/Point", pointBytes,
+				"probe/oracle/LegacyHud", hudBytes
+			));
+			Map<String, TypeInfo> postWorld = RemovedMemberReaders.universe(Map.of(
+				ownerInternal, entityV2,
+				"probe/oracle/Point", pointBytes,
+				"probe/oracle/LegacyHud", hudBytes
+			));
+			List<RemovedMember> removed = new ArrayList<>();
+			for (SchemaFingerprint.FieldSpec f : diff.removed().values()) {
+				removed.add(new RemovedMember(ownerInternal, f.name(), f.desc(), true, false, false));
+			}
+			RemovedMemberReaders.Result res = RemovedMemberReaders.find(
+				preWorld, postWorld,
+				Map.of("probe/oracle/LegacyHud", hudBytes, ownerInternal, entityV2),
+				removed
+			);
+			if (!res.isConclusiveFor(ownerInternal)) {
+				return GateVerdict.reject("RemovedMemberReaders inconclusive for " + ownerInternal);
+			}
+			if (res.hasReaders()) {
+				return GateVerdict.reject("Out-of-batch reader(s) still reference removed field(s): " + res.hits());
+			}
+			return GateVerdict.waiveNoReaders("RemovedMemberReaders verified 0 out-of-batch readers");
+		};
+	}
+
+	private static boolean fieldAbsent(Class<?> cls, String name) {
+		try {
+			cls.getDeclaredField(name);
+			return false;
+		} catch (NoSuchFieldException expected) {
+			return true;
+		}
+	}
+
+	private static final class MapClassLoader extends ClassLoader {
+		private final Map<String, byte[]> classes;
+
+		MapClassLoader(Map<String, byte[]> classes) {
+			super(MigrationFunctionOracleProbe.class.getClassLoader());
+			this.classes = classes;
+		}
+
+		@Override
+		protected Class<?> findClass(String name) throws ClassNotFoundException {
+			byte[] bytes = classes.get(name);
+			if (bytes != null) return defineClass(name, bytes, 0, bytes.length);
+			return super.findClass(name);
+		}
+	}
+
+	private static Map<String, byte[]> compileAll(Map<String, String> sources) throws Exception {
+		JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+		DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
+		StandardJavaFileManager std = compiler.getStandardFileManager(diags, Locale.ROOT, StandardCharsets.UTF_8);
+		Map<String, ByteArrayOutputStream> out = new LinkedHashMap<>();
+		JavaFileManager fm = new ForwardingJavaFileManager<>(std) {
+			@Override
+			public JavaFileObject getJavaFileForOutput(
+				Location location, String name, JavaFileObject.Kind kind, FileObject sibling
+			) {
+				ByteArrayOutputStream baos = new ByteArrayOutputStream();
+				out.put(name, baos);
+				return new SimpleJavaFileObject(
+					URI.create("mem:///" + name.replace('.', '/') + kind.extension), kind
+				) {
+					@Override public OutputStream openOutputStream() { return baos; }
+				};
+			}
+		};
+		List<JavaFileObject> units = new ArrayList<>();
+		for (Map.Entry<String, String> e : sources.entrySet()) {
+			units.add(new SimpleJavaFileObject(
+				URI.create("string:///" + e.getKey().replace('.', '/') + ".java"), JavaFileObject.Kind.SOURCE
+			) {
+				@Override public CharSequence getCharContent(boolean ignoreEncodingErrors) { return e.getValue(); }
+			});
+		}
+		Boolean ok = compiler.getTask(null, fm, diags, List.of("-g", "-proc:none"), null, units).call();
+		try { fm.close(); } catch (IOException ignored) { }
+		if (!Boolean.TRUE.equals(ok)) {
+			throw new IllegalStateException("Compilation failed: " + diags.getDiagnostics());
+		}
+		Map<String, byte[]> result = new LinkedHashMap<>();
+		for (Map.Entry<String, ByteArrayOutputStream> e : out.entrySet()) {
+			result.put(e.getKey(), e.getValue().toByteArray());
+		}
+		return result;
 	}
 
 	// ---- Helpers ----

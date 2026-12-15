@@ -267,10 +267,54 @@ flowchart TD
 | `MIG-X13` | Stage A 生效后、Stage B 枚举前并发新建窗口实例 | `$remold$migGen == 1` 窗口实例保留 V2 构造器原值（即使目标值为合法 `0`/`null`），存量实例无漏补 |
 | `MIG-X14` | 重命名/拆分旧字段但批次外存在读者或 `NOT_SCANNED` | `RemovedMemberReaders` 优先硬拒绝，迁移函数不被调用 |
 | `MIG-X15` | 迁移函数内部递归触发热更 + 业务 `ClassLoader` 卸载 | 递归热更被哨兵阻断；卸载业务 `ClassLoader` 后弱键注册表与 `PatchReport` 均无残留强引用（GC 可回收） |
+| `MIG-X16` | 字段合并 `float x, y -> Point p`（含 `-0.0f`/`NaN` 与真实 `RemovedMemberReaders`） | 无读者时合并并收敛旧字段，有读者时硬拒绝；并发漂移触发乐观重试 |
+| `CM-X21` | Stage B 写入目标字段后、写入 `+migGen` 前抛异常 | 三态标记保持负值 `IN_PROGRESS`；非幂等恢复 `ABORTED_PARTIAL_TAINT` 拒绝重复执行，幂等恢复保持单次效果不叠加 |
+| `CM-X22` | 写入 `migGen` 写序不变量：两目标字段之间抛异常 | 严禁在目标字段全部写完前写入 `+migGen`；恢复必须补齐缺失目标字段（0 漏迁移） |
+| `CM-X23` | R1 部分成功后，R2 使用不同迁移函数 | 默认 `STRICT_SAME_PLAN` 拒绝（`REJECTED_RECOVERY_PLAN_DRIFT`）；显式 `RESUME_PARTIAL` 跳过 `+G1` 实例、仅迁未完成实例 |
+| `CM-X24` | R1 失败后 R2 直接切换目标 `V2 -> V3` | 0 提交且 0 窗口实例时允许直切；已有部分提交或 V2 窗口实例时拒绝（`REJECTED_RECOVERY_PLAN_DRIFT`） |
+| `CM-X25` | 构造器中阻塞并跨越 Stage A / B / C 全程 | 构造器 `super()` 后即刻写入 `+roundGenId`，Stage B 跳过半初始化实例，Stage C 后构造器正常收尾 |
+| `CM-X26` | Stage B 后期获取外部 `Field` 句柄，随后 Stage C 压缩布局 | `MigrationReport.layoutShiftedAtStageC()` 明确告警偏移漂移；反射缓存驱逐不等于外部已逃逸 `Field` 句柄失效 |
+| `CM-X27` | 跨定义加载器同名冲突前置拦截、卸载 `loaderB`、新建 `loaderC` 加载同名类 | 前置门禁覆盖目标类及其全部已加载子类（`REJECTED_CROSS_LOADER_CONFLICT`），避免 `Dictionary` 污染与残留 |
+| `CM-X28` | Stage C 遭遇 `InternalError` 后请求重定义无关类 | 立即触发全局熔断（`FATAL_JVM_INTERNAL`），后续任何无关类迁移均以 `REJECTED_GLOBAL_CIRCUIT_OPEN` 拒于门外（0 次 `redefineClasses`） |
+| `CM-X29` | 已计算 `identityHashCode` 且持有竞争态 `synchronized` monitor 时迁移 | 迁移前后对象头哈希、锁互斥与迁移字段全部保持一致 |
+| `CM-X30` | 旧方法（obsolete V1）栈帧阻塞直至 Stage C 完成 | 恢复后访问保留字段正常，访问被 Stage C 删除的旧字段清晰抛 `NoSuchFieldError`，无 VM 崩溃 |
+| `CM-X31` | 父子类使用不同迁移世代且其中一个失败 | 合成标记按类隔离命名（`$remold$migGen$<8-hex>`），互不遮蔽、互不串扰 |
+| `CM-X32` | Stage B/C 堆提交成功但报告/台账提交钩子抛异常 | 返回 `ABORTED_REPORT_COMMIT` 并如实保留真实 `migratedCount` 与 `stageA/stageC` 标志，严禁谎报 0 迁移 |
 
 ---
 
-## 8. 分步演进顺序
+## 8. 失败分级、全局熔断与 Runtime 安全边界
+
+### 8.1 严格失败分类与后续行为
+
+| 失败类型 | `FailureSeverity` | `MigrationReport.Status` | 后续行为 |
+|:--|:--|:--|:--|
+| 用户迁移函数抛异常（严格/分块） | `RECOVERABLE` | `ABORTED_EXECUTION` / `ABORTED_PARTIAL_TAINT` | 允许按迁移协议与 `RecoveryPolicy` 恢复 |
+| 达到 `maxFailuresPerRound` | `RECOVERABLE` | `ABORTED_EXECUTION` | 保留 Stage A 与会话台账，允许恢复 |
+| `LayoutGate` / 读者门 / 跨加载器前置冲突拒绝 | `SAFE_REJECT` | `REJECTED_SAFETY_GATE` / `REJECTED_CROSS_LOADER_CONFLICT` / `REJECTED_RECOVERY_PLAN_DRIFT` | 零副作用安全拒绝（不触碰 `redefineClasses`） |
+| 可确认未修改 JVM 状态的重定义拒绝 | `RECOVERABLE` | `ABORTED_STAGE_A` / `ABORTED_STAGE_C` | 按失败协议处理（先确认无 `Dictionary` 污染） |
+| 已知危险路径上的 `JVMTI_ERROR_INTERNAL`（`InternalError`） | `FATAL_GLOBAL_TRIP` | `FATAL_JVM_INTERNAL` | **全局热更新熔断**（`HotSwapCircuitBreaker`），后续一切迁移返回 `REJECTED_GLOBAL_CIRCUIT_OPEN`，要求重启 JVM |
+| 已检测到 `SystemDictionary` 污染 | `FATAL_GLOBAL_TRIP` | `FATAL_DICTIONARY_POISONED` | **全局热更新熔断**，要求重启 JVM |
+| 堆提交成功但报告/台账钩子失败 | `RECOVERABLE` | `ABORTED_REPORT_COMMIT` | 保留真实 `migratedCount` 与 Stage 标志供上层对账 |
+
+### 8.2 三态实例提交协议与每类隔离世代标记
+
+- **每类隔离标记字段**：Stage A 合成标记字段按类内部名隔离为 `$remold$migGen$<8-hex>`（`int`），消除父子类同时处于 Stage A 时的字段遮蔽（`CM-X31`）。
+- **严格三态写序**：`0`（未迁移）→ CAS 写入 `-roundGenId`（`IN_PROGRESS`）→ 零值条件 CAS 写入全部目标字段 → 最后 `putIntVolatile(+roundGenId)`（`COMPLETED`）。严禁在目标字段全部写完前写入 `+roundGenId`（`CM-X22`）；恢复阶段对负值脏态（`migGen < 0`），非幂等配置（`idempotent=false`）一律 `ABORTED_PARTIAL_TAINT` 拒跑（`CM-X21`）。
+
+### 8.3 前置跨定义加载器同名冲突门禁与反射句柄边界
+
+- **前置门禁覆盖子类闭包**：在受影响的 JBR DCEVM 运行时上，结构性重定义前必须通过 `CrossLoaderConflictGate` 扫描 `{targetClass} ∪ loadedSubclasses(targetClass)`；若闭包内任意类与其他定义 `ClassLoader` 中的同名类冲突，必须在 Stage A 前直接拒绝（`REJECTED_CROSS_LOADER_CONFLICT`），不能留待后续重定义失败再熔断。
+- **反射缓存驱逐不等于外部 `Field` 句柄失效（`CM-X26`）**：`ReflectionCacheManager` 驱逐仅清理 JDK 内部 `Class.reflectionData` 缓存，无法令外部库在 V1 或 Stage A 期间已获取并长期缓存的 `java.lang.reflect.Field` 对象失效。当 Stage C 删除旧字段并压缩布局后，复用的旧 `Field` 句柄可能指向过时偏移。集成层须通过 `layoutShiftedAtStageC()` 上报布局漂移告警，并禁止在契约中承诺外部持久化 `Field` 跨 Stage C 压缩布局有效。
+- **上游 JBR 风险边界**（关联上游跟踪，不作为 Remold 内部行为假设）：
+  - `JBR-9548`：enhanced redefinition 在 safepoint 外更新 `SystemDictionary` 相关问题；
+  - `JBR-10785`：Compact Object Headers（`-XX:+UseCompactObjectHeaders`）下已计算 `identityHashCode` 等实例可能残留旧类版本；
+  - `JBR-10786`：enhanced redefinition 后 MDO profiling 数据残留旧类导致 C2 崩溃风险；
+  - `JBR-10900`：并发 enhanced redefinition 引发常量池崩溃或错误结果风险（Remold 必须单飞串行执行 enhanced redefinition）。
+
+---
+
+## 9. 分步演进顺序
 
 演进按三阶段串行推进（具体状态与排期见 [`docs/status.md`](../status.md) §4.1）：
 

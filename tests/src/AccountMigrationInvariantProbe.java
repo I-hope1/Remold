@@ -184,8 +184,11 @@ public final class AccountMigrationInvariantProbe {
 		v2PlainBytes = c2Plain.get(ACCOUNT_NAME);
 
 		verifyInv01To04And08HappyPath();
+		gcUntilNoLoaded(ACCOUNT_NAME);
 		verifyInv05CrossClassLoaderAndClassIsolation();
+		gcUntilNoLoaded(ACCOUNT_NAME);
 		verifyInv06And08FailureSemantics();
+		gcUntilNoLoaded(ACCOUNT_NAME);
 		verifyInv07NoGcRootLeakOrHeapCorruption();
 
 		check("final JVMTI taggedObjectCount == 0", LibTool.taggedObjectCount() == 0);
@@ -270,7 +273,7 @@ public final class AccountMigrationInvariantProbe {
 			report.stageAApplied() && report.stageCApplied()
 				&& fieldAbsent(cls, "balance")
 				&& fieldAbsent(cls, "reserved")
-				&& fieldAbsent(cls, StageAMigrationSkeleton.MIGRATION_GEN_FIELD));
+				&& fieldAbsent(cls, StageAMigrationSkeleton.markerFieldName(cls)));
 
 		Field fAvail = cls.getField("available");
 		Field fFrozen = cls.getField("frozen");
@@ -385,21 +388,34 @@ public final class AccountMigrationInvariantProbe {
 				return MigrationResult.builder().setLong("available", b - r).setLong("frozen", r).build();
 			}
 		)) {
-			// Attempt to migrate loaderB -> MUST NOT match loaderA's registration!
+			// Verify loaderB cannot see loaderA's registry entry at all!
+			check("[INV-05] loaderB registry lookup does not pick up loaderA's binding",
+				RemoldMigrations.lookup(loaderB, ACCOUNT_NAME).isEmpty());
+
+			// Pre-flight Cross-ClassLoader Conflict Gate blocks structural redefine while BOTH loaderA & loaderB
+			// define probe.inv.Account (preventing JBR Dictionary::update_klass poisoning)!
 			SafetyGate cleanGate = buildReadersGate(v1Bytes, v2PlainBytes, auditorNewBytes);
-			MigrationReport rB = CustomMigrationEngine.execute(
-				clsB, v1Bytes, v2PlainBytes, null, cleanGate, RedefineOp.of(inst),
+			MigrationReport rConflict = CustomMigrationEngine.execute(
+				clsA, v1Bytes, v2PlainBytes, null, cleanGate, RedefineOp.of(inst),
 				InstanceCollector.defaultNative(), null
 			);
-			check("[INV-05] loaderB does not pick up loaderA's registered migration (status=" + rB.status() + ")",
-				rB.status() == Status.NO_MIGRATION && loaderACalls.get() == 0);
+			check("[INV-05] pre-flight cross-loader gate rejects simultaneous same-named Account across loaderA/loaderB ("
+				+ rConflict.status() + ")",
+				rConflict.status() == Status.REJECTED_CROSS_LOADER_CONFLICT
+					&& !rConflict.stageAApplied() && loaderACalls.get() == 0);
 
-			// Migrate loaderA -> MUST migrate ONLY loaderA's 2 instances!
+			// Drop loaderB and unload it; once only loaderA defines probe.inv.Account, migration succeeds cleanly!
+			accB1 = null;
+			clsB = null;
+			loaderB = null;
+			gcUntilAtMostOneLoaded(ACCOUNT_NAME);
+
 			MigrationReport rA = CustomMigrationEngine.execute(
 				clsA, v1Bytes, v2PlainBytes, null, cleanGate, RedefineOp.of(inst),
 				InstanceCollector.defaultNative(), null
 			);
-			check("[INV-05] loaderA migrated exactly its own 2 instances (scanned=" + rA.totalScanned() + ")",
+			check("[INV-05] after loaderB unload, loaderA migrated its own 2 instances cleanly (scanned="
+				+ rA.totalScanned() + ")",
 				rA.status() == Status.APPLIED && rA.totalScanned() == 2 && rA.migratedCount() == 2
 					&& loaderACalls.get() == 2);
 			check("[INV-05] loaderA instances migrated cleanly",
@@ -407,11 +423,7 @@ public final class AccountMigrationInvariantProbe {
 					&& clsA.getField("frozen").getLong(accA1) == 200L
 					&& clsA.getField("available").getLong(accA2) == 450L);
 
-			// loaderB and sibling class MUST remain completely untouched on V1!
-			check("[INV-05] loaderB's same-named Account stayed intact on V1",
-				clsB.getField("balance").getInt(accB1) == 9000
-					&& clsB.getField("reserved").getInt(accB1) == 1000
-					&& fieldAbsent(clsB, "available"));
+			// Sibling class MUST remain completely untouched on V1!
 			check("[INV-05] sibling OtherAccount in loaderA stayed completely untouched",
 				siblingCls.getField("balance").getInt(siblingInst) == 777
 					&& "sibling".equals(siblingCls.getField("owner").get(siblingInst)));
@@ -426,6 +438,14 @@ public final class AccountMigrationInvariantProbe {
 	 */
 	private static void verifyInv06And08FailureSemantics() throws Exception {
 		System.out.println("\n--- [INV-06 / INV-08] Failure Semantics & Report Ground-Truth Consistency ---");
+		verifyInv06StrictCase();
+		gcUntilNoLoaded(ACCOUNT_NAME);
+		verifyInv06ChunkedCase();
+		gcUntilNoLoaded(ACCOUNT_NAME);
+		verifyInv06BlockedCase();
+	}
+
+	private static void verifyInv06StrictCase() throws Exception {
 		String fromFp = SchemaFingerprint.compute(v1Bytes);
 		String toFp = SchemaFingerprint.compute(v2PlainBytes);
 		SafetyGate cleanGate = buildReadersGate(v1Bytes, v2PlainBytes, auditorNewBytes);
@@ -465,6 +485,12 @@ public final class AccountMigrationInvariantProbe {
 			check("[INV-06] V1 summary() still works safely at Stage A after abort",
 				"V1:strict-0:bal=1000:res=0".equals(strictCls.getMethod("summary").invoke(strictList.get(0))));
 		}
+	}
+
+	private static void verifyInv06ChunkedCase() throws Exception {
+		String fromFp = SchemaFingerprint.compute(v1Bytes);
+		String toFp = SchemaFingerprint.compute(v2PlainBytes);
+		SafetyGate cleanGate = buildReadersGate(v1Bytes, v2PlainBytes, auditorNewBytes);
 
 		// Case 2: Chunked opt-in mode with 2 invalid accounts out of 10 -> PARTIAL_COMMIT, exact ground truth!
 		ClassLoader chunkLoader = new SingleMapClassLoader(Map.of(ACCOUNT_NAME, v1Bytes));
@@ -508,7 +534,9 @@ public final class AccountMigrationInvariantProbe {
 					&& r.migratedCount() == 8 && r.failedCount() == 2
 					&& actualMigrated == 8 && actualZero == 2);
 		}
+	}
 
+	private static void verifyInv06BlockedCase() throws Exception {
 		// Case 3: Out-of-batch ExternalAuditor still reading Account.balance -> REJECTED_SAFETY_GATE!
 		ClassLoader blockedLoader = new SingleMapClassLoader(Map.of(ACCOUNT_NAME, v1Bytes));
 		Class<?> blockedCls = Class.forName(ACCOUNT_NAME, true, blockedLoader);
@@ -665,6 +693,32 @@ public final class AccountMigrationInvariantProbe {
 		} catch (NoSuchFieldException expected) {
 			return true;
 		}
+	}
+
+	private static void gcUntilNoLoaded(String className) throws Exception {
+		for (int i = 0; i < 40 && countLoaded(className) > 0; i++) {
+			byte[] p = new byte[512 * 1024];
+			if (p.length == 0) System.out.print("");
+			System.gc();
+			Thread.sleep(15);
+		}
+	}
+
+	private static void gcUntilAtMostOneLoaded(String className) throws Exception {
+		for (int i = 0; i < 40 && countLoaded(className) > 1; i++) {
+			byte[] p = new byte[512 * 1024];
+			if (p.length == 0) System.out.print("");
+			System.gc();
+			Thread.sleep(15);
+		}
+	}
+
+	private static int countLoaded(String className) {
+		int n = 0;
+		for (Class<?> c : inst.getAllLoadedClasses()) {
+			if (className.equals(c.getName())) n++;
+		}
+		return n;
 	}
 
 	private static final class SingleMapClassLoader extends ClassLoader {

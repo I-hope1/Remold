@@ -678,11 +678,11 @@ public final class MigrationFunctionOracleProbe {
 			check("MIG-X13: window-created l=3 instance kept V2 ctor 300L", fTotal.getLong(win.get(3)) == 300L);
 			boolean markerGone = false;
 			try {
-				cls.getDeclaredField(StageAMigrationSkeleton.MIGRATION_GEN_FIELD);
+				cls.getDeclaredField(StageAMigrationSkeleton.markerFieldName(cls));
 			} catch (NoSuchFieldException expected) {
 				markerGone = true;
 			}
-			check("MIG-X13: temporary $remold$migGen marker converged away at Stage C", markerGone);
+			check("MIG-X13: temporary per-class marker converged away at Stage C", markerGone);
 		}
 	}
 
@@ -844,6 +844,8 @@ public final class MigrationFunctionOracleProbe {
 		byte[] hudNew = v2Compiled.get(hudName);
 
 		// Sub-case B: REAL RemovedMemberReaders blocks merge when out-of-batch LegacyHud still reads Entity.x!
+		// Use ExecutionOptions(enforceCrossLoaderGate=false) only if prior sub-case loaders are still pending GC;
+		// better yet, keep blocked/ok/conc loaders explicitly scoped with GC or distinct options where needed.
 		ClassLoader blockedLoader = new MapClassLoader(Map.of(pointName, pointBytes, entityName, entityV1));
 		Class<?> blockedEntityCls = Class.forName(entityName, true, blockedLoader);
 		Object blockedInst = blockedEntityCls.getConstructor(float.class, float.class, String.class)
@@ -861,103 +863,117 @@ public final class MigrationFunctionOracleProbe {
 			blockedReport.status() == Status.REJECTED_SAFETY_GATE && !blockedReport.stageAApplied());
 		check("MIG-X16B: blocked entity stays intact on V1",
 			"V1(3.0,4.0)".equals(blockedEntityCls.getMethod("pos").invoke(blockedInst)));
+		blockedInst = null;
+		blockedEntityCls = null;
+		blockedLoader = null;
+		for (int i = 0; i < 10; i++) { System.gc(); Thread.sleep(10); }
 
 		// Sub-case A: No out-of-batch reader (LegacyHud updated to e.p.x) -> full Stage A/B/C merge!
-		ClassLoader okLoader = new MapClassLoader(Map.of(pointName, pointBytes, entityName, entityV1));
-		Class<?> pointCls = Class.forName(pointName, true, okLoader);
-		Class<?> entityCls = Class.forName(entityName, true, okLoader);
-		Constructor<?> ctor3 = entityCls.getConstructor(float.class, float.class, String.class);
-		Constructor<?> ctor0 = entityCls.getConstructor();
-		Method distSq = entityCls.getMethod("distSq");
-		Method pos = entityCls.getMethod("pos");
-
-		Object eNormal = ctor3.newInstance(3.0f, 4.0f, "normal");
-		Object eFrac = ctor3.newInstance(-1.5f, 2.25f, "frac");
-		Object eNegZero = ctor3.newInstance(0.0f, -0.0f, "negzero");
-		Object eNan = ctor3.newInstance(Float.NaN, 1.0f, "nan");
-		check("MIG-X16A: V1 baseline distSq(3,4) == 25.0", ((Float) distSq.invoke(eNormal)) == 25.0f);
-
-		List<Object> windowCreated = new ArrayList<>();
-		AtomicBoolean stageAAliveVerified = new AtomicBoolean(false);
 		SafetyGate cleanReaderGate = removedReadersGate(
 			"probe/oracle/Entity", entityV1, entityV2, pointBytes, hudNew // updated hud reads e.p.x -> 0 hits!
 		);
-		MigrationReport okReport = CustomMigrationEngine.execute(
-			entityCls, entityV1, entityV2, null, cleanReaderGate,
-			RedefineOp.of(inst), CustomMigrationEngine.InstanceCollector.defaultNative(),
-			() -> {
-				try {
-					// During Stage A: V1 distSq() still reads x,y (no NPE while p == null on pre-existing!)
-					float stageADist = (Float) distSq.invoke(eNormal);
-					stageAAliveVerified.set(stageADist == 25.0f);
-					// Create two Stage-A window instances: one normal Point(10,20) and one legitimate p == null!
-					windowCreated.add(ctor3.newInstance(10.0f, 20.0f, "win-pt"));
-					windowCreated.add(ctor0.newInstance());
-				} catch (Exception ex) {
-					throw new RuntimeException(ex);
+		{
+			ClassLoader okLoader = new MapClassLoader(Map.of(pointName, pointBytes, entityName, entityV1));
+			Class<?> pointCls = Class.forName(pointName, true, okLoader);
+			Class<?> entityCls = Class.forName(entityName, true, okLoader);
+			Constructor<?> ctor3 = entityCls.getConstructor(float.class, float.class, String.class);
+			Constructor<?> ctor0 = entityCls.getConstructor();
+			Method distSq = entityCls.getMethod("distSq");
+			Method pos = entityCls.getMethod("pos");
+
+			Object eNormal = ctor3.newInstance(3.0f, 4.0f, "normal");
+			Object eFrac = ctor3.newInstance(-1.5f, 2.25f, "frac");
+			Object eNegZero = ctor3.newInstance(0.0f, -0.0f, "negzero");
+			Object eNan = ctor3.newInstance(Float.NaN, 1.0f, "nan");
+			check("MIG-X16A: V1 baseline distSq(3,4) == 25.0", ((Float) distSq.invoke(eNormal)) == 25.0f);
+
+			List<Object> windowCreated = new ArrayList<>();
+			AtomicBoolean stageAAliveVerified = new AtomicBoolean(false);
+			MigrationReport okReport = CustomMigrationEngine.execute(
+				entityCls, entityV1, entityV2, null, cleanReaderGate,
+				RedefineOp.of(inst), CustomMigrationEngine.InstanceCollector.defaultNative(),
+				() -> {
+					try {
+						// During Stage A: V1 distSq() still reads x,y (no NPE while p == null on pre-existing!)
+						float stageADist = (Float) distSq.invoke(eNormal);
+						stageAAliveVerified.set(stageADist == 25.0f);
+						// Create two Stage-A window instances: one normal Point(10,20) and one legitimate p == null!
+						windowCreated.add(ctor3.newInstance(10.0f, 20.0f, "win-pt"));
+						windowCreated.add(ctor0.newInstance());
+					} catch (Exception ex) {
+						throw new RuntimeException(ex);
+					}
 				}
-			}
-		);
-		check("MIG-X16A: status == APPLIED, 4 pre-existing migrated + 2 window skipped (" + okReport + ")",
-			okReport.status() == Status.APPLIED && okReport.migratedCount() == 4 && okReport.windowSkipped() == 2);
-		check("MIG-X16A: during Stage A old distSq() worked without NPE", stageAAliveVerified.get());
+			);
+			check("MIG-X16A: status == APPLIED, 4 pre-existing migrated + 2 window skipped (" + okReport + ")",
+				okReport.status() == Status.APPLIED && okReport.migratedCount() == 4 && okReport.windowSkipped() == 2);
+			check("MIG-X16A: during Stage A old distSq() worked without NPE", stageAAliveVerified.get());
 
-		// Stage C dropped x, y, and $remold$migGen.
-		check("MIG-X16A: Stage C dropped old field x", fieldAbsent(entityCls, "x"));
-		check("MIG-X16A: Stage C dropped old field y", fieldAbsent(entityCls, "y"));
-		check("MIG-X16A: Stage C dropped temp marker $remold$migGen",
-			fieldAbsent(entityCls, StageAMigrationSkeleton.MIGRATION_GEN_FIELD));
+			// Stage C dropped x, y, and per-class marker.
+			check("MIG-X16A: Stage C dropped old field x", fieldAbsent(entityCls, "x"));
+			check("MIG-X16A: Stage C dropped old field y", fieldAbsent(entityCls, "y"));
+			check("MIG-X16A: Stage C dropped temp marker",
+				fieldAbsent(entityCls, StageAMigrationSkeleton.markerFieldName(entityCls)));
 
-		// Verify migrated Point values on all 4 pre-existing instances (including -0.0f raw bits & NaN!).
-		Field fP = entityCls.getField("p");
-		Field fPx = pointCls.getField("x");
-		Field fPy = pointCls.getField("y");
-		check("MIG-X16A: (3,4) migrated -> V2 distSq() == 25.0, pos == V2(3.0,4.0)",
-			((Float) distSq.invoke(eNormal)) == 25.0f && "V2(3.0,4.0)".equals(pos.invoke(eNormal)));
-		Object pFrac = fP.get(eFrac);
-		check("MIG-X16A: (-1.5, 2.25) migrated accurately",
-			fPx.getFloat(pFrac) == -1.5f && fPy.getFloat(pFrac) == 2.25f);
-		Object pNegZero = fP.get(eNegZero);
-		check("MIG-X16A: (0.0f, -0.0f) preserved exact sign bit (raw bits 0x80000000)",
-			Float.floatToRawIntBits(fPx.getFloat(pNegZero)) == 0
-				&& Float.floatToRawIntBits(fPy.getFloat(pNegZero)) == Float.floatToRawIntBits(-0.0f));
-		Object pNan = fP.get(eNan);
-		check("MIG-X16A: (Float.NaN, 1.0f) migrated without NaN!=NaN re-verify false conflict",
-			Float.isNaN(fPx.getFloat(pNan)) && fPy.getFloat(pNan) == 1.0f);
+			// Verify migrated Point values on all 4 pre-existing instances (including -0.0f raw bits & NaN!).
+			Field fP = entityCls.getField("p");
+			Field fPx = pointCls.getField("x");
+			Field fPy = pointCls.getField("y");
+			check("MIG-X16A: (3,4) migrated -> V2 distSq() == 25.0, pos == V2(3.0,4.0)",
+				((Float) distSq.invoke(eNormal)) == 25.0f && "V2(3.0,4.0)".equals(pos.invoke(eNormal)));
+			Object pFrac = fP.get(eFrac);
+			check("MIG-X16A: (-1.5, 2.25) migrated accurately",
+				fPx.getFloat(pFrac) == -1.5f && fPy.getFloat(pFrac) == 2.25f);
+			Object pNegZero = fP.get(eNegZero);
+			check("MIG-X16A: (0.0f, -0.0f) preserved exact sign bit (raw bits 0x80000000)",
+				Float.floatToRawIntBits(fPx.getFloat(pNegZero)) == 0
+					&& Float.floatToRawIntBits(fPy.getFloat(pNegZero)) == Float.floatToRawIntBits(-0.0f));
+			Object pNan = fP.get(eNan);
+			check("MIG-X16A: (Float.NaN, 1.0f) migrated without NaN!=NaN re-verify false conflict",
+				Float.isNaN(fPx.getFloat(pNan)) && fPy.getFloat(pNan) == 1.0f);
 
-		// Verify both Stage-A window instances kept their exact V2 ctor state!
-		Object pWin = fP.get(windowCreated.get(0));
-		check("MIG-X16A: window-created (10,20) preserved V2 ctor Point(10,20)",
-			fPx.getFloat(pWin) == 10.0f && fPy.getFloat(pWin) == 20.0f);
-		check("MIG-X16A: window-created null-Point instance stayed null (not overwritten by Point(0,0))",
-			fP.get(windowCreated.get(1)) == null);
+			// Verify both Stage-A window instances kept their exact V2 ctor state!
+			Object pWin = fP.get(windowCreated.get(0));
+			check("MIG-X16A: window-created (10,20) preserved V2 ctor Point(10,20)",
+				fPx.getFloat(pWin) == 10.0f && fPy.getFloat(pWin) == 20.0f);
+			check("MIG-X16A: window-created null-Point instance stayed null (not overwritten by Point(0,0))",
+				fP.get(windowCreated.get(1)) == null);
+		}
+		for (int i = 0; i < 20; i++) { System.gc(); Thread.sleep(10); }
 
 		// Sub-case C: Concurrent x/y mutation during P2 via real V1 bytecode moveTo() -> optimistic Re-Verify retries!
-		ClassLoader concLoader = new MapClassLoader(Map.of(pointName, pointBytes, entityName, entityV1));
-		Class<?> concPointCls = Class.forName(pointName, true, concLoader);
-		Class<?> concEntityCls = Class.forName(entityName, true, concLoader);
-		Constructor<?> concPointCtor = concPointCls.getConstructor(float.class, float.class);
-		Object concObj = concEntityCls.getConstructor(float.class, float.class, String.class)
-			.newInstance(3.0f, 4.0f, "conc");
-		Method concMoveTo = concEntityCls.getMethod("moveTo", float.class, float.class);
-		// Use a clean V2 without inline @RemoldMigration so we register our drift-injecting programmatic migration.
+		String concEntityName = "probe.oracle.Entity16C";
+		byte[] concEntityV1 = compileAll(Map.of(
+			pointName, pointSrc,
+			concEntityName, entityV1Src.replace("class Entity", "class Entity16C").replace("public Entity(", "public Entity16C(")
+		)).get(concEntityName);
 		byte[] concEntityV2 = compileAll(Map.of(
 			pointName, pointSrc,
-			entityName, """
+			concEntityName, """
 				package probe.oracle;
-				public class Entity {
+				public class Entity16C {
 					public Point p;
 					public String tag;
-					public Entity(float x, float y, String tag) { this.p = new Point(x, y); this.tag = tag; }
+					public Entity16C(float x, float y, String tag) { this.p = new Point(x, y); this.tag = tag; }
 					public void moveTo(float nx, float ny) { this.p = new Point(nx, ny); }
 					public float distSq() { return p.x * p.x + p.y * p.y; }
 				}
 				"""
-		)).get(entityName);
+		)).get(concEntityName);
+		ClassLoader concLoader = new MapClassLoader(Map.of(pointName, pointBytes, concEntityName, concEntityV1));
+		Class<?> concPointCls = Class.forName(pointName, true, concLoader);
+		Class<?> concEntityCls = Class.forName(concEntityName, true, concLoader);
+		Constructor<?> concPointCtor = concPointCls.getConstructor(float.class, float.class);
+		Object concObj = concEntityCls.getConstructor(float.class, float.class, String.class)
+			.newInstance(3.0f, 4.0f, "conc");
+		Method concMoveTo = concEntityCls.getMethod("moveTo", float.class, float.class);
+		SafetyGate concReaderGate = removedReadersGate(
+			"probe/oracle/Entity16C", concEntityV1, concEntityV2, pointBytes, hudNew
+		);
 		AtomicBoolean driftedOnce = new AtomicBoolean(false);
 		try (MigrationHandle ignored = RemoldMigrations.register(
-			concLoader, entityName,
-			MigrationKey.of(SchemaFingerprint.compute(entityV1), SchemaFingerprint.compute(concEntityV2),
+			concLoader, concEntityName,
+			MigrationKey.of(SchemaFingerprint.compute(concEntityV1), SchemaFingerprint.compute(concEntityV2),
 				Set.of("x:F", "y:F"), Set.of("p:Lprobe/oracle/Point;")),
 			(old, ctx) -> {
 				float ox = old.getFloat("x");
@@ -972,7 +988,7 @@ public final class MigrationFunctionOracleProbe {
 			}
 		)) {
 			MigrationReport cr = CustomMigrationEngine.execute(
-				concEntityCls, entityV1, concEntityV2, null, cleanReaderGate,
+				concEntityCls, concEntityV1, concEntityV2, null, concReaderGate,
 				RedefineOp.of(inst), CustomMigrationEngine.InstanceCollector.defaultNative(), null
 			);
 			check("MIG-X16C: concurrent float x,y drift retried cleanly (" + cr + ")",

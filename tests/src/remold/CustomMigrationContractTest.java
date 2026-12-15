@@ -11,8 +11,12 @@ import org.objectweb.asm.tree.MethodNode;
 import remold.migration.MigrationHandle;
 import remold.migration.MigrationKey;
 import remold.migration.MigrationReport;
+import remold.migration.MigrationReport.FailureSeverity;
+import remold.migration.MigrationReport.Status;
 import remold.migration.MigrationResult;
 import remold.migration.RemoldMigrations;
+import remold.ref.migration.CrossLoaderConflictGate;
+import remold.ref.migration.HotSwapCircuitBreaker;
 import remold.ref.migration.MigrationBinder;
 import remold.ref.migration.SchemaFingerprint;
 import remold.ref.migration.StageAMigrationSkeleton;
@@ -42,6 +46,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -122,42 +127,103 @@ class CustomMigrationContractTest {
 		ClassNode cn = new ClassNode();
 		new ClassReader(stageA).accept(cn, 0);
 
+		String expectedMarker = StageAMigrationSkeleton.markerFieldName("test/skel/Box");
 		boolean hasOldTag = false;
 		boolean hasDerived = false;
 		boolean hasMarker = false;
 		for (FieldNode f : cn.fields) {
 			if ("oldTag".equals(f.name)) hasOldTag = true;
 			if ("derived".equals(f.name)) hasDerived = true;
-			if (StageAMigrationSkeleton.MIGRATION_GEN_FIELD.equals(f.name) && "I".equals(f.desc)) {
+			if (expectedMarker.equals(f.name) && "I".equals(f.desc)) {
 				hasMarker = (f.access & Opcodes.ACC_SYNTHETIC) != 0;
 			}
 		}
 		assertTrue(hasOldTag, "Stage A must retain old field oldTag");
 		assertTrue(hasDerived, "Stage A must include new field derived");
-		assertTrue(hasMarker, "Stage A must inject synthetic int marker field $remold$migGen");
+		assertTrue(hasMarker, "Stage A must inject per-class synthetic int marker field " + expectedMarker);
 
 		int rootWrites = 0;
 		int delegatingWrites = 0;
 		boolean markerBeforeDerivedWrite = false;
 		for (MethodNode mn : cn.methods) {
 			if (!"<init>".equals(mn.name)) continue;
-			int writes = countMarkerPutfields(mn);
+			int writes = countMarkerPutfields(mn, expectedMarker);
 			if ("(I)V".equals(mn.desc)) {
 				rootWrites = writes;
-				markerBeforeDerivedWrite = markerPutPrecedesFieldPut(mn, "derived");
+				markerBeforeDerivedWrite = markerPutPrecedesFieldPut(mn, expectedMarker, "derived");
 			}
 			if ("()V".equals(mn.desc)) delegatingWrites = writes;
 		}
-		assertEquals(1, rootWrites, "Root constructor must write $remold$migGen once immediately after super()");
-		assertTrue(markerBeforeDerivedWrite, "$remold$migGen write must precede constructor body field assignments");
-		assertEquals(0, delegatingWrites, "Delegating this(...) constructor must not write $remold$migGen");
+		assertEquals(1, rootWrites, "Root constructor must write marker once immediately after super()");
+		assertTrue(markerBeforeDerivedWrite, "Marker write must precede constructor body field assignments");
+		assertEquals(0, delegatingWrites, "Delegating this(...) constructor must not write marker");
 
-		// V2 bytes themselves must NOT carry the temporary marker field.
+		// V2 bytes themselves must NOT carry any temporary marker field.
 		ClassNode v2Cn = new ClassNode();
 		new ClassReader(v2).accept(v2Cn, 0);
 		for (FieldNode f : v2Cn.fields) {
-			assertNotEquals(StageAMigrationSkeleton.MIGRATION_GEN_FIELD, f.name);
+			assertFalse(StageAMigrationSkeleton.isMigrationMarkerField(f.name));
 		}
+	}
+
+	@Test
+	void perClassMarkerFieldsNeverCollideAcrossHierarchyAndCrossLoaderGateCoversSubclasses() throws Exception {
+		assertNotEquals(
+			StageAMigrationSkeleton.markerFieldName("pkg/Base"),
+			StageAMigrationSkeleton.markerFieldName("pkg/Child"),
+			"Parent and child Stage A marker field names must be isolated (CM-X31)"
+		);
+
+		Map<String, byte[]> compiled = compileAll(Map.of(
+			"test.clgate.Base", "package test.clgate; public class Base { int a; }",
+			"test.clgate.Sub", "package test.clgate; public class Sub extends Base { int b; }"
+		));
+		ClassLoader loader1 = new ClassLoader(getClass().getClassLoader()) {
+			@Override
+			protected Class<?> findClass(String name) throws ClassNotFoundException {
+				byte[] b = compiled.get(name);
+				if (b != null) return defineClass(name, b, 0, b.length);
+				return super.findClass(name);
+			}
+		};
+		ClassLoader loader2 = new ClassLoader(getClass().getClassLoader()) {
+			@Override
+			protected Class<?> findClass(String name) throws ClassNotFoundException {
+				byte[] b = compiled.get(name);
+				if (b != null) return defineClass(name, b, 0, b.length);
+				return super.findClass(name);
+			}
+		};
+		Class<?> base1 = Class.forName("test.clgate.Base", false, loader1);
+		Class<?> sub1 = Class.forName("test.clgate.Sub", false, loader1);
+		Class<?> sub2 = Class.forName("test.clgate.Sub", false, loader2);
+
+		// Subclass collision ONLY (base2 not in array): redefining base1 must STILL be rejected because sub1 collides with sub2!
+		CrossLoaderConflictGate.Conflict viaSub =
+			CrossLoaderConflictGate.findConflict(base1, new Class<?>[] { base1, sub1, sub2 });
+		assertNotNull(viaSub, "CrossLoaderConflictGate must cover loaded subclasses of targetClass");
+		assertTrue(viaSub.viaSubclass(), "Conflict must report viaSubclass=true");
+		assertEquals("test.clgate.Sub", viaSub.affectedClassName());
+
+		// No collision when only loader1's classes are present.
+		assertNull(CrossLoaderConflictGate.findConflict(base1, new Class<?>[] { base1, sub1 }));
+
+		// Verify strict severity classification on fatal vs recoverable statuses.
+		assertEquals(FailureSeverity.FATAL_GLOBAL_TRIP, Status.FATAL_JVM_INTERNAL.defaultSeverity());
+		assertEquals(FailureSeverity.FATAL_GLOBAL_TRIP, Status.FATAL_DICTIONARY_POISONED.defaultSeverity());
+		assertEquals(FailureSeverity.FATAL_GLOBAL_TRIP, Status.REJECTED_GLOBAL_CIRCUIT_OPEN.defaultSeverity());
+		assertEquals(FailureSeverity.SAFE_REJECT, Status.REJECTED_CROSS_LOADER_CONFLICT.defaultSeverity());
+		assertEquals(FailureSeverity.RECOVERABLE, Status.ABORTED_EXECUTION.defaultSeverity());
+
+		// Verify HotSwapCircuitBreaker preserves first trip root cause and resets cleanly for tests.
+		HotSwapCircuitBreaker.resetForTesting();
+		assertFalse(HotSwapCircuitBreaker.isTripped());
+		HotSwapCircuitBreaker.trip(Status.FATAL_JVM_INTERNAL, "first");
+		HotSwapCircuitBreaker.trip(Status.FATAL_DICTIONARY_POISONED, "second");
+		assertTrue(HotSwapCircuitBreaker.isTripped());
+		assertEquals(Status.FATAL_JVM_INTERNAL, HotSwapCircuitBreaker.state().causeStatus());
+		HotSwapCircuitBreaker.resetForTesting();
+		assertFalse(HotSwapCircuitBreaker.isTripped());
 	}
 
 	@Test
@@ -322,14 +388,14 @@ class CustomMigrationContractTest {
 		assertTrue(res.reason().contains("PH-X03"), "Must reject shadowed superclass field: " + res.reason());
 	}
 
-	private static boolean markerPutPrecedesFieldPut(MethodNode mn, String fieldName) {
+	private static boolean markerPutPrecedesFieldPut(MethodNode mn, String markerName, String fieldName) {
 		int markerPos = -1;
 		int targetPos = -1;
 		int idx = 0;
 		for (AbstractInsnNode insn = mn.instructions.getFirst(); insn != null; insn = insn.getNext(), idx++) {
 			if (insn.getOpcode() == Opcodes.PUTFIELD && insn instanceof FieldInsnNode) {
 				FieldInsnNode fi = (FieldInsnNode) insn;
-				if (StageAMigrationSkeleton.MIGRATION_GEN_FIELD.equals(fi.name) && markerPos < 0) markerPos = idx;
+				if (markerName.equals(fi.name) && markerPos < 0) markerPos = idx;
 				if (fieldName.equals(fi.name) && targetPos < 0) targetPos = idx;
 			}
 		}
@@ -373,12 +439,12 @@ class CustomMigrationContractTest {
 		return res;
 	}
 
-	private static int countMarkerPutfields(MethodNode mn) {
+	private static int countMarkerPutfields(MethodNode mn, String markerName) {
 		int count = 0;
 		for (AbstractInsnNode insn = mn.instructions.getFirst(); insn != null; insn = insn.getNext()) {
 			if (insn.getOpcode() == Opcodes.PUTFIELD && insn instanceof FieldInsnNode) {
 				FieldInsnNode fi = (FieldInsnNode) insn;
-				if (StageAMigrationSkeleton.MIGRATION_GEN_FIELD.equals(fi.name)) count++;
+				if (markerName.equals(fi.name)) count++;
 			}
 		}
 		return count;

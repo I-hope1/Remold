@@ -15,6 +15,16 @@ public final class MigrationConfig {
 	public static final int DEFAULT_CHUNK_SIZE = 1024;
 	public static final int DEFAULT_MAX_FAILURES_PER_ROUND = 8;
 
+	/**
+	 * Policy governing Round 2+ recovery when a previous round aborted at Stage A after partial heap writes.
+	 */
+	public enum RecoveryPolicy {
+		/** Reject recovery if a previous aborted round had partial commits and the plan/function changed. */
+		STRICT_SAME_PLAN,
+		/** Resume from a prior Stage A with the same target schema, skipping instances already marked COMPLETED. */
+		RESUME_PARTIAL
+	}
+
 	private static final MigrationConfig DEFAULTS = builder().build();
 
 	private final boolean chunked;
@@ -26,6 +36,8 @@ public final class MigrationConfig {
 	private final int maxRetries;
 	private final int maxFailuresPerRound;
 	private final boolean abortStageCOnConflict;
+	private final boolean idempotent;
+	private final RecoveryPolicy recoveryPolicy;
 	private final Callable<Object> prepareAction;
 
 	private MigrationConfig(Builder b) {
@@ -38,6 +50,8 @@ public final class MigrationConfig {
 		this.maxRetries = b.maxRetries;
 		this.maxFailuresPerRound = b.maxFailuresPerRound;
 		this.abortStageCOnConflict = b.abortStageCOnConflict;
+		this.idempotent = b.idempotent;
+		this.recoveryPolicy = b.recoveryPolicy;
 		this.prepareAction = b.prepareAction;
 	}
 
@@ -85,6 +99,20 @@ public final class MigrationConfig {
 		return abortStageCOnConflict;
 	}
 
+	/**
+	 * Whether this migration function is safe to re-run on an instance left in {@code IN_PROGRESS}
+	 * ({@code migGen < 0}) by an interrupted prior commit. Defaults to {@code true} for pure
+	 * {@code OldStateSnapshot -> MigrationResult} transforms; set {@code false} for side-effecting
+	 * or non-idempotent migrations so recovery fails closed with {@code ABORTED_PARTIAL_TAINT}.
+	 */
+	public boolean idempotent() {
+		return idempotent;
+	}
+
+	public RecoveryPolicy recoveryPolicy() {
+		return recoveryPolicy;
+	}
+
 	public Callable<Object> prepareAction() {
 		return prepareAction;
 	}
@@ -99,6 +127,8 @@ public final class MigrationConfig {
 		private int maxRetries = DEFAULT_MAX_RETRIES;
 		private int maxFailuresPerRound = DEFAULT_MAX_FAILURES_PER_ROUND;
 		private boolean abortStageCOnConflict = true;
+		private boolean idempotent = true;
+		private RecoveryPolicy recoveryPolicy = RecoveryPolicy.STRICT_SAME_PLAN;
 		private Callable<Object> prepareAction = null;
 
 		private Builder() { }
@@ -152,6 +182,16 @@ public final class MigrationConfig {
 
 		public Builder abortStageCOnConflict(boolean abortStageCOnConflict) {
 			this.abortStageCOnConflict = abortStageCOnConflict;
+			return this;
+		}
+
+		public Builder idempotent(boolean idempotent) {
+			this.idempotent = idempotent;
+			return this;
+		}
+
+		public Builder recoveryPolicy(RecoveryPolicy recoveryPolicy) {
+			this.recoveryPolicy = recoveryPolicy == null ? RecoveryPolicy.STRICT_SAME_PLAN : recoveryPolicy;
 			return this;
 		}
 

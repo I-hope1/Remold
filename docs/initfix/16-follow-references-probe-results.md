@@ -75,3 +75,30 @@
 ## 3. 观测边界说明
 
 - 本实测在 JBR 21.0.8、1 GiB 堆、200k 背景对象与 5 字段目标类下完成；不同 GC（如 ZGC/Shenandoah）或百万级目标实例下的绝对毫秒数会随堆规模变化，但 `FollowReferences` 的全堆边回调、`GetObjectsWithTags` 的 $O(T^2)$ 缩放趋势及 GC Root `referrer_tag_ptr == null` 属 JVMTI 规范与 HotSpot 实现结构性特征。
+
+---
+
+## 4. 后续对抗探针实测读数（JBR 21.0.8 & JBR 25.0.5）
+
+本节补充记录针对双 ClassLoader、循环引用、C2 去优化、并发创建/GC、非幂等部分写入中断与全局熔断的对抗探针实测读数：
+
+- **探针入口**：
+  - [`tests/src/AdversarialCompositeMigrationProbe.java`](../../tests/src/AdversarialCompositeMigrationProbe.java)（`:tests:adversarialCompositeMigrationProbe`）
+  - [`tests/src/AdversarialHardeningProbe.java`](../../tests/src/AdversarialHardeningProbe.java)（`:tests:adversarialHardeningProbe`，覆盖 `CM-X21`~`CM-X32`）
+
+### 4.1 证据状态分级表
+
+| 结论 / 现象 | 证据状态 | 实测读数与观测口径 |
+|:--|:--|:--|
+| 跨 `ClassLoader` 同名重定义导致另一加载器类解析错误 | **已实测** | JBR 21.0.8 & JBR 25.0.5 绕过前置门禁时，`loaderB` 重定义 `probe.adv.Base` 后 `Class.forName("probe.adv.Base", false, loaderA)` 返回 `loaderB` 的类（源码对应 `jvmtiEnhancedRedefineClasses.cpp:723` + `dictionary.cpp:321-334` 无运行期 `entry->instance_klass() == old_klass` 校验） |
+| 后续重定义误判父类变更（`HIERARCHY_CHANGED`） | **已实测** | JBR 21.0.8 & JBR 25.0.5 上对被污染的 `loaderA` 执行 `Child` 重定义抛 `UnsupportedOperationException: attempted to change superclass or interfaces` |
+| 污染后卸载 `loaderB` 触发跨加载器 `SIGSEGV` | **已实测** | JBR 21.0.8 绕过前置门禁、`loaderB` 污染 `loaderA` 并被 GC 完全卸载后，访问 `loaderA` 字段反射触发 `SIGSEGV (si_addr=0x88)` 于 `MemberName.getFieldType -> SharedRuntime::generate_class_cast_message(Klass*, Klass*, Symbol*)+0x68`（`R1=0x0`）；开启默认 `CrossLoaderConflictGate` 后在 Stage A 前以 `REJECTED_CROSS_LOADER_CONFLICT` 拦截，卸载并新建 `loaderC` 全程无污染、无崩溃（`CM-X27`） |
+| 并发 `System.gc()` 撞上 `VM_EnhancedRedefineClasses::doit_prologue()` | **已实测** | JBR 21.0.8 后台 15ms 频率 `System.gc()` 竞态下触发 `java.lang.InternalError`（`JVMTI_ERROR_INTERNAL`）及后续不完整回滚 `SIGSEGV`；接入 `HotSwapCircuitBreaker` 后首次 `InternalError` 即以 `FATAL_JVM_INTERNAL` 熔断全局热更新（`CM-X28`） |
+| JBR 25 + `-XX:+UseCompactObjectHeaders` 旧类版本残留（关联 `JBR-10785`） | **已实测** | JBR 25.0.5 默认对象头下 `CM-X21`~`CM-X32` 12/12 通过；附加 `-XX:+UseCompactObjectHeaders` 运行 `:tests:adversarialHardeningProbe` 时，`CM-X21` Stage C 后 `Field.get` 立即抛出 `IllegalArgumentException: Can not get probe.hard.Pt21 field probe.hard.CounterItem21.point on probe.hard.CounterItem21` |
+| 跨 Stage C 布局压缩复用外部已缓存 `Field` 句柄（`CM-X26`） | **已实测** | `CM-X26` 实测 `Shift26.p` 偏移由 Stage A `40` 压缩至 Stage C `12`，`MigrationReport.layoutShiftedAtStageC() == true`；既有测试中跨 Stage C 复用旧 `Field` 曾触发 `Runtime1::is_instance_of` `SIGSEGV` |
+
+### 4.2 `CM-X21`~`CM-X32` 双版本实测读数
+
+- JBR 21.0.8（默认对象头）：`CM-X21`~`CM-X32` **12/12 通过**，`final JVMTI taggedObjectCount == 0`，`HotSwapCircuitBreaker` 退出时复位清洁。
+- JBR 25.0.5（默认对象头）：`CM-X21`~`CM-X32` **12/12 通过**，`final JVMTI taggedObjectCount == 0`。
+- JBR 25.0.5（`-XX:+UseCompactObjectHeaders`）：`CM-X21` 复现 `JBR-10785` 形态异常（见 4.1）。

@@ -193,7 +193,7 @@ public final class SchemaFingerprint {
 		for (FieldNode f : cn.fields) {
 			if ((f.access & Opcodes.ACC_STATIC) != 0) continue;
 			if ((f.access & Opcodes.ACC_SYNTHETIC) != 0) continue;
-			if (StageAMigrationSkeleton.MIGRATION_GEN_FIELD.equals(f.name)) continue;
+			if (StageAMigrationSkeleton.isMigrationMarkerField(f.name)) continue;
 			boolean isFinal = (f.access & Opcodes.ACC_FINAL) != 0;
 			list.add(new FieldSpec(cn.name, f.name, f.desc, isFinal));
 		}

@@ -1,15 +1,19 @@
 import remold.migration.MigrationConfig;
+import remold.migration.MigrationConfig.RecoveryPolicy;
 import remold.migration.MigrationHandle;
 import remold.migration.MigrationKey;
 import remold.migration.MigrationReport;
+import remold.migration.MigrationReport.FailureSeverity;
 import remold.migration.MigrationReport.Status;
 import remold.migration.MigrationResult;
 import remold.migration.RemoldMigrations;
 import remold.ref.migration.CustomMigrationEngine;
+import remold.ref.migration.CustomMigrationEngine.ExecutionOptions;
 import remold.ref.migration.CustomMigrationEngine.GateVerdict;
 import remold.ref.migration.CustomMigrationEngine.InstanceCollector;
 import remold.ref.migration.CustomMigrationEngine.RedefineOp;
 import remold.ref.migration.CustomMigrationEngine.SafetyGate;
+import remold.ref.migration.HotSwapCircuitBreaker;
 import remold.ref.migration.SchemaFingerprint;
 import remold.ref.migration.StageAMigrationSkeleton;
 import remold.util.LibTool;
@@ -299,17 +303,16 @@ public final class AdversarialCompositeMigrationProbe {
 		//    under concurrent creation + GC (clean baseline before loaderB redefines same-named Base).
 		runWorldARound2(worldA);
 
-		// 5. Phase 4: Run World B (identically named Base/Child in isolated ClassLoader) inside its own stack frame:
-		//    C2 warmup -> Base V1->V2 -> Child V1->V2 chunked partial-commit ABORT ->
-		//    immediate Round 2 recovery (Stage A -> V2) -> verify C2 V2 -> drop all strong refs!
-		UnloadableOutcome worldBOut = runWorldBLifecycleWithPartialAbortAndRecovery(worldA);
+		// 5. Phase 4: Dual ClassLoader same-name collision -> DEFAULT CrossLoaderConflictGate MUST reject
+		//    pre-flight BEFORE Stage A so loaderA's SystemDictionary is NEVER poisoned!
+		//    (Unpatched JBR 21/25 without this gate poisons loaderA's Dictionary and can SIGSEGV in
+		//    MemberName.getFieldType -> SharedRuntime::generate_class_cast_message once loaderB unloads!)
+		verifyPreFlightCrossLoaderRejectionOnSameName(worldA);
 
-		// 6. Phase 5: Probe cross-ClassLoader Dictionary isolation after loaderB redefined same-named Base!
-		//    Upstream JBR 21/25 DCEVM bug (jvmtiEnhancedRedefineClasses.cpp:723 + dictionary.cpp:321-334):
-		//    Dictionary::update_klass has no runtime check for `entry->instance_klass() == old_klass` in product builds,
-		//    so loaderB redefining `probe.adv.Base` silently overwrites loaderA's Dictionary["probe/adv/Base"] with loaderB's Base!
-		//    Verify Remold handles this fail-safely (ABORTED_STAGE_A without corrupting worldA) if the JVM poisoned loaderA.
-		probePostWorldBDictionaryIsolation(worldA);
+		// 6. Phase 5: Run World B with its own isolated class namespace (`probe.advb.*`) inside an isolated
+		//    stack frame so it exercises C2 warmup -> Base V1->V2 -> Child V1->V2 chunked partial-commit ABORT ->
+		//    immediate Round 2 recovery (Stage A -> V2) -> verify C2 V2 -> drop all strong refs cleanly!
+		UnloadableOutcome worldBOut = runWorldBLifecycleWithPartialAbortAndRecovery(worldA);
 
 		// 7. Phase 6: Stop GC stress thread, then force full GC cycles to unload loaderB while keeping
 		//    World A AND ALL MigrationReports from World B strongly alive!
@@ -447,23 +450,81 @@ public final class AdversarialCompositeMigrationProbe {
 	}
 
 	/**
-	 * Runs World B completely inside its own stack frame so returning drops all local strong references
-	 * to loaderB, Base/Child/Point classes, and the cyclic object graph.
+	 * Verifies that when a second ClassLoader loads identically named {@code probe.adv.Base} /
+	 * {@code probe.adv.Child} while {@code worldA} is live, {@link CustomMigrationEngine}'s default
+	 * pre-flight {@code CrossLoaderConflictGate} blocks structural redefinition BEFORE Stage A —
+	 * covering both direct target-class conflict AND affected-subclass conflict — so {@code loaderA}'s
+	 * {@code SystemDictionary} is never poisoned.
+	 */
+	private static void verifyPreFlightCrossLoaderRejectionOnSameName(World worldA) throws Exception {
+		System.out.println("\n--- [Phase 4] Same-Name Dual-ClassLoader Pre-Flight Conflict Gate ---");
+		World sameNameB = createWorld("B-dup", 4);
+		SafetyGate waiveGate = diff -> diff.removed().isEmpty()
+			? GateVerdict.pass() : GateVerdict.waiveNoReaders("adversarial test");
+		try (MigrationHandle ignored = RemoldMigrations.register(
+			sameNameB.loader, BASE_NAME,
+			MigrationKey.of(SchemaFingerprint.compute(baseV1), SchemaFingerprint.compute(baseV2),
+				Set.of("balance:I", "reserved:I"), Set.of("available:J", "frozen:J")),
+			(old, ctx) -> MigrationResult.builder()
+				.setLong("available", (long) old.getInt("balance") - (long) old.getInt("reserved"))
+				.setLong("frozen", old.getInt("reserved"))
+				.build()
+		)) {
+			MigrationReport rBlocked = CustomMigrationEngine.execute(
+				sameNameB.baseCls, baseV1, baseV2, null, waiveGate, RedefineOp.of(inst),
+				InstanceCollector.defaultNative(), null
+			);
+			check("[Phase 4] pre-flight CrossLoaderConflictGate rejects duplicate-name Base BEFORE Stage A ("
+				+ rBlocked.status() + ")",
+				rBlocked.status() == Status.REJECTED_CROSS_LOADER_CONFLICT
+					&& rBlocked.failureSeverity() == FailureSeverity.SAFE_REJECT
+					&& !rBlocked.stageAApplied() && !rBlocked.requiresJvmRestart());
+			check("[Phase 4] loaderA Dictionary[Base] remained 100% unpoisoned",
+				Class.forName(BASE_NAME, false, worldA.loader) == worldA.baseCls);
+		}
+	}
+
+	/**
+	 * Runs World B (using an isolated package {@code probe.advb.*} in its own unloadable ClassLoader)
+	 * completely inside its own stack frame so returning drops all local strong references to loaderB,
+	 * its Base/Child/Point classes, and its cyclic object graph.
 	 */
 	private static UnloadableOutcome runWorldBLifecycleWithPartialAbortAndRecovery(World worldA) throws Exception {
-		System.out.println("\n--- [Phase 4] World B: C2 Warmup -> Partial-Commit Abort -> Immediate Round 2 Recovery ---");
-		World wB = createWorld("B", 12);
+		System.out.println("\n--- [Phase 5] World B (Unloadable Loader): C2 Warmup -> Partial-Commit Abort -> Round 2 Recovery ---");
+		String pkg = "probe.advb";
+		String ptNameB = pkg + ".Point";
+		String baseNameB = pkg + ".Base";
+		String childNameB = pkg + ".Child";
+		String hotNameB = pkg + ".HotDriver";
+		Map<String, byte[]> b1 = compileAll(Map.of(
+			ptNameB, POINT_SRC.replace("package probe.adv;", "package " + pkg + ";"),
+			baseNameB, BASE_V1_SRC.replace("package probe.adv;", "package " + pkg + ";"),
+			childNameB, CHILD_V1_SRC.replace("package probe.adv;", "package " + pkg + ";"),
+			hotNameB, HOT_SRC.replace("package probe.adv;", "package " + pkg + ";")
+		));
+		Map<String, byte[]> b2 = compileAll(Map.of(
+			ptNameB, POINT_SRC.replace("package probe.adv;", "package " + pkg + ";"),
+			baseNameB, BASE_V2_SRC.replace("package probe.adv;", "package " + pkg + ";"),
+			childNameB, CHILD_V2_SRC.replace("package probe.adv;", "package " + pkg + ";"),
+			hotNameB, HOT_SRC.replace("package probe.adv;", "package " + pkg + ";")
+		));
+		byte[] bBaseV1 = b1.get(baseNameB);
+		byte[] bBaseV2 = b2.get(baseNameB);
+		byte[] bChildV1 = b1.get(childNameB);
+		byte[] bChildV2 = b2.get(childNameB);
+
+		World wB = createWorldFromBytes("B", 12, ptNameB, baseNameB, childNameB, hotNameB,
+			b1.get(ptNameB), bBaseV1, bChildV1, b1.get(hotNameB));
 		long warmB = (Long) wB.hotRunLoop.invoke(null, wB.preChildren.get(0), 200_000);
-		check("[Phase 4] World B C2-warmed V1 hot loop == 925 * 200_000", warmB == 925L * 200_000L);
+		check("[Phase 5] World B C2-warmed V1 hot loop == 925 * 200_000", warmB == 925L * 200_000L);
 
 		List<MigrationReport> reports = new ArrayList<>();
 		SafetyGate waiveGate = diff -> diff.removed().isEmpty()
 			? GateVerdict.pass() : GateVerdict.waiveNoReaders("adversarial test");
 
-		// Step 3a: Migrate World B Base V1 -> V2 cleanly.
 		try (MigrationHandle ignored = RemoldMigrations.register(
-			wB.loader, BASE_NAME,
-			MigrationKey.of(SchemaFingerprint.compute(baseV1), SchemaFingerprint.compute(baseV2),
+			wB.loader, baseNameB,
+			MigrationKey.of(SchemaFingerprint.compute(bBaseV1), SchemaFingerprint.compute(bBaseV2),
 				Set.of("balance:I", "reserved:I"), Set.of("available:J", "frozen:J")),
 			(old, ctx) -> {
 				long b = old.getInt("balance");
@@ -472,31 +533,26 @@ public final class AdversarialCompositeMigrationProbe {
 			}
 		)) {
 			MigrationReport rBaseB = CustomMigrationEngine.execute(
-				wB.baseCls, baseV1, baseV2, null, waiveGate, RedefineOp.of(inst),
+				wB.baseCls, bBaseV1, bBaseV2, null, waiveGate, RedefineOp.of(inst),
 				InstanceCollector.defaultNative(), null
 			);
 			reports.add(rBaseB);
-			check("[Phase 4a] World B Base V1->V2 applied (" + rBaseB + ")", rBaseB.status() == Status.APPLIED);
+			check("[Phase 5a] World B Base V1->V2 applied (" + rBaseB + ")", rBaseB.status() == Status.APPLIED);
 		}
 
-		// Step 3b: World B Child V1 -> V2 in CHUNKED mode:
+		// Step 5b: World B Child V1 -> V2 in CHUNKED mode:
 		// First chunk (4 instances) commits Point p to heap, then instances #4 and #5 throw -> hits maxFailures=2 -> ABORT at Stage A!
-		Function<String, byte[]> superV2 = internal -> "probe/adv/Base".equals(internal) ? baseV2 : null;
+		Function<String, byte[]> superV2 = internal -> "probe/advb/Base".equals(internal) ? bBaseV2 : null;
 		Constructor<?> pointCtorB = wB.pointCls.getConstructor(float.class, float.class);
-		AtomicReference<byte[]> capturedStageABytes = new AtomicReference<>();
-		RedefineOp capturingRedef = (c, bytes) -> {
-			if (capturedStageABytes.get() == null) capturedStageABytes.set(bytes);
-			inst.redefineClasses(new ClassDefinition(c, bytes));
-		};
 		List<Object> r1WindowB = new ArrayList<>();
 		AtomicInteger callIdx = new AtomicInteger();
 
 		MigrationConfig failingChunkCfg = MigrationConfig.builder()
 			.chunked(true).chunkSize(4).maxFailuresPerRound(2).build();
 		try (MigrationHandle ignored = RemoldMigrations.register(
-			wB.loader, CHILD_NAME,
-			MigrationKey.of(SchemaFingerprint.compute(childV1, superV2), SchemaFingerprint.compute(childV2, superV2),
-				Set.of("x:F", "y:F"), Set.of("p:Lprobe/adv/Point;")),
+			wB.loader, childNameB,
+			MigrationKey.of(SchemaFingerprint.compute(bChildV1, superV2), SchemaFingerprint.compute(bChildV2, superV2),
+				Set.of("x:F", "y:F"), Set.of("p:Lprobe/advb/Point;")),
 			(old, ctx) -> {
 				int idx = callIdx.getAndIncrement();
 				if (idx >= 4) {
@@ -509,11 +565,10 @@ public final class AdversarialCompositeMigrationProbe {
 			failingChunkCfg
 		)) {
 			MigrationReport rAbort = CustomMigrationEngine.execute(
-				wB.childCls, childV1, childV2, superV2, waiveGate, capturingRedef,
+				wB.childCls, bChildV1, bChildV2, superV2, waiveGate, RedefineOp.of(inst),
 				InstanceCollector.defaultNative(),
 				() -> {
 					try {
-						// Create 2 window instances during Round 1's Stage A (they get gen = G1 and V2 ctor Point(7,8))!
 						r1WindowB.add(wB.childCtor.newInstance(3000, 100, "winB-R1-0", 7.0f, 8.0f));
 						r1WindowB.add(wB.childCtor.newInstance(3001, 100, "winB-R1-1", 7.0f, 8.0f));
 					} catch (Exception e) {
@@ -522,35 +577,23 @@ public final class AdversarialCompositeMigrationProbe {
 				}
 			);
 			reports.add(rAbort);
-			check("[Phase 4b] World B Child chunked migration wrote 4 partial instances then aborted at Stage A (" + rAbort + ")",
+			check("[Phase 5b] World B Child chunked migration wrote 4 partial instances then aborted at Stage A (" + rAbort + ")",
 				rAbort.status() == Status.ABORTED_EXECUTION
 					&& rAbort.stageAApplied() && !rAbort.stageCApplied()
 					&& rAbort.migratedCount() == 4 && rAbort.failedCount() == 2);
 		}
 
-		// Verify actual partial heap state right after abort: 4 pre-existing have Point != null, 8 still have p == null,
-		// AND V1 metric() STILL works safely on all 12 without NPE!
 		Field fPb = wB.childCls.getField("p");
 		int nonNullAfterAbort = 0;
 		for (Object c : wB.preChildren) {
 			if (fPb.get(c) != null) nonNullAfterAbort++;
 		}
-		check("[Phase 4b] partial heap state matches report (4 non-null Point, 8 still null)", nonNullAfterAbort == 4);
+		check("[Phase 5b] partial heap state matches report (4 non-null Point, 8 still null)", nonNullAfterAbort == 4);
 		long stageAMetric = (Long) wB.hotRunLoop.invoke(null, wB.preChildren.get(0), 10_000);
-		check("[Phase 4b] World B V1 hot loop still works safely at Stage A after partial abort",
+		check("[Phase 5b] World B V1 hot loop still works safely at Stage A after partial abort",
 			stageAMetric == 925L * 10_000L);
 
-		// Step 3c: IMMEDIATELY trigger Round 2 recovery on World B (from Round 1's Stage A -> V2)
-		// with fixed migration function + concurrent creator!
-		// Note: Stage A already has `p` in its field table (from Round 1), so from Stage A -> V2, `p` is NOT in diff.added().
-		// Recovering from an aborted Stage A to V2 re-uses the original V1 baseline schema contract (since Stage C never landed)
-		// while passing the live Stage A bytes to StageAMigrationSkeleton so monotonic roundGenId = G2 advances!
-		// Here we test direct recovery executing from v1 logical diff (oldBytes=childV1, newBytes=childV2) where
-		// StageAMigrationSkeleton builds fresh Stage A with G2 != G1:
-		// - 4 instances already committed in Round 1 keep their valid Point via conditional CAS (p != null skipped safely);
-		// - 8 remaining instances get migrated to their exact Point;
-		// - 2 Round-1 window instances (gen = G1, p = Point(7,8)) keep their Point(7,8) via conditional CAS;
-		// - Concurrent Round-2 window instances (gen = G2) are skipped by monotonic $remold$migGen == G2!
+		// Step 5c: Immediate Round 2 recovery with RecoveryPolicy.RESUME_PARTIAL + concurrent creator!
 		List<Object> r2WindowB = Collections.synchronizedList(new ArrayList<>());
 		AtomicBoolean creatingB = new AtomicBoolean(true);
 		Thread creatorB = new Thread(() -> {
@@ -561,7 +604,7 @@ public final class AdversarialCompositeMigrationProbe {
 					seq++;
 					Thread.sleep(1);
 				} catch (Throwable t) {
-					fail("[Phase 4c] World B Round 2 creator threw: " + t);
+					fail("[Phase 5c] World B Round 2 creator threw: " + t);
 					break;
 				}
 			}
@@ -570,28 +613,27 @@ public final class AdversarialCompositeMigrationProbe {
 		creatorB.start();
 
 		try (MigrationHandle ignored = RemoldMigrations.register(
-			wB.loader, CHILD_NAME,
-			MigrationKey.of(SchemaFingerprint.compute(childV1, superV2), SchemaFingerprint.compute(childV2, superV2),
-				Set.of("x:F", "y:F"), Set.of("p:Lprobe/adv/Point;")),
+			wB.loader, childNameB,
+			MigrationKey.of(SchemaFingerprint.compute(bChildV1, superV2), SchemaFingerprint.compute(bChildV2, superV2),
+				Set.of("x:F", "y:F"), Set.of("p:Lprobe/advb/Point;")),
 			(old, ctx) -> MigrationResult.builder()
 				.setRef("p", pointCtorB.newInstance(old.getFloat("x"), old.getFloat("y")))
 				.build(),
-			MigrationConfig.builder().precomputeLimit(50_000).maxInstances(100_000).build()
+			MigrationConfig.builder().precomputeLimit(50_000).maxInstances(100_000)
+				.recoveryPolicy(RecoveryPolicy.RESUME_PARTIAL).build()
 		)) {
 			MigrationReport rRecover = CustomMigrationEngine.execute(
-				wB.childCls, childV1, childV2, superV2, waiveGate, RedefineOp.of(inst),
+				wB.childCls, bChildV1, bChildV2, superV2, waiveGate, RedefineOp.of(inst),
 				InstanceCollector.defaultNative(), null
 			);
 			reports.add(rRecover);
-			check("[Phase 4c] World B immediate Round 2 recovery succeeded (" + rRecover + ")",
-				rRecover.status() == Status.APPLIED && rRecover.stageCApplied());
+			check("[Phase 5c] World B immediate Round 2 recovery succeeded skipping already-completed R1 instances (" + rRecover + ")",
+				rRecover.status() == Status.APPLIED && rRecover.stageCApplied() && rRecover.migratedCount() == 8);
 		}
 
 		creatingB.set(false);
 		creatorB.join(2000);
 
-		// Verify ALL 12 pre-existing World B instances + 2 R1 window instances + all R2 window instances are 100% consistent!
-		// Re-fetch Field handles AFTER Stage C (Stage C dropped x, y, $remold$migGen and re-laid out Child's offsets!).
 		Field fPbAfterC = wB.childCls.getField("p");
 		Field fPxB = wB.pointCls.getField("x");
 		Field fPyB = wB.pointCls.getField("y");
@@ -610,22 +652,19 @@ public final class AdversarialCompositeMigrationProbe {
 				bOk++;
 			}
 		}
-		check("[Phase 4c] World B all 12 pre-existing cyclic instances intact after partial-abort + Round 2 recovery ("
+		check("[Phase 5c] World B all 12 pre-existing cyclic instances intact after partial-abort + Round 2 recovery ("
 			+ bOk + "/12)", bOk == 12);
-		check("[Phase 4c] World B Round 1 window instances kept Point(7,8)",
+		check("[Phase 5c] World B Round 1 window instances kept Point(7,8)",
 			fPxB.getFloat(fPbAfterC.get(r1WindowB.get(0))) == 7.0f && fPyB.getFloat(fPbAfterC.get(r1WindowB.get(0))) == 8.0f);
-		check("[Phase 4c] World B dropped old x, y, $remold$migGen at Stage C",
+		check("[Phase 5c] World B dropped old x, y, and per-class marker at Stage C",
 			fieldAbsent(wB.childCls, "x") && fieldAbsent(wB.childCls, "y")
-				&& fieldAbsent(wB.childCls, StageAMigrationSkeleton.MIGRATION_GEN_FIELD));
+				&& fieldAbsent(wB.childCls, StageAMigrationSkeleton.markerFieldName(wB.childCls)));
 
 		long bV2Hot = (Long) wB.hotRunLoop.invoke(null, wB.preChildren.get(0), 100_000);
-		check("[Phase 4c] World B C2 hot loop after Round 2 recovery == 925 * 100_000", bV2Hot == 925L * 100_000L);
-
-		// Confirm World A was completely unaffected by World B's abort & recovery!
-		check("[Phase 4c] World A still unaffected on V3 after World B chaos",
+		check("[Phase 5c] World B C2 hot loop after Round 2 recovery == 925 * 100_000", bV2Hot == 925L * 100_000L);
+		check("[Phase 5c] World A still unaffected on V3 after World B chaos",
 			((Long) worldA.hotRunLoop.invoke(null, worldA.preChildren.get(0), 10_000)) == 9007L * 10_000L);
 
-		// Note: we deliberately did NOT leave any unclosed lambda capturing wB.loader (all handles closed via try-with-resources).
 		return new UnloadableOutcome(
 			new WeakReference<>(wB.loader),
 			new WeakReference<>(wB.baseCls),
@@ -694,8 +733,13 @@ public final class AdversarialCompositeMigrationProbe {
 					w.childCls, childV3, childV4, superV2, SafetyGate.defaultConservative(),
 					RedefineOp.of(inst), InstanceCollector.defaultNative(), null
 				);
-				check("[Phase 5] JBR-poisoned World A Child redefine fails closed at Stage A without crash (" + r4 + ")",
-					r4.status() == Status.ABORTED_STAGE_A && !r4.stageAApplied() && !r4.stageCApplied());
+				check("[Phase 5] JBR-poisoned World A trips FATAL_DICTIONARY_POISONED global breaker (" + r4 + ")",
+					r4.status() == Status.FATAL_DICTIONARY_POISONED
+						&& r4.failureSeverity() == FailureSeverity.FATAL_GLOBAL_TRIP
+						&& r4.requiresJvmRestart()
+						&& HotSwapCircuitBreaker.isTripped()
+						&& !r4.stageAApplied() && !r4.stageCApplied());
+				HotSwapCircuitBreaker.resetForTesting();
 			}
 		} else {
 			check("[Phase 5] loaderA Dictionary[Base] remained isolated from loaderB",
@@ -745,16 +789,25 @@ public final class AdversarialCompositeMigrationProbe {
 	}
 
 	private static World createWorld(String tag, int childCount) throws Exception {
+		return createWorldFromBytes(tag, childCount, POINT_NAME, BASE_NAME, CHILD_NAME, HOT_NAME,
+			pointBytes, baseV1, childV1, hotBytes);
+	}
+
+	private static World createWorldFromBytes(
+		String tag, int childCount,
+		String ptName, String bName, String cName, String hName,
+		byte[] ptB, byte[] bB, byte[] cB, byte[] hB
+	) throws Exception {
 		ClassLoader loader = new MapLoader(Map.of(
-			POINT_NAME, pointBytes,
-			BASE_NAME, baseV1,
-			CHILD_NAME, childV1,
-			HOT_NAME, hotBytes
+			ptName, ptB,
+			bName, bB,
+			cName, cB,
+			hName, hB
 		));
-		Class<?> pointCls = Class.forName(POINT_NAME, true, loader);
-		Class<?> baseCls = Class.forName(BASE_NAME, true, loader);
-		Class<?> childCls = Class.forName(CHILD_NAME, true, loader);
-		Class<?> hotCls = Class.forName(HOT_NAME, true, loader);
+		Class<?> pointCls = Class.forName(ptName, true, loader);
+		Class<?> baseCls = Class.forName(bName, true, loader);
+		Class<?> childCls = Class.forName(cName, true, loader);
+		Class<?> hotCls = Class.forName(hName, true, loader);
 
 		Constructor<?> baseCtor = baseCls.getConstructor(int.class, int.class, String.class);
 		Constructor<?> childCtor = childCls.getConstructor(int.class, int.class, String.class, float.class, float.class);

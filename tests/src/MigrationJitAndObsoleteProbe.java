@@ -90,7 +90,8 @@ public final class MigrationJitAndObsoleteProbe {
 	private static void testR1ClinitInFlightVsNeverInitialized() throws Exception {
 		System.out.println("\n--- [R1] <clinit> In-Flight Guard vs Truly Uninitialized Control ---");
 		String barrierName = "probe.jit.ClinitBarrier";
-		String targetName = "probe.jit.SlowInit";
+		String targetNameInFlight = "probe.jit.SlowInitInFlight";
+		String targetNameNever = "probe.jit.SlowInitNever";
 
 		Map<String, byte[]> v1Map = compileAll(Map.of(
 			barrierName, """
@@ -101,9 +102,19 @@ public final class MigrationJitAndObsoleteProbe {
 					public static final CountDownLatch RELEASE = new CountDownLatch(1);
 				}
 				""",
-			targetName, """
+			targetNameInFlight, """
 				package probe.jit;
-				public class SlowInit {
+				public class SlowInitInFlight {
+					static {
+						ClinitBarrier.ENTERED.countDown();
+						try { ClinitBarrier.RELEASE.await(); } catch (InterruptedException ignored) { }
+					}
+					public int a = 1;
+				}
+				""",
+			targetNameNever, """
+				package probe.jit;
+				public class SlowInitNever {
 					static {
 						ClinitBarrier.ENTERED.countDown();
 						try { ClinitBarrier.RELEASE.await(); } catch (InterruptedException ignored) { }
@@ -112,7 +123,7 @@ public final class MigrationJitAndObsoleteProbe {
 				}
 				"""
 		));
-		byte[] v2 = compileAll(Map.of(
+		Map<String, byte[]> v2Map = compileAll(Map.of(
 			barrierName, """
 				package probe.jit;
 				import java.util.concurrent.CountDownLatch;
@@ -121,38 +132,46 @@ public final class MigrationJitAndObsoleteProbe {
 					public static final CountDownLatch RELEASE = new CountDownLatch(1);
 				}
 				""",
-			targetName, """
+			targetNameInFlight, """
 				package probe.jit;
-				public class SlowInit {
+				public class SlowInitInFlight {
+					public int a = 1;
+					public long b;
+				}
+				""",
+			targetNameNever, """
+				package probe.jit;
+				public class SlowInitNever {
 					public int a = 1;
 					public long b;
 				}
 				"""
-		)).get(targetName);
+		));
 
 		// Case 1A: <clinit> actively in-flight on another thread -> MUST return ABORTED_INITIALIZING (withhold Stage A/C)!
 		ClassLoader loaderInFlight = new MapLoader(v1Map);
 		Class<?> barrierCls = Class.forName(barrierName, true, loaderInFlight);
-		Class<?> clsInFlight = Class.forName(targetName, false, loaderInFlight);
+		Class<?> clsInFlight = Class.forName(targetNameInFlight, false, loaderInFlight);
 		CountDownLatch entered = (CountDownLatch) barrierCls.getField("ENTERED").get(null);
 		CountDownLatch release = (CountDownLatch) barrierCls.getField("RELEASE").get(null);
 
 		Thread initThread = new Thread(() -> {
 			try {
-				Class.forName(targetName, true, loaderInFlight);
+				Class.forName(targetNameInFlight, true, loaderInFlight);
 			} catch (Throwable ignored) { }
 		}, "r1-clinit-thread");
 		initThread.setDaemon(true);
 		initThread.start();
 		check("[R1] background thread entered <clinit>", entered.await(5, TimeUnit.SECONDS));
 
-		String fromFp = SchemaFingerprint.compute(v1Map.get(targetName));
-		String toFp = SchemaFingerprint.compute(v2);
+		String fromFpInFlight = SchemaFingerprint.compute(v1Map.get(targetNameInFlight));
+		String toFpInFlight = SchemaFingerprint.compute(v2Map.get(targetNameInFlight));
 		try (MigrationHandle ignored = RemoldMigrations.register(
-			loaderInFlight, targetName, MigrationKey.of(fromFp, toFp),
+			loaderInFlight, targetNameInFlight, MigrationKey.of(fromFpInFlight, toFpInFlight),
 			(old, ctx) -> MigrationResult.builder().setLong("b", 42L).build()
 		)) {
-			MigrationReport r = CustomMigrationEngine.execute(clsInFlight, v1Map.get(targetName), v2, inst);
+			MigrationReport r = CustomMigrationEngine.execute(
+				clsInFlight, v1Map.get(targetNameInFlight), v2Map.get(targetNameInFlight), inst);
 			check("[R1] <clinit> in flight returns ABORTED_INITIALIZING without applying Stage C (" + r + ")",
 				r.status() == Status.ABORTED_INITIALIZING && !r.stageCApplied());
 		} finally {
@@ -162,12 +181,15 @@ public final class MigrationJitAndObsoleteProbe {
 
 		// Case 1B: Control — truly never initialized (no thread in <clinit>) -> SKIPPED_UNINITIALIZED & Stage C succeeds!
 		ClassLoader loaderNever = new MapLoader(v1Map);
-		Class<?> clsNever = Class.forName(targetName, false, loaderNever);
+		Class<?> clsNever = Class.forName(targetNameNever, false, loaderNever);
+		String fromFpNever = SchemaFingerprint.compute(v1Map.get(targetNameNever));
+		String toFpNever = SchemaFingerprint.compute(v2Map.get(targetNameNever));
 		try (MigrationHandle ignored = RemoldMigrations.register(
-			loaderNever, targetName, MigrationKey.of(fromFp, toFp),
+			loaderNever, targetNameNever, MigrationKey.of(fromFpNever, toFpNever),
 			(old, ctx) -> MigrationResult.builder().setLong("b", 42L).build()
 		)) {
-			MigrationReport rNever = CustomMigrationEngine.execute(clsNever, v1Map.get(targetName), v2, inst);
+			MigrationReport rNever = CustomMigrationEngine.execute(
+				clsNever, v1Map.get(targetNameNever), v2Map.get(targetNameNever), inst);
 			check("[R1] control (truly never initialized) skips migration and commits Stage C (" + rNever + ")",
 				rNever.status() == Status.SKIPPED_UNINITIALIZED && rNever.stageAApplied() && rNever.stageCApplied());
 		}

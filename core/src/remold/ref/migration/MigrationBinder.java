@@ -200,6 +200,11 @@ public final class MigrationBinder {
 					+ " writes do not match newly added fields in target schema";
 				continue;
 			}
+			String shadowed = findShadowedSuperField(resolvedWrites.keySet(), diff.oldFields(), oldHierarchy);
+			if (shadowed != null) {
+				return new BindResult(OutcomeKind.INVALID_BINDING, null, fromSchema, toSchema,
+					"Target write field '" + shadowed + "' shadows an inherited superclass field (PH-X03 forbidden)");
+			}
 
 			// Cycle check: inline migration must not GETFIELD target write fields on its own class.
 			String cycleField = findTargetFieldCycle(newCn, mn, resolvedWrites.keySet());
@@ -244,6 +249,11 @@ public final class MigrationBinder {
 				return new BindResult(OutcomeKind.INVALID_BINDING, null, fromSchema, toSchema,
 					"Programmatic migration writes do not match newly added fields");
 			}
+			String shadowed = findShadowedSuperField(resolvedWrites.keySet(), diff.oldFields(), oldHierarchy);
+			if (shadowed != null) {
+				return new BindResult(OutcomeKind.INVALID_BINDING, null, fromSchema, toSchema,
+					"Target write field '" + shadowed + "' shadows an inherited superclass field (PH-X03 forbidden)");
+			}
 			matched.add(new ResolvedMigration(
 				fromSchema, toSchema, resolvedReads, resolvedWrites, entry.config(), entry.function(), null, null
 			));
@@ -261,6 +271,19 @@ public final class MigrationBinder {
 			return new BindResult(OutcomeKind.SCHEMA_MISMATCH, null, fromSchema, toSchema, mismatchDetail);
 		}
 		return new BindResult(OutcomeKind.NO_MIGRATION, null, fromSchema, toSchema, "");
+	}
+
+	private static String findShadowedSuperField(
+		Set<String> writeNames,
+		Map<String, SchemaFingerprint.FieldSpec> oldDeclared,
+		Map<String, SchemaFingerprint.FieldSpec> oldHierarchy
+	) {
+		for (String name : writeNames) {
+			if (!oldDeclared.containsKey(name) && oldHierarchy.containsKey(name)) {
+				return name;
+			}
+		}
+		return null;
 	}
 
 	private static Map<String, SchemaFingerprint.FieldSpec> matchReadDecls(

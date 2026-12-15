@@ -128,23 +128,28 @@ class CustomMigrationContractTest {
 		for (FieldNode f : cn.fields) {
 			if ("oldTag".equals(f.name)) hasOldTag = true;
 			if ("derived".equals(f.name)) hasDerived = true;
-			if (StageAMigrationSkeleton.MIGRATION_GEN_FIELD.equals(f.name) && "B".equals(f.desc)) {
+			if (StageAMigrationSkeleton.MIGRATION_GEN_FIELD.equals(f.name) && "I".equals(f.desc)) {
 				hasMarker = (f.access & Opcodes.ACC_SYNTHETIC) != 0;
 			}
 		}
 		assertTrue(hasOldTag, "Stage A must retain old field oldTag");
 		assertTrue(hasDerived, "Stage A must include new field derived");
-		assertTrue(hasMarker, "Stage A must inject synthetic byte marker field $remold$migGen");
+		assertTrue(hasMarker, "Stage A must inject synthetic int marker field $remold$migGen");
 
 		int rootWrites = 0;
 		int delegatingWrites = 0;
+		boolean markerBeforeDerivedWrite = false;
 		for (MethodNode mn : cn.methods) {
 			if (!"<init>".equals(mn.name)) continue;
 			int writes = countMarkerPutfields(mn);
-			if ("(I)V".equals(mn.desc)) rootWrites = writes;
+			if ("(I)V".equals(mn.desc)) {
+				rootWrites = writes;
+				markerBeforeDerivedWrite = markerPutPrecedesFieldPut(mn, "derived");
+			}
 			if ("()V".equals(mn.desc)) delegatingWrites = writes;
 		}
-		assertEquals(1, rootWrites, "Root constructor must write $remold$migGen once before RETURN");
+		assertEquals(1, rootWrites, "Root constructor must write $remold$migGen once immediately after super()");
+		assertTrue(markerBeforeDerivedWrite, "$remold$migGen write must precede constructor body field assignments");
 		assertEquals(0, delegatingWrites, "Delegating this(...) constructor must not write $remold$migGen");
 
 		// V2 bytes themselves must NOT carry the temporary marker field.
@@ -265,6 +270,107 @@ class CustomMigrationContractTest {
 			assertNotEquals(ClassLoader.class, t, "MigrationReport must not hold ClassLoader");
 			assertNotEquals(Object.class, t, "MigrationReport must not hold arbitrary Object references");
 		}
+	}
+
+	@Test
+	void binderRejectsShadowedSuperclassFieldPhX03() throws Exception {
+		Map<String, byte[]> compiled = compileAll(Map.of(
+			"test.shadow.Base", """
+				package test.shadow;
+				public class Base {
+					public int shared = 10;
+				}
+				""",
+			"test.shadow.Sub", """
+				package test.shadow;
+				public class Sub extends Base {
+					public int own = 1;
+				}
+				"""
+		));
+		byte[] baseBytes = compiled.get("test.shadow.Base");
+		byte[] subV1 = compiled.get("test.shadow.Sub");
+		byte[] subV2Shadow = compileAll(Map.of(
+			"test.shadow.Base", """
+				package test.shadow;
+				public class Base {
+					public int shared = 10;
+				}
+				""",
+			"test.shadow.Sub", """
+				package test.shadow;
+				import remold.annotation.RemoldMigration;
+				import remold.migration.MigrationContext;
+				import remold.migration.MigrationResult;
+				import remold.migration.OldStateSnapshot;
+				public class Sub extends Base {
+					public int own = 1;
+					public int shared;
+					@RemoldMigration(reads = { "own:I" }, writes = { "shared:I" })
+					private static MigrationResult mig(OldStateSnapshot old, MigrationContext ctx) {
+						return MigrationResult.builder().setInt("shared", old.getInt("own") * 5).build();
+					}
+				}
+				"""
+		)).get("test.shadow.Sub");
+
+		MigrationBinder.BindResult res = MigrationBinder.resolve(
+			getClass().getClassLoader(), "test.shadow.Sub", subV1, subV2Shadow,
+			internal -> "test/shadow/Base".equals(internal) ? baseBytes : null
+		);
+		assertEquals(MigrationBinder.OutcomeKind.INVALID_BINDING, res.kind());
+		assertTrue(res.reason().contains("PH-X03"), "Must reject shadowed superclass field: " + res.reason());
+	}
+
+	private static boolean markerPutPrecedesFieldPut(MethodNode mn, String fieldName) {
+		int markerPos = -1;
+		int targetPos = -1;
+		int idx = 0;
+		for (AbstractInsnNode insn = mn.instructions.getFirst(); insn != null; insn = insn.getNext(), idx++) {
+			if (insn.getOpcode() == Opcodes.PUTFIELD && insn instanceof FieldInsnNode) {
+				FieldInsnNode fi = (FieldInsnNode) insn;
+				if (StageAMigrationSkeleton.MIGRATION_GEN_FIELD.equals(fi.name) && markerPos < 0) markerPos = idx;
+				if (fieldName.equals(fi.name) && targetPos < 0) targetPos = idx;
+			}
+		}
+		return markerPos >= 0 && targetPos > markerPos;
+	}
+
+	private static Map<String, byte[]> compileAll(Map<String, String> sources) throws Exception {
+		JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+		DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
+		StandardJavaFileManager std = compiler.getStandardFileManager(diags, Locale.ROOT, StandardCharsets.UTF_8);
+		Map<String, ByteArrayOutputStream> out = new LinkedHashMap<>();
+		JavaFileManager fm = new ForwardingJavaFileManager<>(std) {
+			@Override
+			public JavaFileObject getJavaFileForOutput(
+				Location location, String name, JavaFileObject.Kind kind, FileObject sibling
+			) {
+				ByteArrayOutputStream baos = new ByteArrayOutputStream();
+				out.put(name, baos);
+				return new SimpleJavaFileObject(
+					URI.create("mem:///" + name.replace('.', '/') + kind.extension), kind
+				) {
+					@Override public OutputStream openOutputStream() { return baos; }
+				};
+			}
+		};
+		java.util.List<JavaFileObject> units = new java.util.ArrayList<>();
+		for (Map.Entry<String, String> e : sources.entrySet()) {
+			units.add(new SimpleJavaFileObject(
+				URI.create("string:///" + e.getKey().replace('.', '/') + ".java"), JavaFileObject.Kind.SOURCE
+			) {
+				@Override public CharSequence getCharContent(boolean ignoreEncodingErrors) { return e.getValue(); }
+			});
+		}
+		Boolean ok = compiler.getTask(null, fm, diags, List.of("-g", "-proc:none"), null, units).call();
+		try { fm.close(); } catch (IOException ignored) { }
+		assertTrue(Boolean.TRUE.equals(ok), "Compile failed: " + diags.getDiagnostics());
+		Map<String, byte[]> res = new LinkedHashMap<>();
+		for (Map.Entry<String, ByteArrayOutputStream> e : out.entrySet()) {
+			res.put(e.getKey(), e.getValue().toByteArray());
+		}
+		return res;
 	}
 
 	private static int countMarkerPutfields(MethodNode mn) {

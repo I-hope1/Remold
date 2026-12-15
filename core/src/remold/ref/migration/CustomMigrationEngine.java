@@ -203,17 +203,28 @@ public final class CustomMigrationEngine {
 		MigrationBinder.ResolvedMigration resolved = bind.binding();
 		MigrationConfig config = resolved.config();
 
-		byte[] stageABytes;
+		// Pre-Stage-A in-flight <clinit> guard: withhold before Stage A (consistent with TwoPhaseCoordinator).
+		if (InitFix.isInitializationInFlight(targetClass)) {
+			return MigrationReport.builder(className, Status.ABORTED_INITIALIZING)
+				.schemas(bind.fromSchema(), bind.toSchema())
+				.reason("<clinit> is in flight on another thread before Stage A; withheld")
+				.stages(false, false)
+				.build();
+		}
+
+		StageAMigrationSkeleton.BuiltSkeleton builtSkeleton;
 		try {
-			stageABytes = StageAMigrationSkeleton.build(oldBytes, newBytes);
+			builtSkeleton = StageAMigrationSkeleton.buildWithGen(oldBytes, newBytes);
 		} catch (Throwable t) {
 			return MigrationReport.builder(className, Status.ABORTED_STAGE_A)
 				.schemas(bind.fromSchema(), bind.toSchema())
 				.reason("Failed to synthesize Stage A skeleton: " + t)
 				.build();
 		}
+		final byte[] stageABytes = builtSkeleton.bytes();
+		final int roundGenId = builtSkeleton.roundGenId();
 
-		// ---- Stage A: Install old U new schema + $remold$migGen marker + V2 constructors ----
+		// ---- Stage A: Install old U new schema + $remold$migGen(roundGenId) + V2 constructors ----
 		try {
 			redefineOp.redefine(targetClass, stageABytes);
 		} catch (Throwable t) {
@@ -228,10 +239,17 @@ public final class CustomMigrationEngine {
 			afterStageAHook.run();
 		}
 
-		// ---- Stage B: Uninitialized guard (Invariant 1) ----
+		// ---- Stage B: Secondary <clinit> in-flight check + Uninitialized guard (Invariant 1) ----
+		if (InitFix.isInitializationInFlight(targetClass)) {
+			return MigrationReport.builder(className, Status.ABORTED_INITIALIZING)
+				.schemas(bind.fromSchema(), bind.toSchema())
+				.reason("<clinit> is in flight on another thread after Stage A; Stage C withheld")
+				.stages(true, false)
+				.build();
+		}
 		if (!InitFix.isInitialized(targetClass)) {
 			return finishStageC(targetClass, newBytes, redefineOp, bind,
-				Status.SKIPPED_UNINITIALIZED, "Class not yet initialized (Invariant 1)",
+				Status.SKIPPED_UNINITIALIZED, "Class never initialized (Invariant 1)",
 				0, 0, 0, 0, 0, 0, Collections.emptyList());
 		}
 
@@ -260,13 +278,13 @@ public final class CustomMigrationEngine {
 				Status.SKIPPED_NO_INSTANCES, "", 0, 0, 0, 0, 0, 0, Collections.emptyList());
 		}
 
-		// Separate V1 pre-existing instances (marker == 0) from Stage-A window instances (marker == 1).
+		// Separate pre-existing instances (gen != roundGenId) from THIS round's Stage-A window instances (gen == roundGenId).
 		List<Object> preExisting = new ArrayList<>(totalScanned);
 		int windowSkipped = 0;
 		for (Object obj : allInstances) {
 			if (obj == null) continue;
-			byte gen = UNSAFE.getByteVolatile(obj, markerOffset);
-			if (gen != 0) {
+			int gen = UNSAFE.getIntVolatile(obj, markerOffset);
+			if (gen == roundGenId) {
 				windowSkipped++;
 			} else {
 				preExisting.add(obj);

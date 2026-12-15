@@ -334,14 +334,28 @@ public final class MigrationFunctionOracleProbe {
 
 	// ---- MIG-X07: Concurrent mutation -> optimistic Re-Verify retry succeeds; continuous conflict aborts safely ----
 	private static void testMigX07ConcurrencyOptimisticReverifyAndConflict() throws Exception {
-		// Sub-case A: transient mutation during first compute -> retry catches drift and writes consistent value.
+		// Sub-case A: transient mutation during first compute via real V1 bytecode bump() -> retry writes consistent value.
 		String cnA = "probe.oracle.X07A";
-		byte[] v1A = compile(cnA, "package probe.oracle; public class X07A { public volatile int level = 1; public volatile int exp = 100; }");
-		byte[] v2A = compile(cnA, "package probe.oracle; public class X07A { public volatile int level = 1; public volatile int exp = 100; public long total; }");
+		byte[] v1A = compile(cnA, """
+			package probe.oracle;
+			public class X07A {
+				public volatile int level = 1;
+				public volatile int exp = 100;
+				public void bump(int step) { this.level = step; this.exp = step * 100; }
+			}
+			""");
+		byte[] v2A = compile(cnA, """
+			package probe.oracle;
+			public class X07A {
+				public volatile int level = 1;
+				public volatile int exp = 100;
+				public long total;
+				public void bump(int step) { this.level = step; this.exp = step * 100; }
+			}
+			""");
 		Class<?> clsA = load(cnA, v1A);
 		Object objA = clsA.getConstructor().newInstance();
-		Field fLvlA = clsA.getField("level");
-		Field fExpA = clsA.getField("exp");
+		Method bumpA = clsA.getMethod("bump", int.class);
 		AtomicBoolean mutatedOnce = new AtomicBoolean(false);
 
 		try (MigrationHandle ignored = RemoldMigrations.register(
@@ -351,9 +365,8 @@ public final class MigrationFunctionOracleProbe {
 				int l = old.getInt("level");
 				int e = old.getInt("exp");
 				if (mutatedOnce.compareAndSet(false, true)) {
-					// Simulate concurrent business write during P2!
-					fLvlA.setInt(objA, 2);
-					fExpA.setInt(objA, 200);
+					// Simulate concurrent business write during P2 via real bytecode PUTFIELD!
+					bumpA.invoke(objA, 2);
 				}
 				return MigrationResult.builder().setLong("total", l * 1000L + e).build();
 			}
@@ -365,14 +378,28 @@ public final class MigrationFunctionOracleProbe {
 				clsA.getField("total").getLong(objA) == 2200L);
 		}
 
-		// Sub-case B: continuous high-frequency mutator exhausts retry budget -> ABORTED_CONFLICT, 0 stale writes!
+		// Sub-case B: continuous high-frequency mutator via real V1 bytecode bump() -> ABORTED_CONFLICT, 0 stale writes!
 		String cnB = "probe.oracle.X07B";
-		byte[] v1B = compile(cnB, "package probe.oracle; public class X07B { public volatile int level = 1; public volatile int exp = 100; }");
-		byte[] v2B = compile(cnB, "package probe.oracle; public class X07B { public volatile int level = 1; public volatile int exp = 100; public long total; }");
+		byte[] v1B = compile(cnB, """
+			package probe.oracle;
+			public class X07B {
+				public volatile int level = 1;
+				public volatile int exp = 100;
+				public void bump(int step) { this.level = step; this.exp = step * 100; }
+			}
+			""");
+		byte[] v2B = compile(cnB, """
+			package probe.oracle;
+			public class X07B {
+				public volatile int level = 1;
+				public volatile int exp = 100;
+				public long total;
+				public void bump(int step) { this.level = step; this.exp = step * 100; }
+			}
+			""");
 		Class<?> clsB = load(cnB, v1B);
 		Object objB = clsB.getConstructor().newInstance();
-		Field fLvlB = clsB.getField("level");
-		Field fExpB = clsB.getField("exp");
+		Method bumpB = clsB.getMethod("bump", int.class);
 
 		AtomicBoolean running = new AtomicBoolean(true);
 		CountDownLatch started = new CountDownLatch(1);
@@ -382,9 +409,8 @@ public final class MigrationFunctionOracleProbe {
 			while (running.get()) {
 				step++;
 				try {
-					fLvlB.setInt(objB, step);
-					fExpB.setInt(objB, step * 100);
-				} catch (IllegalAccessException ignored) { }
+					bumpB.invoke(objB, step);
+				} catch (Exception ignored) { }
 			}
 		}, "x07b-mutator");
 		mutator.setDaemon(true);

@@ -40,6 +40,7 @@
 | 批次堆扫描生命周期 | `BatchScanLocalRefLifetimeTest`、`BatchHeapScanEquivalenceTest`、`BatchLivenessPrefetchTest`、`:tests:initFixBatchScanProbe` | 必须守住 `GetObjectsWithTags` 局部帧弹出 UAF 与 `K` 次→`1` 次遍历计数 |
 | 值类型 `new` 初值重放 E2E | `bash tests/value-replay-probe/build.sh`（`JAR_TOOL=/home/ubuntu/.jdks/ms-25.0.4.1/bin/jar`）→ `bash tests/value-replay-probe/run.sh`；`JBR_HOME`（默认 `/opt/idea/jbr`）、`JBR25_HOME`（默认 `/home/ubuntu/deopt-study/jbr/ext25`） | 真实 `Instrumentation.redefineClasses` + 生产 `InitFix.transform/afterRedefine`；5 场景（instance/skip/off/static/static-plain）× 2 套 enhanced JBR；验证 C2 编译顺序（`-Xlog:jit+compilation` 的 reader 编译行先于写入）、两实例独立 new 身份、运行期改值 skip、Stage C deopt 前后 4→12、plain JBR A4 拒绝。**频率**：手动脚本，不挂 `check`；触及 value replay 的 PR 与发版前必跑，建议 nightly 固定跑一次。**平台**：仅 Linux + JBR 21/25 已验证 |
 | 代际 VCS 与台账（PR1/PR3/B2） | `:tests:vcsPackProbe`、`:tests:vcsTwoPhaseProbe`、`:tests:vcsRevertProbe`、`:tests:vcsRevertSyncProbe`、`:tests:vcsA14Probe`、`:tests:vcsLedgerGcProbe` | 含真实 DCEVM 回退与 GC/堆占用基线读数 |
+| Custom Migration（用户自定义存量迁移） | `:tests:test --tests CustomMigrationContractTest` + `:tests:migrationFunctionOracleProbe` + `:tests:accountMigrationInvariantProbe` + `:tests:migrationJitAndObsoleteProbe` + `:tests:adversarialCompositeMigrationProbe` + `:tests:adversarialHardeningProbe` + `:tests:productionMigrationIntegrationProbe`（均需 `-Pp05.jbr=<jbr21|jbr25>`；加 `-Pprod.compactHeaders=true` 测 JBR 25 `-XX:+UseCompactObjectHeaders` 预拒） | 覆盖 Stage A/B/C 两阶段、非幂等恢复 3 态提交（`CM-X21..X32`）、跨 ClassLoader 预拒与全局熔断、同类 `InitFix` 字段让渡与真实 `RemovedMemberReaders` 集成 |
 
 ## 3. 日志与耗时统计口径约定
 

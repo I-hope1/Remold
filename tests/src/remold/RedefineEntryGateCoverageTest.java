@@ -90,6 +90,9 @@ class RedefineEntryGateCoverageTest {
 	 new Expected("core/src/remold/profiler/DynamicProfilerAPI.java", "loadWalker", "definition", 1,
 	  Verdict.GATED_HERE,
 	  "profiler redefine is gated through the public RedefineEntryGate.gateOne"),
+	 new Expected("core/src/remold/ref/migration/CustomMigrationEngine.java", "redefineGated", "gated", 1,
+	  Verdict.GATED_HERE,
+	  "standalone Custom Migration redefine is gated through the public RedefineEntryGate.gateOne"),
 	 new Expected("plugin-arc/src/remold/Injector.java", "redefineOneClass",
 	  "new ClassDefinition(theClass, bytes)", 1, Verdict.VALID_BY_CONSTRUCTION,
 	  "bytes are produced in-process by ASM ClassWriter from the live class; plugin-arc is outside the"
@@ -152,7 +155,7 @@ class RedefineEntryGateCoverageTest {
 			if (allow.verdict() != Verdict.GATED_HERE) continue;
 			gatedMethods.computeIfAbsent(allow.file(), ignored -> new LinkedHashSet<>()).add(allow.method());
 		}
-		assertEquals(3, gatedMethods.size(), "three production files must own their gate call: " + gatedMethods);
+		assertEquals(4, gatedMethods.size(), "four production files must own their gate call: " + gatedMethods);
 		for (Map.Entry<String, Set<String>> entry : gatedMethods.entrySet()) {
 			String code = stripCommentsAndLiterals(Files.readString(root.resolve(entry.getKey()),
 			 StandardCharsets.UTF_8));

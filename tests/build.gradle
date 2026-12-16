@@ -1752,6 +1752,200 @@ tasks.register("initFixBatchScanProbe", JavaExec) {
 	}
 }
 
+// Custom Migration Oracle (MIG-X01..MIG-X15) on real JBR enhanced redefinition.
+tasks.register("migrationFunctionOracleProbe", JavaExec) {
+	group = "verification"
+	description = "Run Custom Migration Oracle (MIG-X01..MIG-X15) on JBR with Stage A/B/C and native LibTool"
+	dependsOn classes
+	dependsOn p05AgentJar
+	dependsOn nativeToolLib
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = "MigrationFunctionOracleProbe"
+	maxHeapSize = "1g"
+	def jbrHome = (project.findProperty("p05.jbr") as String)
+		?: System.getenv("JBR_HOME") ?: System.getenv("JAVA_HOME_DCEVM")
+	if (jbrHome != null) {
+		def javaBin = new File(jbrHome, probeIsWindows ? "bin/java.exe" : "bin/java")
+		if (javaBin.exists()) {
+			executable = javaBin.absolutePath
+			javaLauncher.set((JavaLauncher) null)
+		}
+	}
+	doFirst {
+		def lib = nativeToolLibFile.exists() ? nativeToolLibFile.absolutePath : nativeLibPath
+		jvmArgs "-javaagent:${p05AgentJar.get().archiveFile.get().asFile.absolutePath}",
+		        "-XX:+AllowEnhancedClassRedefinition",
+		        "--add-exports", "java.base/jdk.internal.misc=ALL-UNNAMED",
+		        "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8"
+		if (lib != null) {
+			jvmArgs "-Dremold.path.libtool=${lib}"
+		}
+	}
+}
+
+// Account migration invariant probe (INV-01..INV-08: balance,reserved -> available,frozen).
+tasks.register("accountMigrationInvariantProbe", JavaExec) {
+	group = "verification"
+	description = "Verify INV-01..INV-08 on Account (balance,reserved -> available,frozen) on real JBR"
+	dependsOn classes
+	dependsOn p05AgentJar
+	dependsOn nativeToolLib
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = "AccountMigrationInvariantProbe"
+	maxHeapSize = "1g"
+	def jbrHome = (project.findProperty("p05.jbr") as String)
+		?: System.getenv("JBR_HOME") ?: System.getenv("JAVA_HOME_DCEVM")
+	if (jbrHome != null) {
+		def javaBin = new File(jbrHome, probeIsWindows ? "bin/java.exe" : "bin/java")
+		if (javaBin.exists()) {
+			executable = javaBin.absolutePath
+			javaLauncher.set((JavaLauncher) null)
+		}
+	}
+	doFirst {
+		def lib = nativeToolLibFile.exists() ? nativeToolLibFile.absolutePath : nativeLibPath
+		jvmArgs "-javaagent:${p05AgentJar.get().archiveFile.get().asFile.absolutePath}",
+		        "-XX:+AllowEnhancedClassRedefinition",
+		        "--add-exports", "java.base/jdk.internal.misc=ALL-UNNAMED",
+		        "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8"
+		if (lib != null) {
+			jvmArgs "-Dremold.path.libtool=${lib}"
+		}
+	}
+}
+
+// Bug #1-#3 regression + C2 JIT deopt + on-stack obsolete V1 method empirical probe on real JBR.
+tasks.register("migrationJitAndObsoleteProbe", JavaExec) {
+	group = "verification"
+	description = "Verify Bug #1-#3 fixes, C2 JIT Stage C deopt, and on-stack obsolete V1 method on JBR"
+	dependsOn classes
+	dependsOn p05AgentJar
+	dependsOn nativeToolLib
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = "MigrationJitAndObsoleteProbe"
+	maxHeapSize = "1g"
+	def jbrHome = (project.findProperty("p05.jbr") as String)
+		?: System.getenv("JBR_HOME") ?: System.getenv("JAVA_HOME_DCEVM")
+	if (jbrHome != null) {
+		def javaBin = new File(jbrHome, probeIsWindows ? "bin/java.exe" : "bin/java")
+		if (javaBin.exists()) {
+			executable = javaBin.absolutePath
+			javaLauncher.set((JavaLauncher) null)
+		}
+	}
+	doFirst {
+		def lib = nativeToolLibFile.exists() ? nativeToolLibFile.absolutePath : nativeLibPath
+		jvmArgs "-javaagent:${p05AgentJar.get().archiveFile.get().asFile.absolutePath}",
+		        "-XX:+AllowEnhancedClassRedefinition",
+		        "--add-exports", "java.base/jdk.internal.misc=ALL-UNNAMED",
+		        "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8"
+		if (lib != null) {
+			jvmArgs "-Dremold.path.libtool=${lib}"
+		}
+	}
+}
+
+// Composite adversarial torture test: dual loaders + hierarchy + cycles + C2 + concurrency + GC + partial abort + Round 2 + unload.
+tasks.register("adversarialCompositeMigrationProbe", JavaExec) {
+	group = "verification"
+	description = "Run composite adversarial migration torture test on real JBR"
+	dependsOn classes
+	dependsOn p05AgentJar
+	dependsOn nativeToolLib
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = "AdversarialCompositeMigrationProbe"
+	maxHeapSize = "1g"
+	def jbrHome = (project.findProperty("p05.jbr") as String)
+		?: System.getenv("JBR_HOME") ?: System.getenv("JAVA_HOME_DCEVM")
+	if (jbrHome != null) {
+		def javaBin = new File(jbrHome, probeIsWindows ? "bin/java.exe" : "bin/java")
+		if (javaBin.exists()) {
+			executable = javaBin.absolutePath
+			javaLauncher.set((JavaLauncher) null)
+		}
+	}
+	doFirst {
+		def lib = nativeToolLibFile.exists() ? nativeToolLibFile.absolutePath : nativeLibPath
+		jvmArgs "-javaagent:${p05AgentJar.get().archiveFile.get().asFile.absolutePath}",
+		        "-XX:+AllowEnhancedClassRedefinition",
+		        "--add-exports", "java.base/jdk.internal.misc=ALL-UNNAMED",
+		        "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8"
+		if (lib != null) {
+			jvmArgs "-Dremold.path.libtool=${lib}"
+		}
+	}
+}
+
+// CM-X21..CM-X32 adversarial hardening probe (non-idempotent partial writes, recovery drift, global circuit breaker, headers, obsolete frames, hierarchy isolation, report commit).
+tasks.register("adversarialHardeningProbe", JavaExec) {
+	group = "verification"
+	description = "Run CM-X21..CM-X32 adversarial hardening probe on real JBR"
+	dependsOn classes
+	dependsOn p05AgentJar
+	dependsOn nativeToolLib
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = "AdversarialHardeningProbe"
+	maxHeapSize = "1g"
+	def jbrHome = (project.findProperty("p05.jbr") as String)
+		?: System.getenv("JBR_HOME") ?: System.getenv("JAVA_HOME_DCEVM")
+	if (jbrHome != null) {
+		def javaBin = new File(jbrHome, probeIsWindows ? "bin/java.exe" : "bin/java")
+		if (javaBin.exists()) {
+			executable = javaBin.absolutePath
+			javaLauncher.set((JavaLauncher) null)
+		}
+	}
+	doFirst {
+		def lib = nativeToolLibFile.exists() ? nativeToolLibFile.absolutePath : nativeLibPath
+		jvmArgs "-javaagent:${p05AgentJar.get().archiveFile.get().asFile.absolutePath}",
+		        "-XX:+AllowEnhancedClassRedefinition",
+		        "--add-exports", "java.base/jdk.internal.misc=ALL-UNNAMED",
+		        "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8"
+		if (project.hasProperty("hardening.compactHeaders")) {
+			jvmArgs "-XX:+UseCompactObjectHeaders"
+		}
+		if (lib != null) {
+			jvmArgs "-Dremold.path.libtool=${lib}"
+		}
+	}
+}
+
+// End-to-end production pipeline integration probe (real RemoldAgent + InitFix + LayoutGate/RemovedMemberReaders + CustomMigrationCoordinator).
+tasks.register("productionMigrationIntegrationProbe", JavaExec) {
+	group = "verification"
+	description = "Run end-to-end RemoldAgent + InitFix + Custom Migration integration probe on real JBR"
+	dependsOn classes
+	dependsOn nativeToolLib
+	dependsOn ':core:shadowJar'
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = "ProductionMigrationIntegrationProbe"
+	maxHeapSize = "1g"
+	def jbrHome = (project.findProperty("p05.jbr") as String)
+		?: System.getenv("JBR_HOME") ?: System.getenv("JAVA_HOME_DCEVM")
+	if (jbrHome != null) {
+		def javaBin = new File(jbrHome, probeIsWindows ? "bin/java.exe" : "bin/java")
+		if (javaBin.exists()) {
+			executable = javaBin.absolutePath
+			javaLauncher.set((JavaLauncher) null)
+		}
+	}
+	doFirst {
+		def lib = nativeToolLibFile.exists() ? nativeToolLibFile.absolutePath : nativeLibPath
+		jvmArgs "-javaagent:${coreAgentJarPath.get()}",
+		        "-XX:+IgnoreUnrecognizedVMOptions",
+		        "-XX:+AllowEnhancedClassRedefinition",
+		        "-Dremold.plugins=__probe_none__",
+		        "--add-exports", "java.base/jdk.internal.misc=ALL-UNNAMED",
+		        "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8"
+		if (project.hasProperty("prod.compactHeaders")) {
+			jvmArgs "-XX:+UseCompactObjectHeaders", "-Dprod.expectCompactHeadersReject=true"
+		}
+		if (lib != null) {
+			jvmArgs "-Dremold.path.libtool=${lib}"
+		}
+	}
+}
+
 // PR2 派生数据量化基准：对齐侧每个类的真实成本。只测量、不断言，测量型任务刻意不做 up-to-date。
 tasks.register("derivedDataBench", JavaExec) {
 	group = "verification"

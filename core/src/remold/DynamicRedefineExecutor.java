@@ -136,6 +136,12 @@ final class DynamicRedefineExecutor {
 			     + " this class in the current session. RESTART the client before further hot-swaps.");
 			return false;
 		}
+		if (CustomMigrationCoordinator.isCircuitBreakerOpen()) {
+			LAST_REDEFINE_VM_LEVEL_FAILURE = true;
+			error("[DYNAMIC-REDEFINE] Refusing to redefine " + targetClass.getName()
+			      + ": global hot-swap circuit breaker is open; RESTART required.");
+			return false;
+		}
 
 		HOTSWAP_LOCK.lock();
 		try {
@@ -251,6 +257,22 @@ final class DynamicRedefineExecutor {
 					warn("[LAYOUT-REJECT] Dynamic class " + className + " rejected: " + why);
 					return false;
 			}
+			boolean removedWaived = decision.action() == LayoutAction.WAIVE_NO_READERS
+				|| decision.action() == LayoutAction.WAIVE;
+			CustomMigrationCoordinator.PrepareVerdict customVerdict = CustomMigrationCoordinator.prepare(
+				targetClass, oldBytes, runtimeBytes,
+				CustomMigrationCoordinator.superResolver(null),
+				removedWaived,
+				inst.getAllLoadedClasses()
+			);
+			if (customVerdict.kind() == CustomMigrationCoordinator.PrepareKind.REJECTED) {
+				if (customVerdict.report() != null && customVerdict.report().requiresJvmRestart()) {
+					LAST_REDEFINE_VM_LEVEL_FAILURE = true;
+				}
+				return false;
+			}
+			boolean hasCustomMigration = customVerdict.kind() == CustomMigrationCoordinator.PrepareKind.READY;
+
 			long initFixStartNanos = System.nanoTime();
 			// 单类批次上下文：没有它，InitFix 的 batchCommitManifest / batchReplayFacts 会退回空表，
 			// 动态代的 manifest/facts 就是空的（"没有分析"与"分析后无决策"无法区分）。
@@ -263,16 +285,20 @@ final class DynamicRedefineExecutor {
 			// （MixinHotSwap / ForgeMixinHotSwap 等）在返回后立即做后续处理，所以
 			// A → 补丁 → C 必须在本方法内部同步跑完——返回时 JVM 已是终态，不暴露阶段 A 中间态，
 			// 公开 API 的返回语义不变。twoPhase 标志由 InitFix.transform 写进 PendingPatch，
-			// 这里只消费 InitFix.requiresTwoPhase；不额外跑堆扫描（批次路径才有堆 liveness 旁路优化）。
-			boolean twoPhase = InitFix.requiresTwoPhase(targetClass);
+			// 这里只消费 InitFix.requiresTwoPhase；Custom Migration 强制启用两阶段。
+			boolean twoPhase = hasCustomMigration || InitFix.requiresTwoPhase(targetClass);
 			byte[]  stageABytes = null;
 			if (twoPhase) {
-				try {
-					stageABytes = StageASkeleton.buildWithLiveConstructors(oldBytes, runtimeBytes);
-				} catch (Throwable t) {
-					warn("[DYNAMIC-REDEFINE] " + className + ": cannot synthesise stage A (" + t
-					     + "); falling back to a single redefine — the read-through window stays open.");
-					twoPhase = false;
+				if (hasCustomMigration) {
+					stageABytes = CustomMigrationCoordinator.stageABytes(targetClass);
+				} else {
+					try {
+						stageABytes = StageASkeleton.buildWithLiveConstructors(oldBytes, runtimeBytes);
+					} catch (Throwable t) {
+						warn("[DYNAMIC-REDEFINE] " + className + ": cannot synthesise stage A (" + t
+						     + "); falling back to a single redefine — the read-through window stays open.");
+						twoPhase = false;
+					}
 				}
 			}
 			long initFixMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - initFixStartNanos);
@@ -306,8 +332,18 @@ final class DynamicRedefineExecutor {
 				if (twoPhase) {
 					// ---- 阶段 A：新结构 + 旧方法体（构造器/<clinit> 保留新体） ----
 					long tStageA = System.nanoTime();
-					inst.redefineClasses(stageADefinition);
+					try {
+						inst.redefineClasses(stageADefinition);
+					} catch (Throwable stageAFailure) {
+						if (hasCustomMigration) {
+							CustomMigrationCoordinator.onStageAFailed(targetClass, stageAFailure);
+						}
+						throw stageAFailure;
+					}
 					stageAMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - tStageA);
+					if (hasCustomMigration) {
+						CustomMigrationCoordinator.onStageALanded(targetClass);
+					}
 					HeapFieldWatch.snapshot("after-stage-a", className);
 					// 阶段 A 已生效：分析期 oracle 看的"新结构"仍是 C，但 JVM 当前真实形态是 A，
 					// 缓存先指向 A（与批次两阶段同口径）；C 成功后再推进。
@@ -322,6 +358,13 @@ final class DynamicRedefineExecutor {
 						// 与批次路径同一出口：补丁失败不阻止阶段 C，但"新代码 + 旧数据"必须可观测。
 						TwoPhaseCoordinator.handleStageBFailure(targetClass, t, stageBFailed);
 					}
+					if (hasCustomMigration && !CustomMigrationCoordinator.executeStageB(targetClass)) {
+						// Custom Migration Stage B aborted: withhold Stage C so class stays safely on Stage A
+						// old method bodies, and keep logical baseline oldBytes for Round 2 recovery!
+						recordRuntimeBytecode(className, oldBytes);
+						stageBMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - tStageB);
+						return false;
+					}
 					stageBMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - tStageB);
 					HeapFieldWatch.snapshot("after-field-patch", className);
 
@@ -330,6 +373,9 @@ final class DynamicRedefineExecutor {
 					try {
 						inst.redefineClasses(finalDefinition);
 					} catch (Throwable stageCFailure) {
+						if (hasCustomMigration) {
+							CustomMigrationCoordinator.onStageCFailed(targetClass, stageCFailure);
+						}
 						LAST_REDEFINE_VM_LEVEL_FAILURE = isVmLevelRedefineFailure(stageCFailure);
 						if (LAST_REDEFINE_VM_LEVEL_FAILURE) {
 							// VM 级失败（InternalError/VerifyError）：不再对同一类做第二次 redefine。
@@ -363,6 +409,9 @@ final class DynamicRedefineExecutor {
 						return false;
 					}
 					stageCMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - tStageC);
+					if (hasCustomMigration) {
+						CustomMigrationCoordinator.onStageCLanded(targetClass);
+					}
 					HeapFieldWatch.snapshot("after-stage-c", className);
 					String partial = TwoPhaseCoordinator.stageBFailureSummary(stageBFailed);
 					if (!partial.isEmpty()) {
@@ -446,6 +495,7 @@ final class DynamicRedefineExecutor {
 			// 批次上下文的清理放在最外层：中间任何一步（transform/两阶段/堆快照）抛异常都会走到这里，
 			// 而不是绕过内层 finally 把 ThreadLocal BATCH_CONTEXT 留给下一轮文件热更批次。
 			InitFix.endBatchBytecodeView();
+			CustomMigrationCoordinator.discardPending(targetClass);
 			BatchReportScope.discard();
 			HOTSWAP_LOCK.unlock();
 		}

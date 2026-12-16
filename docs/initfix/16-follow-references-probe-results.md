@@ -11,7 +11,7 @@
 - **分支与提交**：`feat/follow-references-migration-probe`（探针基线提交 `77b06ec`）
 - **运行时**：`JBR-21.0.8+9-b1163.69`（`-XX:+AllowEnhancedClassRedefinition`，`-Xmx1g`）
 - **原生库**：本机 `g++ -O2 -std=c++2b` 编译 `core/cpp/tool.cpp` 产出的 `tests/build/native/libtoolprobe.so`
-- **探针入口**：[`tests/src/FollowReferencesMigrationProbe.java`](../../tests/src/FollowReferencesMigrationProbe.java)
+- **探针入口**：历史探针提交 `77b06ec` 中的 `tests/src/FollowReferencesMigrationProbe.java` 与 `core/cpp/tool.cpp` 对比入口（`ADR-MIG-1` 拍板生产不采用 `FollowReferences` 后已从工作树清理，复现可检出 `77b06ec`）
 - **执行命令（排他串行单跑）**：
   ```bash
   ./gradlew :tests:followReferencesMigrationProbe -Pp05.jbr=/home/ubuntu/toolchains/jbr-21 --console=plain

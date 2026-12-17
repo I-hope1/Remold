@@ -1,8 +1,8 @@
-# 09 `@HotswapInit` 设计草案（T4 显式逃生口）
+# 09 `@RemoldInit` 设计草案（T4 显式逃生口）
 
 > **文档类型**：设计规格（只写规格/决策；实现状态以 [`docs/status.md`](../status.md) 为准）
 
-适用：实现 `@HotswapInit` 或修改其门禁时阅读。**本文只定义契约，不含实现状态**（状态见 `docs/status.md`）。
+适用：实现 `@RemoldInit` 或修改其门禁时阅读。**本文只定义契约，不含实现状态**（状态见 `docs/status.md`）。
 
 ## 0. 问题与定位
 
@@ -13,23 +13,23 @@
 - 读配置、查表、`ThreadLocal`；
 - 跨类依赖（`inner.getId()`）。
 
-这些字段被 T3 拒绝后，存量实例的新增字段永久停在类型默认值。`@HotswapInit` 就是让用户**自己提供值**。
+这些字段被 T3 拒绝后，存量实例的新增字段永久停在类型默认值。`@RemoldInit` 就是让用户**自己提供值**。
 
 **与三个既有机制的边界**（这是最容易被误解的部分）：
 
 | 机制 | 触发时机 | 做什么 | 谁能写字段 |
 |:--|:--|:--|:--|
-| `@HotswapInit` | 该字段**本轮新声明**时，补丁阶段 | 提供该字段的值（替代切片提取） | `InitFix` 写，走条件 CAS |
+| `@RemoldInit` | 该字段**本轮新声明**时，补丁阶段 | 提供该字段的值（替代切片提取） | `InitFix` 写，走条件 CAS |
 | `@RemoldReinit` | 字段进入本轮候选集时 | 扩展候选集 / 改写入协议为无条件覆写 | `InitFix` 写 |
 | `@OnReload` | 每次重定义后 | 生命周期回调（静态一次 / 实例逐一无参调用） | **用户代码自己写** |
 
-一句话：`@HotswapInit` **只换值的来源，不换作用域、不换写入协议**。
+一句话：`@RemoldInit` **只换值的来源，不换作用域、不换写入协议**。
 
 ## 1. 安全门关系（豁免边界）
 
 ### 1.1 被豁免的门
 
-命中 `@HotswapInit` 的字段**不做切片提取**，因此下列判定根本不执行：
+命中 `@RemoldInit` 的字段**不做切片提取**，因此下列判定根本不执行：
 
 | 被豁免 | 出处 | 理由 |
 |:--|:--|:--|
@@ -44,7 +44,7 @@
 
 | 红线 | 说明 |
 |:--|:--|
-| **作用域** | 注解**不能**把已有字段拉进候选集。候选集仍是「本轮新增 ∪ 台账未决 ∪ `@RemoldReinit`」；`@HotswapInit` 只在这三者已包含该字段时生效。要"每次热更都重算"请用 `@OnReload`。 |
+| **作用域** | 注解**不能**把已有字段拉进候选集。候选集仍是「本轮新增 ∪ 台账未决 ∪ `@RemoldReinit`」；`@RemoldInit` 只在这三者已包含该字段时生效。要"每次热更都重算"请用 `@OnReload`。 |
 | **T0 零值等价** | 零值等价字段仍判 `NOTHING_TO_PATCH`，注解不复活它。理由：默认值对全部存量实例已经正确，强制写是 `@RemoldReinit` 的职责。确实要强制 → 两个注解一起用（T0 被 `@RemoldReinit` 豁免，写入走 `KIND_FORCE`）。 |
 | `LayoutGate` / `LocalClassGuard` / `AnonClassAligner` | 类级前置门，与字段初始化无关，**完全不受影响** |
 | 不变量 1 `shouldBeInitialized` 守卫 | 先检查，`being_initialized` 直接跳过 |
@@ -59,21 +59,21 @@
 三个理由：
 
 1. 作用域扩展已经是 `@RemoldReinit` 的职责，两套 opt-in 交叉会产生四种组合，每种都要单独证明"值从哪来、写不写"；
-2. 若 `@HotswapInit` 能拉入已有字段，用户给一个存在多年的字段加注解就会**在下一次无关热更时**突然重算全部实例的值——这是一个静默的行为突变；
+2. 若 `@RemoldInit` 能拉入已有字段，用户给一个存在多年的字段加注解就会**在下一次无关热更时**突然重算全部实例的值——这是一个静默的行为突变；
 3. "每次热更都刷新"已有正解 `@OnReload`，语义更直白（用户自己写回字段，不需要我们决定写入协议）。
 
 ## 2. 签名与执行时序
 
 ### 2.1 注解位置与方法名
 
-**`@HotswapInit` 标在字段上**，生产者方法名由约定决定：`hotswapInit$<字段名>`。
+**`@RemoldInit` 标在字段上**，生产者方法名由约定决定：`remoldInit_<字段名>`。
 
 ```java
 public class Counter {
-    @HotswapInit
+    @RemoldInit
     private List<Item> cache = compute();          // 本轮新增，切片被 T3 拒绝
 
-    private static List<Item> hotswapInit$cache(Counter self) {   // 生产者
+    private static List<Item> remoldInit_cache(Counter self) {   // 生产者
         return self.source == null ? List.of() : self.source.items();
     }
 }
@@ -87,8 +87,8 @@ public class Counter {
 
 | 形态 | 调用次数 | 用途 |
 |:--|:--|:--|
-| `static T hotswapInit$f()` | **每轮 1 次** | 值与实例无关：配置、常量表、单例 |
-| `static T hotswapInit$f(Host self)` | **每实例 1 次** | 值依赖实例自身状态（Kotlin `a?.b ?: c` 的主要形态） |
+| `static T remoldInit_f()` | **每轮 1 次** | 值与实例无关：配置、常量表、单例 |
+| `static T remoldInit_f(Host self)` | **每实例 1 次** | 值依赖实例自身状态（Kotlin `a?.b ?: c` 的主要形态） |
 
 **为什么必须区分**：无接收者形态若逐实例调用，一个读配置文件的生产者在百万级堆上会被调用一百万次——既是性能灾难，也是副作用灾难。有接收者形态无法合并（每个实例的值可能不同）。
 
@@ -98,11 +98,11 @@ public class Counter {
 
 ### 2.3 时序：不新增阶段
 
-`@HotswapInit` 只是把"值计算片段"的来源从**提取出的 `InsnList`** 换成**一条 `INVOKESTATIC`**（无接收者形态再加一条静态槽读取）。写入协议、任务结构、依赖集合全部不变：
+`@RemoldInit` 只是把"值计算片段"的来源从**提取出的 `InsnList`** 换成**一条 `INVOKESTATIC`**（无接收者形态再加一条静态槽读取）。写入协议、任务结构、依赖集合全部不变：
 
 ```
 transform（分析，不跑用户代码）
-  └─ 命中 @HotswapInit → 跳过 extractFieldInits / checkSafe
+  └─ 命中 @RemoldInit → 跳过 extractFieldInits / checkSafe
      └─ 校验签名、成环、可链接性
      └─ 合成 FieldPatchTask(dependencies = ∅)，值片段 = INVOKESTATIC
 redefine
@@ -117,7 +117,7 @@ afterRedefine → applyPatch（热更线程）
 三条必须写进契约的推论：
 
 1. **`transform` 里绝不调用生产者**。`transform` 在类加载/重定义回调线程上跑，执行任意用户代码有类加载死锁风险；且那时 redefine 尚未提交，生产者的解析结果可能指向旧版本。
-2. **生产者跑在热更线程上**。与现有切片一致。因此读 `ThreadLocal` 拿到的是热更线程的副本——这是 `01-safety-gate.md` §2.1 原本拒绝 `ThreadLocal` 的理由，`@HotswapInit` 把它交还给用户，**必须在 Javadoc 里写明**。
+2. **生产者跑在热更线程上**。与现有切片一致。因此读 `ThreadLocal` 拿到的是热更线程的副本——这是 `01-safety-gate.md` §2.1 原本拒绝 `ThreadLocal` 的理由，`@RemoldInit` 把它交还给用户，**必须在 Javadoc 里写明**。
 3. **只影响存量实例**。redefine 之后新建的实例走新构造器，执行的是用户原本的初始化式，与生产者无关。两者若算出的值不一致，实例群会分成两半——这是逃生口的固有代价，Javadoc 必须写明"生产者应返回与新初始化式相同的值"。
 
 ## 3. 多次热更的重复触发
@@ -127,7 +127,7 @@ afterRedefine → applyPatch（热更线程）
 候选集在 `buildPatch` 里由 diff 计算：`本轮新增字段 ∪ 台账未决字段 ∪ @RemoldReinit 字段`。v1→v2 新增字段 `f` 并补过之后：
 
 - v2→v3（只改方法体、保留注解）：`f` 不在 diff 里、不在台账里、不是 `@RemoldReinit` → **不进候选集** → 生产者**一次都不会被调用**；
-- 这是**结构性保证**，不是运行时开关：`@HotswapInit` 只在"字段已进候选集"时被查询，没有独立触发点。
+- 这是**结构性保证**，不是运行时开关：`@RemoldInit` 只在"字段已进候选集"时被查询，没有独立触发点。
 
 两个边界：
 
@@ -164,16 +164,16 @@ afterRedefine → applyPatch（热更线程）
 
 | # | 用例 | 断言（终局状态） |
 |:--|:--|:--|
-| T1 | 分支切片被 T3 拒绝的字段，加 `@HotswapInit` 后补上 | 存量实例字段值 == 生产者返回值（不是默认值）；`PatchReport` 中该字段为 ACCEPTED |
+| T1 | 分支切片被 T3 拒绝的字段，加 `@RemoldInit` 后补上 | 存量实例字段值 == 生产者返回值（不是默认值）；`PatchReport` 中该字段为 ACCEPTED |
 | T2 | 无接收者形态 | 生产者的调用计数 == **1**（不是实例数）；全部实例字段值相同 |
 | T3 | 有接收者形态 | 每个实例拿到**自己的**值（构造两个实例，字段值不同，断言各自匹配） |
 | T4 | 静态字段 | 静态字段值 == 生产者返回值 |
 | T5 | 成环：生产者读本轮新增字段 | `transform` 拒绝，原因含 cycle 关键字；`PatchReport` 记 REJECTED；**不生成** `init$F` |
 | T6 | 签名不兼容：生产者返回 `long`，字段是 `int` | 拒绝，原因含 descriptor |
 | T7 | 重复触发：v1→v2 新增字段 → v3 只改方法体 | v3 之后生产者计数仍为 **1**（v2 那次），没有第二次 |
-| T8 | 作用域：给**已有**字段加 `@HotswapInit` | 不进候选集，生产者计数为 **0** |
-| T9 | T0 不被复活：`= 0` 的字段加 `@HotswapInit` | `NOTHING_TO_PATCH`，生产者计数为 **0** |
-| T10 | `@HotswapInit` + `@RemoldReinit(OVERWRITE)` | 存量实例的已有非默认值被**覆写**成生产者返回值（走 `KIND_FORCE`） |
+| T8 | 作用域：给**已有**字段加 `@RemoldInit` | 不进候选集，生产者计数为 **0** |
+| T9 | T0 不被复活：`= 0` 的字段加 `@RemoldInit` | `NOTHING_TO_PATCH`，生产者计数为 **0** |
+| T10 | `@RemoldInit` + `@RemoldReinit(OVERWRITE)` | 存量实例的已有非默认值被**覆写**成生产者返回值（走 `KIND_FORCE`） |
 | T11 | 异常配额：生产者对前 3 个实例抛异常、之后正常 | 前 3 个记失败；其余补上；`PatchReport` 同时含失败与成功记录 |
 | T12 | 异常耗尽配额：生产者对全部实例抛异常 | 该字段本轮放弃，`skippedFields` 含该字段，原因可读；**其它字段仍补上**（字段间隔离） |
 | T13 | 运行时失败不写台账 | 失败后 `getUnpatchedFields` 不含该字段 |
@@ -183,11 +183,11 @@ afterRedefine → applyPatch（热更线程）
 
 | 用例 | 去触发对照 | 换无关输入对照 |
 |:--|:--|:--|
-| T1 | 去掉 `@HotswapInit` → 同一字段必须回到 REJECTED，实例字段保持默认值 | 把注解挂到**另一个**字段上 → 目标字段仍是默认值 |
+| T1 | 去掉 `@RemoldInit` → 同一字段必须回到 REJECTED，实例字段保持默认值 | 把注解挂到**另一个**字段上 → 目标字段仍是默认值 |
 | T2 | 删掉"评估一次"的静态槽逻辑（退化成逐实例调用）→ 计数断言必须变红 | — |
 | T3 | 生产者改成返回常量 → 两个实例值相同，断言必须变红 | 交换两个实例的生产者输入 → 值必须跟着交换 |
 | T5 | 去掉成环检查 → T5 必须变红（否则检查是摆设） | 生产者改读**非目标**字段 → 必须放行 |
-| T7 | 在 v3 之前手动清空 diff（模拟"字段仍算新增"）→ 计数变成 2，断言必须变红 | 用 `@RemoldReinit` 替代 `@HotswapInit` 跑同一序列 → 计数应为 0（证明是注解在起作用，不是别的东西） |
+| T7 | 在 v3 之前手动清空 diff（模拟"字段仍算新增"）→ 计数变成 2，断言必须变红 | 用 `@RemoldReinit` 替代 `@RemoldInit` 跑同一序列 → 计数应为 0（证明是注解在起作用，不是别的东西） |
 | T8 | — | 把注解换到本轮**新增**字段上 → 计数必须变成 1 |
 | T10 | 去掉 `@RemoldReinit` → 存量值保持原值（条件 CAS 跳过） | — |
 | T12 | 把配额调大 → 该字段仍会被尝试更多次（断言"尝试次数 == 配额 + 1"） | 换成只抛 1 次的字段 → 其余实例必须全部补上 |
@@ -205,8 +205,8 @@ afterRedefine → applyPatch（热更线程）
 
 | 关注点 | 落点 |
 |:--|:--|
-| 注解定义 | `api/src/remold/annotation/HotswapInit.java`（`@Target(FIELD)`、`RUNTIME`） |
-| 生产者发现与校验 | `InitFix.buildPatch` 的候选集段：在 `scanReinitFields` 之后加 `scanHotswapInitProducers` |
+| 注解定义 | `api/src/remold/annotation/RemoldInit.java`（`@Target(FIELD)`、`RUNTIME`） |
+| 生产者发现与校验 | `InitFix.buildPatch` 的候选集段：在 `scanReinitFields` 之后加 `scanRemoldInitProducers` |
 | 成环检查 | 复用 `HashSemantics` 的同类调用图（`reachableFrom`），不新建分析器 |
 | 值片段合成 | 新增"值来源"抽象：`SliceValue`（现状）与 `ProducerValue`（`INVOKESTATIC` [+ 静态槽读取]） |
 | 无接收者形态的静态槽 | 伴生类新增一个 `static` 字段 + 一个静态 setter，`applyPatch` 在循环前写入 |

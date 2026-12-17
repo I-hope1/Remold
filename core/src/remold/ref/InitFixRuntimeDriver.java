@@ -546,6 +546,36 @@ final class InitFixRuntimeDriver {
 		// ---- 实例字段：逐实例、逐字段 ----
 		long tBeforeInst = perfLog ? System.nanoTime() : 0L;
 		if (plan.hasInstance() && alive != null && alive.length > 0) {
+			// Evaluate receiver-less @RemoldInit producers once before the instance loop (docs/initfix/09 §2.2).
+			Set<String> failedProducerEvals = Set.of();
+			if (!plan.producerEvalMethods().isEmpty()) {
+				for (Map.Entry<String, String> pe : plan.producerEvalMethods().entrySet()) {
+					String fieldName = pe.getKey();
+					String evalMethod = pe.getValue();
+					try {
+						h.findStatic(pc, evalMethod, MethodType.methodType(void.class)).invokeExact();
+					} catch (LinkageError le) {
+						if (!isolatableLinkFailure(le)) throw le;
+						recordTaskFailure(host, fieldName, le, failedFields, failureReasons);
+						skippedFields.add(fieldName);
+						if (failedProducerEvals.isEmpty()) failedProducerEvals = new LinkedHashSet<>();
+						failedProducerEvals.add(fieldName);
+					} catch (Throwable t) {
+						recordTaskFailure(host, fieldName, t, failedFields, failureReasons);
+						skippedFields.add(fieldName);
+						if (failedProducerEvals.isEmpty()) failedProducerEvals = new LinkedHashSet<>();
+						failedProducerEvals.add(fieldName);
+					}
+				}
+				if (!failedProducerEvals.isEmpty()) {
+					for (int i = 0; i < instanceTasks.length; i++) {
+						if (instanceTasks[i] != null && failedProducerEvals.contains(instanceTasks[i].fieldName())) {
+							instanceTasks[i] = null;
+						}
+					}
+				}
+			}
+
 			RemoldAgent.info("Applying instance field init patch to " + host.getName()
 			                  + ", enumerated=" + alive.length
 			                  + (hasSelfOnlyTasks ? ", selfScopeTargets=" + selfOnlyTargets : "")
@@ -637,6 +667,10 @@ final class InitFixRuntimeDriver {
 				 new InitFixBatchGraph.FieldKey(batchHostKeyCurrent(host), task.fieldName())));
 			}
 		}
+		Set<String> producerTaskFields = plan.producerFields();
+		if (!producerTaskFields.isEmpty()) {
+			InitFix.recordProducerRuntimeOutcome(host, producerTaskFields, failedFields, skippedFields, failureReasons);
+		}
 		if (!failedFields.isEmpty() || !skippedFields.isEmpty()) {
 			// docs/initfix/02-closure-and-ledger.md §2 待补台账：本轮没补上的字段记入，下一轮候选集自动并回来。
 			// 先写 failed，再写 skipped —— 熔断字段同时属于两者（它确实失败过，
@@ -644,18 +678,22 @@ final class InitFixRuntimeDriver {
 			// 因此必须后写、覆盖掉笼统的 runtime failure。
 			for (String f : failedFields) {
 				if (replayTaskFields.contains(f)) continue; // L1 replay is not a ledger field
+				if (producerTaskFields.contains(f)) continue; // @RemoldInit runtime failures never enter FieldLedger
 				ledgerPut(host, f, "runtime failure: "
 				                   + failureReasons.getOrDefault(f, "patch execution failed"));
 			}
 			for (String f : skippedFields) {
 				if (replayTaskFields.contains(f)) continue;
+				if (producerTaskFields.contains(f)) continue; // @RemoldInit runtime failures never enter FieldLedger
 				ledgerPut(host, f, "skipped: "
 				                   + failureReasons.getOrDefault(f, "a dependency field failed to patch"));
 			}
 			Set<String> failedForLedger = new LinkedHashSet<>(failedFields);
 			failedForLedger.removeAll(replayTaskFields);
+			failedForLedger.removeAll(producerTaskFields);
 			Set<String> skippedForLedger = new LinkedHashSet<>(skippedFields);
 			skippedForLedger.removeAll(replayTaskFields);
+			skippedForLedger.removeAll(producerTaskFields);
 			if (!failedForLedger.isEmpty() || !skippedForLedger.isEmpty()) {
 				RemoldAgent.warn("Field init patch incomplete for " + host.getName()
 				                  + ": failed=" + failedForLedger + ", skipped=" + skippedForLedger
@@ -1140,6 +1178,7 @@ final class InitFixRuntimeDriver {
 		for (int i = 0; i < tasks.length; i++) {
 			if (handled != null && handled[i]) continue;
 			BoundInstanceTask task = tasks[i];
+			if (task == null) continue;
 			if (task.batchHandle() != null) {
 				if (errOut == null) errOut = new Throwable[1];
 				runBatchInstanceTask(host, targets, task, budget, errOut,
@@ -1389,6 +1428,7 @@ final class InitFixRuntimeDriver {
 			Set<String> localSkipped = new LinkedHashSet<>();
 
 			for (BoundInstanceTask task : tasks) {
+				if (task == null) continue;
 				// SELF 作用域：子类/匿名子类实例不承接该字段的写入。
 				if (task.selfOnly() && !scopeMatchesCanonical(host, target, RemoldReinit.Scope.SELF)) continue;
 				// 熔断：该字段在本轮已连续失败多次，不再对后续实例重试。

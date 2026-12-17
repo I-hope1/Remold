@@ -104,7 +104,7 @@ public final class HashSemantics {
 	 * <p>用显式队列而不是递归：方法之间可以互相调用（{@code a()→b()→a()}），递归会栈溢出。
 	 * {@code visited} 同时承担去重与终止两件事。</p>
 	 */
-	private static Set<MethodNode> reachableFrom(String className, MethodNode seed, Map<String, MethodNode> byKey) {
+	static Set<MethodNode> reachableFrom(String className, MethodNode seed, Map<String, MethodNode> byKey) {
 		Set<MethodNode> visited = new LinkedHashSet<>();
 		Deque<MethodNode> queue = new ArrayDeque<>();
 		queue.add(seed);

@@ -27,7 +27,7 @@
 | 写入桥 | `HotswapBridge`（`KIND_CONDITIONAL` / `KIND_CONDITIONAL_EXPECTED` / `KIND_FORCE`） |
 | `Object.toString` 例外 | `InitFixSafetyGate.allowedStringCoercion`（`InitFix` 保留反射转发口）、`isInertProducer`、`isIntermediateObjectToString`（`effectReason` 在白名单之后、黑名单之前调用） |
 | 哈希语义门控 | `HashSemantics`（`core/src/remold/ref/`，本类内调用图扫 `hashCode`/`equals`/`compareTo` 及其可达方法是否读新增实例字段，只告警不拒绝） |
-| `@HotswapInit` 设计契约 | `docs/initfix/09-hotswapinit-design.md`（T4 逃生口契约） |
+| `@RemoldInit`（T4 显式逃生口） | `api/src/remold/annotation/RemoldInit.java`、`core/src/remold/ref/RemoldInitProducers.java`、`HashSemantics.reachableFrom`、`InitFix`（阶段 0.55 与伴生静态槽发射）、`InitFixRuntimeDriver`（单次评估与运行期失败不写台账）；规格 `docs/initfix/09-hotswapinit-design.md` |
 | Custom Migration（自定义存量数据迁移） | 公开 API：`api/src/remold/annotation/RemoldMigration.java`、`api/src/remold/migration/`（`InstanceMigration` / `MigrationContext` / `MigrationRegistry` / `MigrationReport` / `FailureSeverity` / `FailurePolicy` / `MigrationOptions`）；核心引擎：`core/src/remold/ref/migration/`（`CustomMigrationEngine` / `MigrationBinder` / `SchemaFingerprint` / `StageAMigrationSkeleton` / `CrossLoaderConflictGate` / `HotSwapCircuitBreaker` / `ReflectionFieldAccessor` / `MigrationException`）；生产接线：`core/src/remold/CustomMigrationCoordinator.java`、`DynamicRedefineExecutor`、`BatchHotswapExecutor`、`TwoPhaseCoordinator`、`InitFix.claimCustomMigrationFields`；规格与实测：`docs/initfix/15-custom-migration-design.md`、`docs/initfix/16-follow-references-probe-results.md` |
 | 注解与过滤 | `remold.annotation.RemoldReinit`、`ClassDiffUtil.isInternalMarkerField` |
 

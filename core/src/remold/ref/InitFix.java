@@ -61,7 +61,7 @@ import static remold.RemoldAgent.log;
  *   <li><b>T1 编译期常量</b>（{@code docs/initfix/01-safety-gate.md} §1）：静态 {@code ConstantValue} 走专用通道。</li>
  *   <li><b>T2 纯计算切片</b>（{@code docs/initfix/01-safety-gate.md} §1）：经 {@link InitFixSliceExtractor.AliasInterpreter} 逆向数据流切片，并通过效应安全门。</li>
  *   <li><b>T3 复杂或不安全</b>（{@code docs/initfix/01-safety-gate.md} §1）：含分支、环境依赖、可变源字段，拒绝生成代码并输出诊断。</li>
- *   <li><b>T4 显式逃生口 {@code @HotswapInit}（目标设计，未落地）</b>（{@code docs/initfix/09-hotswapinit-design.md} 与
+ *   <li><b>T4 显式逃生口 {@code @RemoldInit}（目标设计，未落地）</b>（{@code docs/initfix/09-hotswapinit-design.md} 与
  *       {@code docs/initfix/01-safety-gate.md} §1）：规划中由伴生类直接调用该静态方法、免效应检查；
  *       当前没有该注解与转发实现，可用逃生口只有字段级 {@link remold.annotation.RemoldReinit}。</li>
  * </ul>
@@ -125,7 +125,7 @@ import static remold.RemoldAgent.log;
  *   <li><b>复杂控制流与不可切片表达式</b>：
  *       含分支（if/switch）、循环、try-catch、局部变量依赖、Kotlin {@code ?.} / {@code ?:} / {@code let} / {@code apply} 等展开形态会被安全门坚决拒绝，记入待补台账。
  *       目标逃生口设计详见 {@code docs/initfix/09-hotswapinit-design.md} 与 {@code docs/initfix/01-safety-gate.md}
- *       §1「T4 显式逃生口 @HotswapInit」（设计未落地；当前可用逃生口是 {@code @RemoldReinit}）。</li>
+ *       §1「T4 显式逃生口 @RemoldInit」（设计未落地；当前可用逃生口是 {@code @RemoldReinit}）。</li>
  * </ul>
  */
 public class InitFix {
@@ -1105,10 +1105,12 @@ public class InitFix {
 	 Map<String, String> reinitFields,
 	 Map<String, ApplyInitializerReplay.ReplayField> applyFields,
 	 List<FusedBatchGroup> fusedBatchGroups,
-	 List<ValueReplayTask> valueReplayTasks) {
+	 List<ValueReplayTask> valueReplayTasks,
+	 Set<String> producerFields,
+	 Map<String, String> producerEvalMethods) {
 
 		public static final PatchPlan EMPTY =
-		 new PatchPlan(List.of(), List.of(), Map.of(), Map.of(), List.of(), List.of());
+		 new PatchPlan(List.of(), List.of(), Map.of(), Map.of(), List.of(), List.of(), Set.of(), Map.of());
 
 		public PatchPlan {
 			instanceTasks = instanceTasks == null ? List.of() : List.copyOf(instanceTasks);
@@ -1122,6 +1124,22 @@ public class InitFix {
 			 : Collections.unmodifiableMap(new LinkedHashMap<>(applyFields));
 			fusedBatchGroups = fusedBatchGroups == null ? List.of() : List.copyOf(fusedBatchGroups);
 			valueReplayTasks = valueReplayTasks == null ? List.of() : List.copyOf(valueReplayTasks);
+			producerFields = producerFields == null || producerFields.isEmpty()
+			 ? Set.of()
+			 : Collections.unmodifiableSet(new LinkedHashSet<>(producerFields));
+			producerEvalMethods = producerEvalMethods == null || producerEvalMethods.isEmpty()
+			 ? Map.of()
+			 : Collections.unmodifiableMap(new LinkedHashMap<>(producerEvalMethods));
+		}
+
+		/** 兼容不带 @RemoldInit 生产者信息的构造。 */
+		public PatchPlan(List<FieldPatchTask> instanceTasks, List<FieldPatchTask> staticTasks,
+		                 Map<String, String> reinitFields,
+		                 Map<String, ApplyInitializerReplay.ReplayField> applyFields,
+		                 List<FusedBatchGroup> fusedBatchGroups,
+		                 List<ValueReplayTask> valueReplayTasks) {
+			this(instanceTasks, staticTasks, reinitFields, applyFields, fusedBatchGroups, valueReplayTasks,
+			 Set.of(), Map.of());
 		}
 
 		/** 兼容不带值类型重放任务的构造。 */
@@ -1385,7 +1403,9 @@ public class InitFix {
 	 Map<String, String> replayFields,
 	 Map<String, String> applyReplayFields,
 	 Map<String, String> recoveredFields,
-	 Map<String, FieldDecision> valueReplayFields
+	 Map<String, FieldDecision> valueReplayFields,
+	 Set<String> producerFields,
+	 Map<String, String> runtimeSkippedFields
 	) {
 		public PatchReport {
 			replayFields = replayFields == null || replayFields.isEmpty()
@@ -1400,6 +1420,24 @@ public class InitFix {
 			valueReplayFields = valueReplayFields == null || valueReplayFields.isEmpty()
 			 ? Map.of()
 			 : Collections.unmodifiableMap(new LinkedHashMap<>(valueReplayFields));
+			producerFields = producerFields == null || producerFields.isEmpty()
+			 ? Set.of()
+			 : Collections.unmodifiableSet(new LinkedHashSet<>(producerFields));
+			runtimeSkippedFields = runtimeSkippedFields == null || runtimeSkippedFields.isEmpty()
+			 ? Map.of()
+			 : Collections.unmodifiableMap(new LinkedHashMap<>(runtimeSkippedFields));
+		}
+
+		/** 兼容不带 @RemoldInit 生产者诊断的构造。 */
+		public PatchReport(Map<String, FieldDecision> instanceFields,
+		                   Map<String, FieldDecision> staticFields,
+		                   boolean patchGenerated,
+		                   Map<String, String> replayFields,
+		                   Map<String, String> applyReplayFields,
+		                   Map<String, String> recoveredFields,
+		                   Map<String, FieldDecision> valueReplayFields) {
+			this(instanceFields, staticFields, patchGenerated, replayFields, applyReplayFields,
+			 recoveredFields, valueReplayFields, Set.of(), Map.of());
 		}
 
 		/** 兼容不带值类型重放诊断的构造。 */
@@ -2072,9 +2110,11 @@ public class InitFix {
 			fieldNodes.put(fn.name, fn);
 		}
 
+		Set<String> remoldInitAnnotated = RemoldInitProducers.annotatedFields(classNode);
 		Set<String> instanceFields = new LinkedHashSet<>();
 		Set<String> staticFields = new LinkedHashSet<>();
 		for (String f : targetFields) {
+			if (remoldInitAnnotated.contains(f)) continue;
 			FieldNode fn = fieldNodes.get(f);
 			if (fn != null && (fn.access & Opcodes.ACC_STATIC) != 0) {
 				staticFields.add(f);
@@ -3261,6 +3301,69 @@ public class InitFix {
 		}
 
 		//endregion
+		//region 阶段 0.55：@RemoldInit（T4 显式逃生口，docs/initfix/09-hotswapinit-design.md）
+		// 只替换候选集内非 T0 字段的值来源：不扩展作用域、不复活 T0、不回退到切片。
+		Map<String, RemoldInitProducers.Producer> acceptedProducers = Map.of();
+		Set<String> remoldInitFields = RemoldInitProducers.annotatedFields(newClass);
+		if (!remoldInitFields.isEmpty()) {
+			Set<String> producerCandidates = new LinkedHashSet<>();
+			for (String f : targetInstanceFields) {
+				if (remoldInitFields.contains(f) && !zeroInstanceFields.contains(f)
+				    && !valueInstanceFields.contains(f) && !replayFields.containsKey(f)) {
+					producerCandidates.add(f);
+				}
+			}
+			for (String f : targetStaticFields) {
+				if (remoldInitFields.contains(f) && !zeroStaticFields.contains(f)
+				    && !valueStaticFields.contains(f)) {
+					producerCandidates.add(f);
+				}
+			}
+			if (!producerCandidates.isEmpty()) {
+				Set<String> allRoundTargets = new LinkedHashSet<>();
+				allRoundTargets.addAll(addedInstanceFields);
+				allRoundTargets.addAll(addedStaticFields);
+				allRoundTargets.addAll(reinitFields.keySet());
+				allRoundTargets.addAll(pendingLedger.keySet());
+				RemoldInitProducers.ScanResult scan = RemoldInitProducers.resolve(
+				 newClass, className, oracle, producerCandidates, allRoundTargets, fieldNodes);
+				acceptedProducers = scan.accepted();
+				for (RemoldInitProducers.Producer p : acceptedProducers.values()) {
+					String f = p.fieldName();
+					selfAssignedFields.remove(f);
+					FieldExtract placeholder = new FieldExtract(List.of(), Map.of(), false, true, Set.of());
+					if (p.isStatic()) {
+						staticReasons.remove(f);
+						staticExtracts.put(f, List.of(placeholder));
+					} else {
+						instanceReasons.remove(f);
+						instanceExtracts.put(f, List.of(placeholder));
+						if (!p.takesReceiver()) {
+							RemoldAgent.info("[REMOLD-INIT] " + Names.external(className) + "." + f
+							                 + " uses receiver-less producer " + p.methodName()
+							                 + "() (evaluated once per hotswap)");
+						}
+					}
+					reinitKeys.remove(f);
+				}
+				for (Map.Entry<String, String> rej : scan.rejected().entrySet()) {
+					String f = rej.getKey();
+					FieldNode fn = fieldNodes.get(f);
+					boolean isStatic = fn != null && (fn.access & Opcodes.ACC_STATIC) != 0;
+					selfAssignedFields.remove(f);
+					if (isStatic) {
+						staticExtracts.remove(f);
+						staticReasons.put(f, rej.getValue());
+					} else {
+						instanceExtracts.remove(f);
+						instanceReasons.put(f, rej.getValue());
+					}
+				}
+			}
+		}
+		final Map<String, RemoldInitProducers.Producer> producerMap = acceptedProducers;
+
+		//endregion
 		//region 阶段 0.6：@RemoldReinit 触发判定（docs/initfix/03-runtime-driver.md §4）
 		// 注解字段每轮都被拉进候选集（它永远不会再出现在 Diff 里）。若它的初值表达式一个字都没变，
 		// 且表达式封闭（值只由自身字节码决定），这一轮重置唯一的效果就是把运行期改过的值打回去 ——
@@ -3276,7 +3379,7 @@ public class InitFix {
 			String f = e.getKey();
 			List<FieldExtract> ex = instanceExtracts.containsKey(f)
 			 ? instanceExtracts.get(f) : staticExtracts.get(f);
-			String key = reinitRecordKey(e.getValue(), ex);
+			String key = producerMap.containsKey(f) ? null : reinitRecordKey(e.getValue(), ex);
 			boolean added = addedInstanceFields.contains(f) || addedStaticFields.contains(f);
 			String applied = reinitAppliedGet(host, f);
 			String reason = reinitTriggerReason(added, forceReinit, key != null, applied, key);
@@ -3429,6 +3532,10 @@ public class InitFix {
 			// "读着未补字段却被放行"的漏网。
 			if (BATCH_CONTEXT.get() != null) {
 				for (String field : new ArrayList<>(acceptedInstance)) {
+					if (producerMap.containsKey(field)) {
+						crossDependencies.put(field, Set.of());
+						continue;
+					}
 					Optional<Set<InitFixBatchGraph.FieldKey>> deps =
 					 batchDependencyOf(field, instanceExtracts, className, host.getClassLoader(), oracle,
 					  sameClassMethods);
@@ -3441,6 +3548,10 @@ public class InitFix {
 					}
 				}
 				for (String field : new ArrayList<>(acceptedStatic)) {
+					if (producerMap.containsKey(field)) {
+						crossDependencies.put(field, Set.of());
+						continue;
+					}
 					Optional<Set<InitFixBatchGraph.FieldKey>> deps =
 					 batchDependencyOf(field, staticExtracts, className, host.getClassLoader(), oracle,
 					  sameClassMethods);
@@ -3459,6 +3570,7 @@ public class InitFix {
 				changed = false;
 
 				for (String f : new ArrayList<>(acceptedInstance)) {
+					if (producerMap.containsKey(f)) continue;
 					String reason = subsequentProcessingReason(
 					 f, acceptedInstance, instanceExtracts, initMethods,
 					 className, false, fieldNodes.get(f));
@@ -3476,6 +3588,7 @@ public class InitFix {
 				}
 
 				for (String f : new ArrayList<>(acceptedStatic)) {
+					if (producerMap.containsKey(f)) continue;
 					String reason = subsequentProcessingReason(
 					 f, acceptedStatic, staticExtracts, staticScanMethods,
 					 className, true, fieldNodes.get(f));
@@ -3493,6 +3606,7 @@ public class InitFix {
 				}
 
 				for (String f : new ArrayList<>(acceptedInstance)) {
+					if (producerMap.containsKey(f)) continue;
 					String reason = depReason(
 					 f, instanceExtracts.get(f), className,
 					 acceptedInstance, acceptedStatic,
@@ -3506,6 +3620,7 @@ public class InitFix {
 				}
 
 				for (String f : new ArrayList<>(acceptedStatic)) {
+					if (producerMap.containsKey(f)) continue;
 					String reason = depReason(
 					 f, staticExtracts.get(f), className,
 					 null, acceptedStatic,
@@ -3592,7 +3707,7 @@ public class InitFix {
 		 forceWriteFields, selfOnlyFields, instanceExtracts, staticExtracts, instanceDecisions, staticDecisions,
 		 acceptedInstance, acceptedStatic, acceptedReplay, replayFields, replayDecisions, applyFields,
 		 applyDecisions, reinitFields, reinitKeys, crossDependencies, generational, shadowAncestors,
-		 valueReplay, sameClassMethods));
+		 valueReplay, sameClassMethods, producerMap));
 		//endregion
 	}
 
@@ -3606,7 +3721,8 @@ public class InitFix {
 	 Map<String, String> applyDecisions, Map<String, ReinitField> reinitFields, Map<String, String> reinitKeys,
 	 Map<String, Set<InitFixBatchGraph.FieldKey>> crossDependencies,
 	 Map<String, GenerationalReplay> generational, Map<String, String> shadowAncestors,
-	 ValueReplayRound valueReplay, SameClassMethods same) {
+	 ValueReplayRound valueReplay, SameClassMethods same,
+	 Map<String, RemoldInitProducers.Producer> acceptedProducers) {
 		//region 阶段 2.5：拓扑排序
 		// 到这里成环已被排除（阶段 2 的固定点），排序必定成功。
 		List<String> orderedInstance = acceptedInstance.isEmpty()
@@ -3655,6 +3771,9 @@ public class InitFix {
 		List<InitFixPatchEmitter.BatchSliceSpec> batchSpecs      = new ArrayList<>();
 		List<Integer>        batchIndices    = new ArrayList<>();
 		boolean              hasInstanceDeps = false;
+		boolean              hostIsInterface = host != null && host.isInterface();
+		Map<String, String>  producerEvalMethods = new LinkedHashMap<>();
+		Set<String>          emittedProducers    = new LinkedHashSet<>();
 
 		// L1 重放字段 -> 旧初值常量（ASM bootstrap 常量）。只有通过补丁前校验的字段才携带。
 		// 代际对账判 FACT 的字段，比较侧期望与写入值都改取那条事实（docs/vcs/05 §3.3）。
@@ -3671,56 +3790,82 @@ public class InitFix {
 		}
 
 		for (String fieldName : orderedInstance) {
-			FieldExtract chosen = null;
-			for (FieldExtract fe : instanceExtracts.get(fieldName)) {
-				if (fe.fromRootCtor()) {
-					chosen = fe;
-					break;
-				}
-			}
-			if (chosen == null) chosen = instanceExtracts.get(fieldName).get(0);
-
+			RemoldInitProducers.Producer producer = acceptedProducers.get(fieldName);
 			String method = InitFixPatchEmitter.uniqueMethodName(INSTANCE_PATCH_PREFIX, fieldName, usedMethodNames);
-			GenerationalReplay fact = generational.get(L1_GATE_PREFIX + fieldName);
-			List<AbstractInsnNode> chosenBody = new ArrayList<>(chosen.instructions());
-			if (fact != null) {
-				// 写入值也必须来自那条事实（§3.3 D6）：只剩"接收者 + 一个规范常量 + 唯一写指令"。
-				chosenBody = withReplayValue(chosenBody, fact.writeConstant(), fact.fieldDesc());
-			}
-			List<AbstractInsnNode> body = InitFixPatchEmitter.rewriteFieldSlice(
-			 hostInternal, className, chosenBody,
-			 chosen.protectedAccesses(), conditionalFields, forceWriteFields, replayArguments,
-			 shadowAncestors);
+			List<AbstractInsnNode> body;
 			boolean replayTask = acceptedReplay.contains(fieldName);
 			boolean selfOnlyTask = replayTask || selfOnlyFields.contains(fieldName);
 			String batchMethodName = null;
 			ConstantInitSpec constantInit = null;
-			InitFixPatchEmitter.BatchSliceSpec sliceSpec = InitFixPatchEmitter.inspectBatchSlice(fieldName, body, selfOnlyTask);
-			if (sliceSpec != null) {
-				String candidateBatchName = InitFixPatchEmitter.uniqueMethodName(BATCH_PATCH_PREFIX, fieldName, usedMethodNames);
-				patch.methods.add(InitFixPatchEmitter.emitBatchMethod(candidateBatchName, className, sliceSpec));
-				batchMethodName = candidateBatchName;
-				batchSpecs.add(sliceSpec);
-				batchIndices.add(instanceTasks.size());
-				if (!replayTask) {
-					constantInit = InitFixPatchEmitter.extractConstantInitSpec(fieldName, className, body);
+			Set<String> instanceDeps;
+			Set<InitFixBatchGraph.FieldKey> batchDeps;
+
+			if (producer != null) {
+				emittedProducers.add(fieldName);
+				String slotName = null;
+				if (!producer.takesReceiver()) {
+					slotName = InitFixPatchEmitter.uniqueMethodName(
+					 RemoldInitProducers.SLOT_PREFIX, fieldName, usedMethodNames);
+					String evalName = InitFixPatchEmitter.uniqueMethodName(
+					 RemoldInitProducers.EVAL_PREFIX, fieldName, usedMethodNames);
+					patch.fields.add(new FieldNode(
+					 Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
+					 slotName, producer.fieldDesc(), null, null));
+					List<AbstractInsnNode> evalBody = RemoldInitProducers.synthesizeEvalBody(
+					 className, patch.name, hostIsInterface, producer, slotName);
+					patch.methods.add(InitFixPatchEmitter.straightLineMethod(evalName, "()", evalBody));
+					producerEvalMethods.put(fieldName, evalName);
 				}
+				List<AbstractInsnNode> chosenBody = RemoldInitProducers.synthesizeFieldBody(
+				 className, patch.name, hostIsInterface, producer, slotName);
+				body = InitFixPatchEmitter.rewriteFieldSlice(
+				 hostInternal, className, chosenBody, Map.of(),
+				 conditionalFields, forceWriteFields, Map.of(), shadowAncestors);
+				patch.methods.add(InitFixPatchEmitter.straightLineMethod(method, "(L" + className + ";)", body));
+				instanceDeps = Set.of();
+				batchDeps = Set.of();
+			} else {
+				FieldExtract chosen = null;
+				for (FieldExtract fe : instanceExtracts.get(fieldName)) {
+					if (fe.fromRootCtor()) {
+						chosen = fe;
+						break;
+					}
+				}
+				if (chosen == null) chosen = instanceExtracts.get(fieldName).get(0);
+
+				GenerationalReplay fact = generational.get(L1_GATE_PREFIX + fieldName);
+				List<AbstractInsnNode> chosenBody = new ArrayList<>(chosen.instructions());
+				if (fact != null) {
+					// 写入值也必须来自那条事实（§3.3 D6）：只剩"接收者 + 一个规范常量 + 唯一写指令"。
+					chosenBody = withReplayValue(chosenBody, fact.writeConstant(), fact.fieldDesc());
+				}
+				body = InitFixPatchEmitter.rewriteFieldSlice(
+				 hostInternal, className, chosenBody,
+				 chosen.protectedAccesses(), conditionalFields, forceWriteFields, replayArguments,
+				 shadowAncestors);
+				InitFixPatchEmitter.BatchSliceSpec sliceSpec = InitFixPatchEmitter.inspectBatchSlice(fieldName, body, selfOnlyTask);
+				if (sliceSpec != null) {
+					String candidateBatchName = InitFixPatchEmitter.uniqueMethodName(BATCH_PATCH_PREFIX, fieldName, usedMethodNames);
+					patch.methods.add(InitFixPatchEmitter.emitBatchMethod(candidateBatchName, className, sliceSpec));
+					batchMethodName = candidateBatchName;
+					batchSpecs.add(sliceSpec);
+					batchIndices.add(instanceTasks.size());
+					if (!replayTask) {
+						constantInit = InitFixPatchEmitter.extractConstantInitSpec(fieldName, className, body);
+					}
+				}
+				patch.methods.add(InitFixPatchEmitter.straightLineMethod(method, "(L" + className + ";)", body));
+				// 依赖闭包必须同时统计实例侧与<b>静态侧</b>的读取。
+				instanceDeps = new LinkedHashSet<>(
+				 dependencyOf(fieldName, instanceExtracts, className, acceptedInstance, same));
+				instanceDeps.addAll(
+				 dependencyOf(fieldName, instanceExtracts, className, acceptedStatic, same));
+				hasInstanceDeps |= !instanceDeps.isEmpty();
+				batchDeps = crossDependencies.getOrDefault(fieldName, Set.of());
+				for (InitFixBatchGraph.FieldKey dep : batchDeps) instanceDeps.add(batchFailureToken(dep));
+				hasInstanceDeps |= !instanceDeps.isEmpty();
 			}
-			patch.methods.add(InitFixPatchEmitter.straightLineMethod(method, "(L" + className + ";)", body));
-			// 依赖闭包必须同时统计实例侧与<b>静态侧</b>的读取。
-			// 只传 acceptedInstance 会把切片里的 GETSTATIC 整个漏掉：静态字段补失败后，
-			// 依赖它的实例任务不会被跳过，照常执行并读到未补的静态字段默认值 ——
-			// 静默写入过期值，违反 docs/initfix/02-closure-and-ledger.md §1"切片不能依赖未补上的值"的核心原则。
-			// （静态任务先于实例任务执行，其失败已落入共享的 failedFields，
-			//  因此这里只要把边记全，跳过与记账就会自动发生。）
-			Set<String> instanceDeps = new LinkedHashSet<>(
-			 dependencyOf(fieldName, instanceExtracts, className, acceptedInstance, same));
-			instanceDeps.addAll(
-			 dependencyOf(fieldName, instanceExtracts, className, acceptedStatic, same));
-			hasInstanceDeps |= !instanceDeps.isEmpty();
-			Set<InitFixBatchGraph.FieldKey> batchDeps = crossDependencies.getOrDefault(fieldName, Set.of());
-			for (InitFixBatchGraph.FieldKey dep : batchDeps) instanceDeps.add(batchFailureToken(dep));
-			hasInstanceDeps |= !instanceDeps.isEmpty();
 			instanceTasks.add(new FieldPatchTask(method, fieldName, false, instanceDeps,
 			 batchDeps, selfOnlyTask, replayTask, batchMethodName, constantInit));
 		}
@@ -3743,16 +3888,31 @@ public class InitFix {
 		}
 
 		for (String fieldName : orderedStatic) {
-			FieldExtract fe     = staticExtracts.get(fieldName).get(0);
-			String       method = InitFixPatchEmitter.uniqueMethodName(STATIC_PATCH_PREFIX, fieldName, usedMethodNames);
-			List<AbstractInsnNode> body = InitFixPatchEmitter.rewriteFieldSlice(
-			 hostInternal, className, new ArrayList<>(fe.instructions()),
-			 fe.protectedAccesses(), conditionalFields, forceWriteFields, Map.of(), Map.of());
+			RemoldInitProducers.Producer producer = acceptedProducers.get(fieldName);
+			String method = InitFixPatchEmitter.uniqueMethodName(STATIC_PATCH_PREFIX, fieldName, usedMethodNames);
+			List<AbstractInsnNode> body;
+			Set<String> staticDeps;
+			Set<InitFixBatchGraph.FieldKey> batchDeps;
+			if (producer != null) {
+				emittedProducers.add(fieldName);
+				List<AbstractInsnNode> chosenBody = RemoldInitProducers.synthesizeFieldBody(
+				 className, patch.name, hostIsInterface, producer, null);
+				body = InitFixPatchEmitter.rewriteFieldSlice(
+				 hostInternal, className, chosenBody, Map.of(),
+				 conditionalFields, forceWriteFields, Map.of(), Map.of());
+				staticDeps = Set.of();
+				batchDeps = Set.of();
+			} else {
+				FieldExtract fe = staticExtracts.get(fieldName).get(0);
+				body = InitFixPatchEmitter.rewriteFieldSlice(
+				 hostInternal, className, new ArrayList<>(fe.instructions()),
+				 fe.protectedAccesses(), conditionalFields, forceWriteFields, Map.of(), Map.of());
+				batchDeps = crossDependencies.getOrDefault(fieldName, Set.of());
+				staticDeps = new LinkedHashSet<>(
+				 dependencyOf(fieldName, staticExtracts, className, acceptedStatic, same));
+				for (InitFixBatchGraph.FieldKey dep : batchDeps) staticDeps.add(batchFailureToken(dep));
+			}
 			patch.methods.add(InitFixPatchEmitter.straightLineMethod(method, "()", body));
-			Set<InitFixBatchGraph.FieldKey> batchDeps = crossDependencies.getOrDefault(fieldName, Set.of());
-			Set<String> staticDeps = new LinkedHashSet<>(
-			 dependencyOf(fieldName, staticExtracts, className, acceptedStatic, same));
-			for (InitFixBatchGraph.FieldKey dep : batchDeps) staticDeps.add(batchFailureToken(dep));
 			staticTasks.add(new FieldPatchTask(method, fieldName, true, staticDeps, batchDeps));
 		}
 
@@ -3805,7 +3965,7 @@ public class InitFix {
 		}
 
 		PatchPlan plan = new PatchPlan(instanceTasks, staticTasks, reinitApplied, applyFields,
-		 fusedBatchGroups, valueReplayTasks);
+		 fusedBatchGroups, valueReplayTasks, emittedProducers, producerEvalMethods);
 
 		// 记录本轮"应用了哪个初值表达式"（docs/initfix/03-runtime-driver.md §4）：下一轮据此判断是否还需要重置。
 		// 只记真正进了补丁的字段；运行期失败/跳过由 applyPatch 撤回，redefine 失败/待补过期由对应路径整类作废。
@@ -3873,7 +4033,9 @@ public class InitFix {
 		 replayDecisions,
 		 applyDecisions,
 		 Map.of(),
-		 Collections.unmodifiableMap(valueReplayFields));
+		 Collections.unmodifiableMap(valueReplayFields),
+		 plan.producerFields(),
+		 Map.of());
 	}
 
 	/**
@@ -4148,7 +4310,8 @@ public class InitFix {
 		Map<String, String> recoveredAll = new LinkedHashMap<>(base.recoveredFields());
 		recoveredAll.putAll(recovered);
 		REPORTS.put(host, new PatchReport(base.instanceFields(), base.staticFields(),
-		 base.patchGenerated(), replay, apply, recoveredAll, base.valueReplayFields()));
+		 base.patchGenerated(), replay, apply, recoveredAll, base.valueReplayFields(),
+		 base.producerFields(), base.runtimeSkippedFields()));
 	}
 
 	/**
@@ -4178,7 +4341,28 @@ public class InitFix {
 		fields.put(fieldName, new FieldDecision(status, reason, List.of()));
 		REPORTS.put(host, new PatchReport(base.instanceFields(), base.staticFields(),
 		 base.patchGenerated(), base.replayFields(), base.applyReplayFields(),
-		 base.recoveredFields(), fields));
+		 base.recoveredFields(), fields, base.producerFields(), base.runtimeSkippedFields()));
+	}
+
+	/** Records runtime failure/skip reasons for {@code @RemoldInit} producer fields without touching {@code FieldLedger}. */
+	static void recordProducerRuntimeOutcome(
+	 Class<?> host, Set<String> producerFields, Set<String> failedFields,
+	 Set<String> skippedFields, Map<String, String> failureReasons) {
+		if (host == null || producerFields == null || producerFields.isEmpty()) return;
+		if (failedFields.isEmpty() && skippedFields.isEmpty()) return;
+		PatchReport base = REPORTS.get(host);
+		if (base == null) return;
+		Map<String, String> merged = new LinkedHashMap<>(base.runtimeSkippedFields());
+		for (String f : producerFields) {
+			if (skippedFields.contains(f)) {
+				merged.put(f, "skipped: " + failureReasons.getOrDefault(f, "producer quota exhausted"));
+			} else if (failedFields.contains(f)) {
+				merged.put(f, "failed: " + failureReasons.getOrDefault(f, "producer threw exception"));
+			}
+		}
+		REPORTS.put(host, new PatchReport(base.instanceFields(), base.staticFields(),
+		 base.patchGenerated(), base.replayFields(), base.applyReplayFields(),
+		 base.recoveredFields(), base.valueReplayFields(), base.producerFields(), merged));
 	}
 
 	/**

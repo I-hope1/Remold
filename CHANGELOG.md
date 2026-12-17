@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Added（InitFix T4 `@RemoldInit`）**：按 `docs/initfix/09-hotswapinit-design.md` 实现 `@RemoldInit` 显式逃生口
+  （`api/src/remold/annotation/RemoldInit.java`、`core/src/remold/ref/RemoldInitProducers.java`，接线至
+  `InitFix` 与 `InitFixRuntimeDriver`）。对 T3 拒绝的候选字段（Kotlin `?.`/`?:`、分支、读配置、跨类调用等）
+  通过同名约定 `static T remoldInit_<field>()`（每轮在伴生类静态槽评估一次）或 `static T remoldInit_<field>(Host self)`
+  （每实例一次）提供值；只换值来源，不扩展作用域、不复活 T0、不回退切片。复用 `HashSemantics.reachableFrom`
+  拦截读取本轮目标字段的成环调用；基本类型要求精确描述符匹配，引用类型允许可赋值子类并插入 `CHECKCAST`；
+  支持与 `@RemoldReinit(OVERWRITE)` 组合走 `KIND_FORCE`；运行期异常按字段配额隔离且不写入 `FieldLedger`
+  （回写至 `PatchReport.runtimeSkippedFields`）。回归 `RemoldInitTest` 13 用例（覆盖 T1–T14 与无接收者评估失败隔离），
+  §5.3 变异检查 3/3 击杀（成环检查 / 签名校验 / 单次评估静态槽）。
+
 - **Fixed（并发）**：`@OnReload` 的"本轮去重"用进程级静态集合 + 派发前 `clear()` 表达，而 `postToMain` 在 Arc 上装的是异步的
   `arc.Core.app.post`（任务要到下一帧才跑）。于是"本轮开始"作用于派发线程、"是否已经跑过"在执行线程读取，两轮会互相擦除／互相压制：
   第二轮 `clear()` 在第一条任务执行前擦掉键，随后第一轮执行插回的键又把第二轮对同一个类的回调判成"已跑过"，**回调静默不执行**

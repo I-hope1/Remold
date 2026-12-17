@@ -11,14 +11,14 @@ import java.lang.annotation.Target;
  *
  * <p>When a newly added field's initializer cannot be sliced automatically (e.g. Kotlin {@code ?.}/{@code ?:},
  * branches, config lookups, {@code ThreadLocal}, or cross-class calls), annotate the field with
- * {@code @HotswapInit} and supply a static producer method in the same class named
- * {@code hotswapInit$<fieldName>}.</p>
+ * {@code @RemoldInit} and supply a static producer method in the same class named
+ * {@code remoldInit_<fieldName>}.</p>
  *
  * <h2>Supported Producer Signatures</h2>
  * <ul>
- *   <li>{@code static T hotswapInit$f()} — <b>evaluated once per hot-swap</b> into a static slot on the
+ *   <li>{@code static T remoldInit_f()} — <b>evaluated once per hot-swap</b> into a static slot on the
  *       companion patch class (for both instance and static fields whose value does not depend on the instance).</li>
- *   <li>{@code static T hotswapInit$f(Host self)} — <b>evaluated once per live instance</b> (instance fields only).</li>
+ *   <li>{@code static T remoldInit_f(Host self)} — <b>evaluated once per live instance</b> (instance fields only).</li>
  * </ul>
  * <p>The producer may be {@code private} (invoked from a nestmate hidden patch class), must be {@code static},
  * must not be {@code abstract} or {@code native}, and must not read any target field of the same hot-swap round
@@ -44,5 +44,5 @@ import java.lang.annotation.Target;
 @Documented
 @Retention(RetentionPolicy.RUNTIME)
 @Target(ElementType.FIELD)
-public @interface HotswapInit {
+public @interface RemoldInit {
 }

@@ -11,7 +11,7 @@ import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
-import remold.annotation.HotswapInit;
+import remold.annotation.RemoldInit;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -23,16 +23,16 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Pure bytecode analysis and instruction synthesis for {@link HotswapInit} (T4 explicit escape hatch,
+ * Pure bytecode analysis and instruction synthesis for {@link RemoldInit} (T4 explicit escape hatch,
  * {@code docs/initfix/09-hotswapinit-design.md}).
  *
  * <p>Never loads classes or invokes user code. Reuses {@link HashSemantics#reachableFrom} for
  * intra-class cycle detection against the round's target fields.</p>
  */
-final class HotswapInitProducers {
+final class RemoldInitProducers {
 
-	static final String ANN_DESC = Type.getDescriptor(HotswapInit.class);
-	static final String METHOD_PREFIX = "hotswapInit$";
+	static final String ANN_DESC = Type.getDescriptor(RemoldInit.class);
+	static final String METHOD_PREFIX = "remoldInit_";
 	static final String SLOT_PREFIX = "$remold$initSlot$";
 	static final String EVAL_PREFIX = "$remold$initEval$";
 
@@ -45,9 +45,9 @@ final class HotswapInitProducers {
 		static final ScanResult EMPTY = new ScanResult(Map.of(), Map.of());
 	}
 
-	private HotswapInitProducers() { }
+	private RemoldInitProducers() { }
 
-	/** Returns the names of all fields declared in {@code newClass} annotated with {@link HotswapInit}. */
+	/** Returns the names of all fields declared in {@code newClass} annotated with {@link RemoldInit}. */
 	static Set<String> annotatedFields(ClassNode newClass) {
 		if (newClass == null || newClass.fields == null || newClass.fields.isEmpty()) {
 			return Set.of();
@@ -71,9 +71,9 @@ final class HotswapInitProducers {
 	}
 
 	/**
-	 * Resolves and validates {@code hotswapInit$<field>} producer methods for {@code candidateFields}.
+	 * Resolves and validates {@code remoldInit_<field>} producer methods for {@code candidateFields}.
 	 *
-	 * @param candidateFields subset of round candidates annotated with {@link HotswapInit} (after T0 filter)
+	 * @param candidateFields subset of round candidates annotated with {@link RemoldInit} (after T0 filter)
 	 * @param allTargetFields union of added, {@code @RemoldReinit}, and pending ledger fields for this round
 	 */
 	static ScanResult resolve(
@@ -104,7 +104,7 @@ final class HotswapInitProducers {
 			List<MethodNode> named = byName.getOrDefault(expectedName, Collections.emptyList());
 			if (named.isEmpty()) {
 				rejected.put(fieldName,
-				 "@HotswapInit producer method '" + expectedName + "' not found (expected static "
+				 "@RemoldInit producer method '" + expectedName + "' not found (expected static "
 				 + expectedParamsText(className, isStatic) + " returning descriptor " + fn.desc + ")");
 				continue;
 			}
@@ -123,7 +123,7 @@ final class HotswapInitProducers {
 			}
 			if (zeroArg != null && withReceiver != null) {
 				rejected.put(fieldName,
-				 "@HotswapInit producer method '" + expectedName
+				 "@RemoldInit producer method '" + expectedName
 				 + "' is ambiguous: both 0-arg and receiver overloads exist");
 				continue;
 			}
@@ -131,19 +131,19 @@ final class HotswapInitProducers {
 			boolean takesReceiver = withReceiver != null;
 			if (chosen == null) {
 				rejected.put(fieldName,
-				 "@HotswapInit producer method '" + expectedName + "' has incompatible parameter descriptor "
+				 "@RemoldInit producer method '" + expectedName + "' has incompatible parameter descriptor "
 				 + "(expected " + expectedParamsText(className, isStatic) + ")");
 				continue;
 			}
 
 			if ((chosen.access & Opcodes.ACC_STATIC) == 0) {
 				rejected.put(fieldName,
-				 "@HotswapInit producer method '" + expectedName + "' must be static");
+				 "@RemoldInit producer method '" + expectedName + "' must be static");
 				continue;
 			}
 			if ((chosen.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
 				rejected.put(fieldName,
-				 "@HotswapInit producer method '" + expectedName + "' must not be abstract or native");
+				 "@RemoldInit producer method '" + expectedName + "' must not be abstract or native");
 				continue;
 			}
 
@@ -151,14 +151,14 @@ final class HotswapInitProducers {
 			String descErr = returnDescriptorError(fn.desc, retDesc, oracle);
 			if (descErr != null) {
 				rejected.put(fieldName,
-				 "@HotswapInit producer method '" + expectedName + "' has " + descErr);
+				 "@RemoldInit producer method '" + expectedName + "' has " + descErr);
 				continue;
 			}
 
 			String cycleErr = findCycleRead(className, chosen, byKey, targets);
 			if (cycleErr != null) {
 				rejected.put(fieldName,
-				 "@HotswapInit producer method '" + expectedName + "' rejected (cycle): " + cycleErr);
+				 "@RemoldInit producer method '" + expectedName + "' rejected (cycle): " + cycleErr);
 				continue;
 			}
 

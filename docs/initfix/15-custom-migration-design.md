@@ -14,11 +14,11 @@
 |:--|:--|:--|:--|:--|
 | 自动 InitFix（[`01`](01-safety-gate.md)~[`03`](03-runtime-driver.md)） | 本轮新增字段（及台账未决） | 构造器直线安全切片 | `InitFix`（条件 CAS） | 常量、简单纯表达式、安全参数回溯 |
 | `@RemoldReinit`（[`03`](03-runtime-driver.md) §4） | 扩展候选集 / 覆写协议 | 构造器直线安全切片 | `InitFix`（条件 CAS / `KIND_FORCE`） | 已有字段强制重跑安全初值 |
-| `@HotswapInit` T4（[`09`](09-hotswapinit-design.md)） | 本轮新增**单个**字段 | 类内静态生产者 `hotswapInit$<field>` | `InitFix`（条件 CAS） | Kotlin `?.`/`?:`、读配置、单新增字段逃生口 |
+| `@RemoldInit` T4（[`09`](09-hotswapinit-design.md)） | 本轮新增**单个**字段 | 类内静态生产者 `remoldInit_<field>` | `InitFix`（条件 CAS） | Kotlin `?.`/`?:`、读配置、单新增字段逃生口 |
 | `@OnReload` | 每次重定义后生命周期回调 | 用户回调代码 | 用户代码自行读写 | 每次热更刷新缓存、重建外部索引 |
 | **Custom Migration（本文）** | **精确绑定 Schema 指纹的跨版本数据演进** | **只读 `OldStateSnapshot` + `MigrationFunction`** | **Remold 校验后条件 CAS 提交** | **多字段联合计算、字段重命名/拆分/合并（读 Stage A 旧字段）、严格版本门控** |
 
-一句话分工：仅补单个新增字段且只需读当前存活字段时优先用 `@HotswapInit`（零快照成本）；涉及**读取即将被删除的旧字段（重命名/拆分/合并）**、**多字段受控快照与先验后写**、或**精确 Schema 版本指纹门控**时使用 Custom Migration。
+一句话分工：仅补单个新增字段且只需读当前存活字段时优先用 `@RemoldInit`（零快照成本）；涉及**读取即将被删除的旧字段（重命名/拆分/合并）**、**多字段受控快照与先验后写**、或**精确 Schema 版本指纹门控**时使用 Custom Migration。
 
 ### 0.2 核心安全底线与五条不变量约束
 
@@ -51,7 +51,7 @@ Custom Migration 的旧态采集与实例收集**统一复用现有线性堆扫�
 
 | 分层 | 启用方式 | 准入条件 | 处置策略 |
 |:--|:--|:--|:--|
-| **Tier 1：自动迁移** | 默认启用 | 静态切片安全（常量、直线安全表达式、参数回溯）或 `@HotswapInit` 单字段逃生口 | 沿用现有 InitFix 路径 |
+| **Tier 1：自动迁移** | 默认启用 | 静态切片安全（常量、直线安全表达式、参数回溯）或 `@RemoldInit` 单字段逃生口 | 沿用现有 InitFix 路径 |
 | **Tier 2：Custom Migration** | 显式声明/注册 | 全部 JVM 安全门通过（含删旧字段时的 `WAIVE_NO_READERS`），且存在与 `(fromFingerprint, toFingerprint)` 精确匹配的迁移器 | 按 §4 两阶段协议执行受控快照、计算、校验与条件提交 |
 | **Tier 3：安全拒绝** | 安全底线（fail-closed） | 任一 JVM 安全门拒绝、存在批次外旧字段读者、扫描未完成、Schema 指纹不匹配、预算超限或无匹配迁移器 | 拒绝热更或中止于 Stage A 并经统一出口 `warn` |
 

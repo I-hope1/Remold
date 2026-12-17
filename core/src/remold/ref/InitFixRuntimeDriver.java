@@ -546,7 +546,7 @@ final class InitFixRuntimeDriver {
 		// ---- 实例字段：逐实例、逐字段 ----
 		long tBeforeInst = perfLog ? System.nanoTime() : 0L;
 		if (plan.hasInstance() && alive != null && alive.length > 0) {
-			// Evaluate receiver-less @HotswapInit producers once before the instance loop (docs/initfix/09 §2.2).
+			// Evaluate receiver-less @RemoldInit producers once before the instance loop (docs/initfix/09 §2.2).
 			Set<String> failedProducerEvals = Set.of();
 			if (!plan.producerEvalMethods().isEmpty()) {
 				for (Map.Entry<String, String> pe : plan.producerEvalMethods().entrySet()) {
@@ -678,13 +678,13 @@ final class InitFixRuntimeDriver {
 			// 因此必须后写、覆盖掉笼统的 runtime failure。
 			for (String f : failedFields) {
 				if (replayTaskFields.contains(f)) continue; // L1 replay is not a ledger field
-				if (producerTaskFields.contains(f)) continue; // @HotswapInit runtime failures never enter FieldLedger
+				if (producerTaskFields.contains(f)) continue; // @RemoldInit runtime failures never enter FieldLedger
 				ledgerPut(host, f, "runtime failure: "
 				                   + failureReasons.getOrDefault(f, "patch execution failed"));
 			}
 			for (String f : skippedFields) {
 				if (replayTaskFields.contains(f)) continue;
-				if (producerTaskFields.contains(f)) continue; // @HotswapInit runtime failures never enter FieldLedger
+				if (producerTaskFields.contains(f)) continue; // @RemoldInit runtime failures never enter FieldLedger
 				ledgerPut(host, f, "skipped: "
 				                   + failureReasons.getOrDefault(f, "a dependency field failed to patch"));
 			}

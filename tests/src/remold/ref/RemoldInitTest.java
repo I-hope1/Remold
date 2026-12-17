@@ -38,17 +38,17 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Pure-JVM acceptance and anti-vacuity suite for {@code @HotswapInit} (T4 explicit escape hatch,
+ * Pure-JVM acceptance and anti-vacuity suite for {@code @RemoldInit} (T4 explicit escape hatch,
  * {@code docs/initfix/09-hotswapinit-design.md} §5.1–§5.3: T1–T14 + controls).
  */
 @SuppressWarnings("removal")
-class HotswapInitTest {
+class RemoldInitTest {
 
 	private static final Unsafe UNSAFE = Reflect.UNSAFE;
 
-	// ---- T1: Branching T3-rejected field accepted with @HotswapInit + negative controls ----
+	// ---- T1: Branching T3-rejected field accepted with @RemoldInit + negative controls ----
 	@Test
-	void t1BranchingInitializerAcceptedWithHotswapInitAndRejectedWithoutIt() throws Exception {
+	void t1BranchingInitializerAcceptedWithRemoldInitAndRejectedWithoutIt() throws Exception {
 		String cn = "test.hsi.T1Host";
 		byte[] v1 = compile(cn, """
 			package test.hsi;
@@ -65,16 +65,16 @@ class HotswapInitTest {
 			""");
 		byte[] v2WithAnn = compile(cn, """
 			package test.hsi;
-			import remold.annotation.HotswapInit;
+			import remold.annotation.RemoldInit;
 			public class T1Host {
 				public int seed = 5;
-				@HotswapInit
+				@RemoldInit
 				public String tag = System.nanoTime() > 0 ? "live" : "other";
-				private static String hotswapInit$tag() { return "from-producer"; }
+				private static String remoldInit_tag() { return "from-producer"; }
 			}
 			""");
 
-		// Control: without @HotswapInit, tag MUST be rejected and remain null.
+		// Control: without @RemoldInit, tag MUST be rejected and remain null.
 		Class<?> clsNo = load(cn, v2NoAnn);
 		Object instNo = clsNo.getDeclaredConstructor().newInstance();
 		setField(clsNo, instNo, "tag", null);
@@ -83,7 +83,7 @@ class HotswapInitTest {
 		assertEquals(FieldStatus.REJECTED, repNo.instanceFields().get("tag").status());
 		assertNull(getField(clsNo, instNo, "tag"));
 
-		// With @HotswapInit: accepted, producerFields contains "tag", instance patched to "from-producer".
+		// With @RemoldInit: accepted, producerFields contains "tag", instance patched to "from-producer".
 		Class<?> clsYes = load(cn, v2WithAnn);
 		Object instYes = clsYes.getDeclaredConstructor().newInstance();
 		setField(clsYes, instYes, "tag", null);
@@ -102,12 +102,12 @@ class HotswapInitTest {
 		byte[] v1o = compile(cn2, "package test.hsi; public class T1Other {}");
 		byte[] v2o = compile(cn2, """
 			package test.hsi;
-			import remold.annotation.HotswapInit;
+			import remold.annotation.RemoldInit;
 			public class T1Other {
 				public String target = System.nanoTime() > 0 ? "a" : "b";
-				@HotswapInit
+				@RemoldInit
 				public String other = System.nanoTime() > 0 ? "c" : "d";
-				private static String hotswapInit$other() { return "other-ok"; }
+				private static String remoldInit_other() { return "other-ok"; }
 			}
 			""");
 		Class<?> clsO = load(cn2, v2o);
@@ -128,12 +128,12 @@ class HotswapInitTest {
 		byte[] v1 = compile(cn, "package test.hsi; public class T2Host { public static int calls = 0; }");
 		byte[] v2 = compile(cn, """
 			package test.hsi;
-			import remold.annotation.HotswapInit;
+			import remold.annotation.RemoldInit;
 			public class T2Host {
 				public static int calls = 0;
-				@HotswapInit
+				@RemoldInit
 				public String cfg = System.nanoTime() > 0 ? "ctor" : "alt";
-				private static String hotswapInit$cfg() {
+				private static String remoldInit_cfg() {
 					calls++;
 					return new String("shared-cfg-" + calls);
 				}
@@ -170,14 +170,14 @@ class HotswapInitTest {
 			""");
 		byte[] v2 = compile(cn, """
 			package test.hsi;
-			import remold.annotation.HotswapInit;
+			import remold.annotation.RemoldInit;
 			public class T3Host {
 				public static int calls = 0;
 				public int base;
-				@HotswapInit
+				@RemoldInit
 				public String label = System.nanoTime() > 0 ? "x" : "y";
 				public T3Host(int base) { this.base = base; }
-				private static String hotswapInit$label(T3Host self) {
+				private static String remoldInit_label(T3Host self) {
 					calls++;
 					return "val-" + (self.base * 10);
 				}
@@ -203,11 +203,11 @@ class HotswapInitTest {
 		byte[] v1 = compile(cn, "package test.hsi; public class T4Host {}");
 		byte[] v2 = compile(cn, """
 			package test.hsi;
-			import remold.annotation.HotswapInit;
+			import remold.annotation.RemoldInit;
 			public class T4Host {
-				@HotswapInit
+				@RemoldInit
 				public static String S = System.nanoTime() > 0 ? "ctor" : "alt";
-				private static String hotswapInit$S() { return "static-prod"; }
+				private static String remoldInit_S() { return "static-prod"; }
 			}
 			""");
 		Class<?> cls = load(cn, v2);
@@ -225,20 +225,20 @@ class HotswapInitTest {
 		byte[] v1 = compile(cn, "package test.hsi; public class T5Cycle { public int existing = 9; }");
 		byte[] v2 = compile(cn, """
 			package test.hsi;
-			import remold.annotation.HotswapInit;
+			import remold.annotation.RemoldInit;
 			public class T5Cycle {
 				public int existing = 9;
 				public int peerNew = 42;
-				@HotswapInit
+				@RemoldInit
 				public int badDirect = System.nanoTime() > 0 ? 1 : 2;
-				@HotswapInit
+				@RemoldInit
 				public int badIndirect = System.nanoTime() > 0 ? 1 : 2;
-				@HotswapInit
+				@RemoldInit
 				public int okReadsExisting = System.nanoTime() > 0 ? 1 : 2;
-				private static int hotswapInit$badDirect(T5Cycle s) { return s.peerNew + 1; }
-				private static int hotswapInit$badIndirect(T5Cycle s) { return helper(s); }
+				private static int remoldInit_badDirect(T5Cycle s) { return s.peerNew + 1; }
+				private static int remoldInit_badIndirect(T5Cycle s) { return helper(s); }
 				private static int helper(T5Cycle s) { return s.peerNew + 2; }
-				private static int hotswapInit$okReadsExisting(T5Cycle s) { return s.existing + 100; }
+				private static int remoldInit_okReadsExisting(T5Cycle s) { return s.existing + 100; }
 			}
 			""");
 		Class<?> cls = load(cn, v2);
@@ -269,17 +269,17 @@ class HotswapInitTest {
 		byte[] v1 = compile(cn, "package test.hsi; public class T6Sig {}");
 		byte[] v2 = compile(cn, """
 			package test.hsi;
-			import remold.annotation.HotswapInit;
+			import remold.annotation.RemoldInit;
 			public class T6Sig {
-				@HotswapInit
+				@RemoldInit
 				public int narrow = System.nanoTime() > 0 ? 1 : 2;
-				@HotswapInit
+				@RemoldInit
 				public int boxed = System.nanoTime() > 0 ? 1 : 2;
-				@HotswapInit
+				@RemoldInit
 				public CharSequence sub = System.nanoTime() > 0 ? "a" : "b";
-				private static long hotswapInit$narrow() { return 10L; }
-				private static Integer hotswapInit$boxed() { return 10; }
-				private static String hotswapInit$sub() { return "subtype-ok"; }
+				private static long remoldInit_narrow() { return 10L; }
+				private static Integer remoldInit_boxed() { return 10; }
+				private static String remoldInit_sub() { return "subtype-ok"; }
 			}
 			""");
 		Class<?> cls = load(cn, v2);
@@ -306,23 +306,23 @@ class HotswapInitTest {
 		byte[] v1 = compile(cn, "package test.hsi; public class T7Repeat { public static int calls = 0; }");
 		byte[] v2 = compile(cn, """
 			package test.hsi;
-			import remold.annotation.HotswapInit;
+			import remold.annotation.RemoldInit;
 			public class T7Repeat {
 				public static int calls = 0;
-				@HotswapInit
+				@RemoldInit
 				public String tag = System.nanoTime() > 0 ? "a" : "b";
-				private static String hotswapInit$tag() { calls++; return "v2"; }
+				private static String remoldInit_tag() { calls++; return "v2"; }
 				public int m() { return 1; }
 			}
 			""");
 		byte[] v3 = compile(cn, """
 			package test.hsi;
-			import remold.annotation.HotswapInit;
+			import remold.annotation.RemoldInit;
 			public class T7Repeat {
 				public static int calls = 0;
-				@HotswapInit
+				@RemoldInit
 				public String tag = System.nanoTime() > 0 ? "a" : "b";
-				private static String hotswapInit$tag() { calls++; return "v3"; }
+				private static String remoldInit_tag() { calls++; return "v3"; }
 				public int m() { return 2; }
 			}
 			""");
@@ -343,7 +343,7 @@ class HotswapInitTest {
 		assertEquals(2, cls.getField("calls").getInt(null));
 	}
 
-	// ---- T8: Scope — adding @HotswapInit to an EXISTING field does NOT pull it into candidates ----
+	// ---- T8: Scope — adding @RemoldInit to an EXISTING field does NOT pull it into candidates ----
 	@Test
 	void t8ExistingFieldNotPulledIntoCandidateSet() throws Exception {
 		String cn = "test.hsi.T8Scope";
@@ -356,12 +356,12 @@ class HotswapInitTest {
 			""");
 		byte[] v2 = compile(cn, """
 			package test.hsi;
-			import remold.annotation.HotswapInit;
+			import remold.annotation.RemoldInit;
 			public class T8Scope {
 				public static int calls = 0;
-				@HotswapInit
+				@RemoldInit
 				public String existing = "init";
-				private static String hotswapInit$existing() { calls++; return "changed"; }
+				private static String remoldInit_existing() { calls++; return "changed"; }
 			}
 			""");
 		Class<?> cls = load(cn, v2);
@@ -374,19 +374,19 @@ class HotswapInitTest {
 		assertNull(getField(cls, inst, "existing"));
 	}
 
-	// ---- T9: T0 zero-equivalent field NOT resurrected by @HotswapInit ----
+	// ---- T9: T0 zero-equivalent field NOT resurrected by @RemoldInit ----
 	@Test
 	void t9ZeroEquivalentFieldNotResurrected() throws Exception {
 		String cn = "test.hsi.T9Zero";
 		byte[] v1 = compile(cn, "package test.hsi; public class T9Zero {}");
 		byte[] v2 = compile(cn, """
 			package test.hsi;
-			import remold.annotation.HotswapInit;
+			import remold.annotation.RemoldInit;
 			public class T9Zero {
 				public static int calls = 0;
-				@HotswapInit
+				@RemoldInit
 				public int z = 0;
-				private static int hotswapInit$z() { calls++; return 99; }
+				private static int remoldInit_z() { calls++; return 99; }
 			}
 			""");
 		Class<?> cls = load(cn, v2);
@@ -398,7 +398,7 @@ class HotswapInitTest {
 		assertEquals(0, cls.getField("z").getInt(inst));
 	}
 
-	// ---- T10: @HotswapInit + @RemoldReinit(OVERWRITE) forces overwrite of existing non-default value ----
+	// ---- T10: @RemoldInit + @RemoldReinit(OVERWRITE) forces overwrite of existing non-default value ----
 	@Test
 	void t10CombinedWithRemoldReinitOverwrite() throws Exception {
 		String cn = "test.hsi.T10Combo";
@@ -410,13 +410,13 @@ class HotswapInitTest {
 			""");
 		byte[] v2 = compile(cn, """
 			package test.hsi;
-			import remold.annotation.HotswapInit;
+			import remold.annotation.RemoldInit;
 			import remold.annotation.RemoldReinit;
 			public class T10Combo {
-				@HotswapInit
+				@RemoldInit
 				@RemoldReinit(mode = RemoldReinit.Mode.OVERWRITE)
 				public int x = 0;
-				private static int hotswapInit$x() { return 777; }
+				private static int remoldInit_x() { return 777; }
 			}
 			""");
 		Class<?> cls = load(cn, v2);
@@ -436,13 +436,13 @@ class HotswapInitTest {
 		byte[] v1_11 = compile(cn11, "package test.hsi; public class T11Partial { public int idx; public T11Partial(int i){idx=i;} }");
 		byte[] v2_11 = compile(cn11, """
 			package test.hsi;
-			import remold.annotation.HotswapInit;
+			import remold.annotation.RemoldInit;
 			public class T11Partial {
 				public int idx;
-				@HotswapInit
+				@RemoldInit
 				public int val = System.nanoTime() > 0 ? 1 : 2;
 				public T11Partial(int i) { this.idx = i; }
-				private static int hotswapInit$val(T11Partial s) {
+				private static int remoldInit_val(T11Partial s) {
 					if (s.idx < 3) throw new IllegalStateException("boom-" + s.idx);
 					return s.idx * 100;
 				}
@@ -467,13 +467,13 @@ class HotswapInitTest {
 		byte[] v1_12 = compile(cn12, "package test.hsi; public class T12Exhaust { public static int attempts = 0; }");
 		byte[] v2_12 = compile(cn12, """
 			package test.hsi;
-			import remold.annotation.HotswapInit;
+			import remold.annotation.RemoldInit;
 			public class T12Exhaust {
 				public static int attempts = 0;
-				@HotswapInit
+				@RemoldInit
 				public int bad = System.nanoTime() > 0 ? 1 : 2;
 				public int good = 55;
-				private static int hotswapInit$bad(T12Exhaust s) {
+				private static int remoldInit_bad(T12Exhaust s) {
 					attempts++;
 					throw new RuntimeException("always-fail");
 				}
@@ -507,11 +507,11 @@ class HotswapInitTest {
 		byte[] v1 = compile(cn, "package test.hsi; public class T14Missing {}");
 		byte[] v2 = compile(cn, """
 			package test.hsi;
-			import remold.annotation.HotswapInit;
+			import remold.annotation.RemoldInit;
 			public class T14Missing {
-				@HotswapInit
+				@RemoldInit
 				public int renamed = 42;
-				private static int hotswapInit$oldName() { return 99; }
+				private static int remoldInit_oldName() { return 99; }
 			}
 			""");
 		Class<?> cls = load(cn, v2);
@@ -521,7 +521,7 @@ class HotswapInitTest {
 		PatchReport rep = runTransform(cls, v1, v2);
 		FieldDecision d = rep.instanceFields().get("renamed");
 		assertEquals(FieldStatus.REJECTED, d.status());
-		assertTrue(d.reason().contains("hotswapInit$renamed"), d.reason());
+		assertTrue(d.reason().contains("remoldInit_renamed"), d.reason());
 		assertEquals(0, cls.getField("renamed").getInt(inst), "Must NOT fall back to slicing 42 when producer is missing");
 	}
 
@@ -532,13 +532,13 @@ class HotswapInitTest {
 		byte[] v1 = compile(cn, "package test.hsi; public class T15EvalFail { public static int calls = 0; }");
 		byte[] v2 = compile(cn, """
 			package test.hsi;
-			import remold.annotation.HotswapInit;
+			import remold.annotation.RemoldInit;
 			public class T15EvalFail {
 				public static int calls = 0;
-				@HotswapInit
+				@RemoldInit
 				public String bad = System.nanoTime() > 0 ? "a" : "b";
 				public int ok = 88;
-				private static String hotswapInit$bad() {
+				private static String remoldInit_bad() {
 					calls++;
 					throw new IllegalStateException("config-missing");
 				}
@@ -595,7 +595,7 @@ class HotswapInitTest {
 	}
 
 	private static Class<?> load(String cn, byte[] bytes) throws Exception {
-		ClassLoader cl = new ClassLoader(HotswapInitTest.class.getClassLoader()) {
+		ClassLoader cl = new ClassLoader(RemoldInitTest.class.getClassLoader()) {
 			@Override
 			protected Class<?> findClass(String name) throws ClassNotFoundException {
 				if (cn.equals(name)) return defineClass(name, bytes, 0, bytes.length);

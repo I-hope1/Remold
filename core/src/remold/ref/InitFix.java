@@ -61,7 +61,7 @@ import static remold.RemoldAgent.log;
  *   <li><b>T1 编译期常量</b>（{@code docs/initfix/01-safety-gate.md} §1）：静态 {@code ConstantValue} 走专用通道。</li>
  *   <li><b>T2 纯计算切片</b>（{@code docs/initfix/01-safety-gate.md} §1）：经 {@link InitFixSliceExtractor.AliasInterpreter} 逆向数据流切片，并通过效应安全门。</li>
  *   <li><b>T3 复杂或不安全</b>（{@code docs/initfix/01-safety-gate.md} §1）：含分支、环境依赖、可变源字段，拒绝生成代码并输出诊断。</li>
- *   <li><b>T4 显式逃生口 {@code @HotswapInit}（目标设计，未落地）</b>（{@code docs/initfix/09-hotswapinit-design.md} 与
+ *   <li><b>T4 显式逃生口 {@code @RemoldInit}（目标设计，未落地）</b>（{@code docs/initfix/09-hotswapinit-design.md} 与
  *       {@code docs/initfix/01-safety-gate.md} §1）：规划中由伴生类直接调用该静态方法、免效应检查；
  *       当前没有该注解与转发实现，可用逃生口只有字段级 {@link remold.annotation.RemoldReinit}。</li>
  * </ul>
@@ -125,7 +125,7 @@ import static remold.RemoldAgent.log;
  *   <li><b>复杂控制流与不可切片表达式</b>：
  *       含分支（if/switch）、循环、try-catch、局部变量依赖、Kotlin {@code ?.} / {@code ?:} / {@code let} / {@code apply} 等展开形态会被安全门坚决拒绝，记入待补台账。
  *       目标逃生口设计详见 {@code docs/initfix/09-hotswapinit-design.md} 与 {@code docs/initfix/01-safety-gate.md}
- *       §1「T4 显式逃生口 @HotswapInit」（设计未落地；当前可用逃生口是 {@code @RemoldReinit}）。</li>
+ *       §1「T4 显式逃生口 @RemoldInit」（设计未落地；当前可用逃生口是 {@code @RemoldReinit}）。</li>
  * </ul>
  */
 public class InitFix {
@@ -1132,7 +1132,7 @@ public class InitFix {
 			 : Collections.unmodifiableMap(new LinkedHashMap<>(producerEvalMethods));
 		}
 
-		/** 兼容不带 @HotswapInit 生产者信息的构造。 */
+		/** 兼容不带 @RemoldInit 生产者信息的构造。 */
 		public PatchPlan(List<FieldPatchTask> instanceTasks, List<FieldPatchTask> staticTasks,
 		                 Map<String, String> reinitFields,
 		                 Map<String, ApplyInitializerReplay.ReplayField> applyFields,
@@ -1428,7 +1428,7 @@ public class InitFix {
 			 : Collections.unmodifiableMap(new LinkedHashMap<>(runtimeSkippedFields));
 		}
 
-		/** 兼容不带 @HotswapInit 生产者诊断的构造。 */
+		/** 兼容不带 @RemoldInit 生产者诊断的构造。 */
 		public PatchReport(Map<String, FieldDecision> instanceFields,
 		                   Map<String, FieldDecision> staticFields,
 		                   boolean patchGenerated,
@@ -2110,11 +2110,11 @@ public class InitFix {
 			fieldNodes.put(fn.name, fn);
 		}
 
-		Set<String> hotswapInitAnnotated = HotswapInitProducers.annotatedFields(classNode);
+		Set<String> remoldInitAnnotated = RemoldInitProducers.annotatedFields(classNode);
 		Set<String> instanceFields = new LinkedHashSet<>();
 		Set<String> staticFields = new LinkedHashSet<>();
 		for (String f : targetFields) {
-			if (hotswapInitAnnotated.contains(f)) continue;
+			if (remoldInitAnnotated.contains(f)) continue;
 			FieldNode fn = fieldNodes.get(f);
 			if (fn != null && (fn.access & Opcodes.ACC_STATIC) != 0) {
 				staticFields.add(f);
@@ -3301,20 +3301,20 @@ public class InitFix {
 		}
 
 		//endregion
-		//region 阶段 0.55：@HotswapInit（T4 显式逃生口，docs/initfix/09-hotswapinit-design.md）
+		//region 阶段 0.55：@RemoldInit（T4 显式逃生口，docs/initfix/09-hotswapinit-design.md）
 		// 只替换候选集内非 T0 字段的值来源：不扩展作用域、不复活 T0、不回退到切片。
-		Map<String, HotswapInitProducers.Producer> acceptedProducers = Map.of();
-		Set<String> hotswapInitFields = HotswapInitProducers.annotatedFields(newClass);
-		if (!hotswapInitFields.isEmpty()) {
+		Map<String, RemoldInitProducers.Producer> acceptedProducers = Map.of();
+		Set<String> remoldInitFields = RemoldInitProducers.annotatedFields(newClass);
+		if (!remoldInitFields.isEmpty()) {
 			Set<String> producerCandidates = new LinkedHashSet<>();
 			for (String f : targetInstanceFields) {
-				if (hotswapInitFields.contains(f) && !zeroInstanceFields.contains(f)
+				if (remoldInitFields.contains(f) && !zeroInstanceFields.contains(f)
 				    && !valueInstanceFields.contains(f) && !replayFields.containsKey(f)) {
 					producerCandidates.add(f);
 				}
 			}
 			for (String f : targetStaticFields) {
-				if (hotswapInitFields.contains(f) && !zeroStaticFields.contains(f)
+				if (remoldInitFields.contains(f) && !zeroStaticFields.contains(f)
 				    && !valueStaticFields.contains(f)) {
 					producerCandidates.add(f);
 				}
@@ -3325,10 +3325,10 @@ public class InitFix {
 				allRoundTargets.addAll(addedStaticFields);
 				allRoundTargets.addAll(reinitFields.keySet());
 				allRoundTargets.addAll(pendingLedger.keySet());
-				HotswapInitProducers.ScanResult scan = HotswapInitProducers.resolve(
+				RemoldInitProducers.ScanResult scan = RemoldInitProducers.resolve(
 				 newClass, className, oracle, producerCandidates, allRoundTargets, fieldNodes);
 				acceptedProducers = scan.accepted();
-				for (HotswapInitProducers.Producer p : acceptedProducers.values()) {
+				for (RemoldInitProducers.Producer p : acceptedProducers.values()) {
 					String f = p.fieldName();
 					selfAssignedFields.remove(f);
 					FieldExtract placeholder = new FieldExtract(List.of(), Map.of(), false, true, Set.of());
@@ -3339,7 +3339,7 @@ public class InitFix {
 						instanceReasons.remove(f);
 						instanceExtracts.put(f, List.of(placeholder));
 						if (!p.takesReceiver()) {
-							RemoldAgent.info("[HOTSWAP-INIT] " + Names.external(className) + "." + f
+							RemoldAgent.info("[REMOLD-INIT] " + Names.external(className) + "." + f
 							                 + " uses receiver-less producer " + p.methodName()
 							                 + "() (evaluated once per hotswap)");
 						}
@@ -3361,7 +3361,7 @@ public class InitFix {
 				}
 			}
 		}
-		final Map<String, HotswapInitProducers.Producer> producerMap = acceptedProducers;
+		final Map<String, RemoldInitProducers.Producer> producerMap = acceptedProducers;
 
 		//endregion
 		//region 阶段 0.6：@RemoldReinit 触发判定（docs/initfix/03-runtime-driver.md §4）
@@ -3722,7 +3722,7 @@ public class InitFix {
 	 Map<String, Set<InitFixBatchGraph.FieldKey>> crossDependencies,
 	 Map<String, GenerationalReplay> generational, Map<String, String> shadowAncestors,
 	 ValueReplayRound valueReplay, SameClassMethods same,
-	 Map<String, HotswapInitProducers.Producer> acceptedProducers) {
+	 Map<String, RemoldInitProducers.Producer> acceptedProducers) {
 		//region 阶段 2.5：拓扑排序
 		// 到这里成环已被排除（阶段 2 的固定点），排序必定成功。
 		List<String> orderedInstance = acceptedInstance.isEmpty()
@@ -3790,7 +3790,7 @@ public class InitFix {
 		}
 
 		for (String fieldName : orderedInstance) {
-			HotswapInitProducers.Producer producer = acceptedProducers.get(fieldName);
+			RemoldInitProducers.Producer producer = acceptedProducers.get(fieldName);
 			String method = InitFixPatchEmitter.uniqueMethodName(INSTANCE_PATCH_PREFIX, fieldName, usedMethodNames);
 			List<AbstractInsnNode> body;
 			boolean replayTask = acceptedReplay.contains(fieldName);
@@ -3805,18 +3805,18 @@ public class InitFix {
 				String slotName = null;
 				if (!producer.takesReceiver()) {
 					slotName = InitFixPatchEmitter.uniqueMethodName(
-					 HotswapInitProducers.SLOT_PREFIX, fieldName, usedMethodNames);
+					 RemoldInitProducers.SLOT_PREFIX, fieldName, usedMethodNames);
 					String evalName = InitFixPatchEmitter.uniqueMethodName(
-					 HotswapInitProducers.EVAL_PREFIX, fieldName, usedMethodNames);
+					 RemoldInitProducers.EVAL_PREFIX, fieldName, usedMethodNames);
 					patch.fields.add(new FieldNode(
 					 Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
 					 slotName, producer.fieldDesc(), null, null));
-					List<AbstractInsnNode> evalBody = HotswapInitProducers.synthesizeEvalBody(
+					List<AbstractInsnNode> evalBody = RemoldInitProducers.synthesizeEvalBody(
 					 className, patch.name, hostIsInterface, producer, slotName);
 					patch.methods.add(InitFixPatchEmitter.straightLineMethod(evalName, "()", evalBody));
 					producerEvalMethods.put(fieldName, evalName);
 				}
-				List<AbstractInsnNode> chosenBody = HotswapInitProducers.synthesizeFieldBody(
+				List<AbstractInsnNode> chosenBody = RemoldInitProducers.synthesizeFieldBody(
 				 className, patch.name, hostIsInterface, producer, slotName);
 				body = InitFixPatchEmitter.rewriteFieldSlice(
 				 hostInternal, className, chosenBody, Map.of(),
@@ -3888,14 +3888,14 @@ public class InitFix {
 		}
 
 		for (String fieldName : orderedStatic) {
-			HotswapInitProducers.Producer producer = acceptedProducers.get(fieldName);
+			RemoldInitProducers.Producer producer = acceptedProducers.get(fieldName);
 			String method = InitFixPatchEmitter.uniqueMethodName(STATIC_PATCH_PREFIX, fieldName, usedMethodNames);
 			List<AbstractInsnNode> body;
 			Set<String> staticDeps;
 			Set<InitFixBatchGraph.FieldKey> batchDeps;
 			if (producer != null) {
 				emittedProducers.add(fieldName);
-				List<AbstractInsnNode> chosenBody = HotswapInitProducers.synthesizeFieldBody(
+				List<AbstractInsnNode> chosenBody = RemoldInitProducers.synthesizeFieldBody(
 				 className, patch.name, hostIsInterface, producer, null);
 				body = InitFixPatchEmitter.rewriteFieldSlice(
 				 hostInternal, className, chosenBody, Map.of(),
@@ -4344,7 +4344,7 @@ public class InitFix {
 		 base.recoveredFields(), fields, base.producerFields(), base.runtimeSkippedFields()));
 	}
 
-	/** Records runtime failure/skip reasons for {@code @HotswapInit} producer fields without touching {@code FieldLedger}. */
+	/** Records runtime failure/skip reasons for {@code @RemoldInit} producer fields without touching {@code FieldLedger}. */
 	static void recordProducerRuntimeOutcome(
 	 Class<?> host, Set<String> producerFields, Set<String> failedFields,
 	 Set<String> skippedFields, Map<String, String> failureReasons) {

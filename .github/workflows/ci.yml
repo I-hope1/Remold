@@ -226,6 +226,32 @@ jobs:
             -Dorg.gradle.java.installations.auto-detect=false \
             -Dorg.gradle.java.installations.auto-download=false
 
+      - name: Run Custom Migration probes (JBR 21/25)
+        if: matrix.jbr == '21' || matrix.jbr == '25'
+        run: |
+          export JAVA_HOME="$JAVA_HOME_25_X64"
+          ./gradlew :tests:productionMigrationIntegrationProbe :tests:batchWatcherMigrationProbe \
+            :tests:adversarialHardeningProbe :tests:migrationMdoStressProbe \
+            -Pp05.jbr="${{ steps.jbr.outputs.path }}" \
+            -Dorg.gradle.jvmargs="-Xmx2g --enable-native-access=ALL-UNNAMED" \
+            -Dorg.gradle.java.installations.fromEnv=JAVA_HOME_8_X64,JAVA_HOME_11_X64,JAVA_HOME_17_X64,JAVA_HOME_21_X64,JAVA_HOME_25_X64 \
+            -Dorg.gradle.java.installations.auto-detect=false \
+            -Dorg.gradle.java.installations.auto-download=false \
+            --console=plain
+
+      - name: Run Custom Migration compact-headers guard (JBR 25)
+        if: matrix.jbr == '25'
+        run: |
+          export JAVA_HOME="$JAVA_HOME_25_X64"
+          ./gradlew :tests:productionMigrationIntegrationProbe \
+            -Pp05.jbr="${{ steps.jbr.outputs.path }}" \
+            -Pprod.compactHeaders=true \
+            -Dorg.gradle.jvmargs="-Xmx2g --enable-native-access=ALL-UNNAMED" \
+            -Dorg.gradle.java.installations.fromEnv=JAVA_HOME_8_X64,JAVA_HOME_11_X64,JAVA_HOME_17_X64,JAVA_HOME_21_X64,JAVA_HOME_25_X64 \
+            -Dorg.gradle.java.installations.auto-detect=false \
+            -Dorg.gradle.java.installations.auto-download=false \
+            --console=plain
+
   build-native:
     name: Build Native Libraries (Linux, Android, macOS & Windows)
     runs-on: ubuntu-24.04

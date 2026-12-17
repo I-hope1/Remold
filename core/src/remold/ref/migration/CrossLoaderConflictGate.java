@@ -1,5 +1,7 @@
 package remold.ref.migration;
 
+import remold.offset.LayoutPredictor;
+
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -113,6 +115,9 @@ public final class CrossLoaderConflictGate {
 
 		for (Class<?> c : allLoadedClasses) {
 			if (c == null || c.isArray() || c.isPrimitive()) continue;
+			// Skip Remold's own throwaway offset-prediction loader (never initialized, never redefined,
+			// zero live instances; ignored consistently by ClassCopySelector and LoadedClassIndex).
+			if (LayoutPredictor.isEphemeralLoader(c.getClassLoader())) continue;
 			byName.computeIfAbsent(c.getName(), k -> new ArrayList<>(2)).add(c);
 			if (c != targetClass && !c.isInterface() && targetClass.isAssignableFrom(c)) {
 				affectedClosure.add(c);

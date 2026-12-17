@@ -5,6 +5,7 @@ import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
+import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
@@ -14,6 +15,8 @@ import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
+import remold.annotation.RemoldMigration;
+import remold.annotation.RemoldMigrationPrepare;
 import remold.ref.StageASkeleton;
 
 import java.nio.charset.StandardCharsets;
@@ -47,6 +50,8 @@ public final class StageAMigrationSkeleton {
 
 	private static final char[] HEX = "0123456789abcdef".toCharArray();
 	private static final AtomicInteger ROUND_GEN_SEQ = new AtomicInteger(0);
+	private static final String MIGRATION_ANN_DESC = Type.getDescriptor(RemoldMigration.class);
+	private static final String PREPARE_ANN_DESC = Type.getDescriptor(RemoldMigrationPrepare.class);
 
 	private StageAMigrationSkeleton() { }
 
@@ -133,6 +138,11 @@ public final class StageAMigrationSkeleton {
 		ClassNode cn = new ClassNode();
 		new ClassReader(baseStageA).accept(cn, 0);
 
+		// Retain NEW method bodies (and annotations) for @RemoldMigration / @RemoldMigrationPrepare
+		// entry points when a developer reuses the same method name across consecutive hot-swap rounds.
+		// Without this, StageASkeleton.buildWithLiveConstructors preserves the previous round's body.
+		adoptNewMigrationEntryMethods(cn, newBytes);
+
 		String markerName = markerFieldName(cn.name);
 		boolean hasMarker = false;
 		if (cn.fields != null) {
@@ -201,5 +211,45 @@ public final class StageAMigrationSkeleton {
 		patch.add(new LdcInsnNode(roundGenId));
 		patch.add(new FieldInsnNode(Opcodes.PUTFIELD, ownerInternal, markerName, "I"));
 		mn.instructions.insert(superCall, patch);
+	}
+
+	private static void adoptNewMigrationEntryMethods(ClassNode stageANode, byte[] newBytes) {
+		ClassNode newNode = new ClassNode();
+		new ClassReader(newBytes).accept(newNode, 0);
+		if (newNode.methods == null || newNode.methods.isEmpty() || stageANode.methods == null) {
+			return;
+		}
+		Map<String, MethodNode> freshEntries = new HashMap<>();
+		for (MethodNode mn : newNode.methods) {
+			if (isMigrationEntryMethod(mn)) {
+				freshEntries.put(mn.name + mn.desc, mn);
+			}
+		}
+		if (freshEntries.isEmpty()) return;
+		for (int i = 0; i < stageANode.methods.size(); i++) {
+			MethodNode existing = stageANode.methods.get(i);
+			MethodNode fresh = freshEntries.get(existing.name + existing.desc);
+			if (fresh != null) {
+				stageANode.methods.set(i, fresh);
+			}
+		}
+	}
+
+	private static boolean isMigrationEntryMethod(MethodNode mn) {
+		if (mn.visibleAnnotations != null) {
+			for (AnnotationNode ann : mn.visibleAnnotations) {
+				if (MIGRATION_ANN_DESC.equals(ann.desc) || PREPARE_ANN_DESC.equals(ann.desc)) {
+					return true;
+				}
+			}
+		}
+		if (mn.invisibleAnnotations != null) {
+			for (AnnotationNode ann : mn.invisibleAnnotations) {
+				if (MIGRATION_ANN_DESC.equals(ann.desc) || PREPARE_ANN_DESC.equals(ann.desc)) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 }

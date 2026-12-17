@@ -7,6 +7,7 @@ import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
+import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import remold.migration.MigrationHandle;
 import remold.migration.MigrationKey;
@@ -15,6 +16,7 @@ import remold.migration.MigrationReport.FailureSeverity;
 import remold.migration.MigrationReport.Status;
 import remold.migration.MigrationResult;
 import remold.migration.RemoldMigrations;
+import remold.offset.LayoutPredictor;
 import remold.ref.migration.CrossLoaderConflictGate;
 import remold.ref.migration.HotSwapCircuitBreaker;
 import remold.ref.migration.MigrationBinder;
@@ -394,6 +396,99 @@ class CustomMigrationContractTest {
 		);
 		assertEquals(MigrationBinder.OutcomeKind.INVALID_BINDING, res.kind());
 		assertTrue(res.reason().contains("PH-X03"), "Must reject shadowed superclass field: " + res.reason());
+	}
+
+	@Test
+	void crossLoaderGateIgnoresLayoutPredictorEphemeralLoaderButRejectsRealPeer() throws Exception {
+		byte[] bytes = compile("test.eph.Sample", """
+			package test.eph;
+			public class Sample { public int x; }
+			""");
+		ClassLoader realA = new ClassLoader(getClass().getClassLoader()) {
+			@Override protected Class<?> findClass(String name) throws ClassNotFoundException {
+				if ("test.eph.Sample".equals(name)) return defineClass(name, bytes, 0, bytes.length);
+				throw new ClassNotFoundException(name);
+			}
+		};
+		ClassLoader realB = new ClassLoader(getClass().getClassLoader()) {
+			@Override protected Class<?> findClass(String name) throws ClassNotFoundException {
+				if ("test.eph.Sample".equals(name)) return defineClass(name, bytes, 0, bytes.length);
+				throw new ClassNotFoundException(name);
+			}
+		};
+		LayoutPredictor.EphemeralClassLoader eph = new LayoutPredictor.EphemeralClassLoader(
+			Map.of("test/eph/Sample", bytes), null, realA
+		);
+		Class<?> clsA = Class.forName("test.eph.Sample", false, realA);
+		Class<?> clsEph = Class.forName("test.eph.Sample", false, eph);
+		Class<?> clsB = Class.forName("test.eph.Sample", false, realB);
+
+		assertTrue(LayoutPredictor.isEphemeralLoader(eph), "EphemeralClassLoader must be recognized");
+		assertNull(CrossLoaderConflictGate.findConflict(clsA, new Class<?>[] { clsA, clsEph }),
+			"Throwaway LayoutPredictor.EphemeralClassLoader must not cause a false cross-loader conflict");
+		assertNotNull(CrossLoaderConflictGate.findConflict(clsA, new Class<?>[] { clsA, clsEph, clsB }),
+			"A real second defining ClassLoader must still be rejected");
+	}
+
+	@Test
+	void stageASkeletonAdoptsNewBodyForReusedMigrationEntryMethodName() throws Exception {
+		byte[] v2 = compile("test.reuse.Item", """
+			package test.reuse;
+			import remold.annotation.RemoldMigration;
+			import remold.migration.MigrationContext;
+			import remold.migration.MigrationResult;
+			import remold.migration.OldStateSnapshot;
+			public class Item {
+				public int a;
+				public String label() { return "OLD_LABEL"; }
+				@RemoldMigration(reads = { "z:I" }, writes = { "a:I" })
+				private static MigrationResult migrate(OldStateSnapshot o, MigrationContext c) {
+					return MigrationResult.builder().setInt("a", o.getInt("z")).build();
+				}
+			}
+			""");
+		byte[] v3 = compile("test.reuse.Item", """
+			package test.reuse;
+			import remold.annotation.RemoldMigration;
+			import remold.migration.MigrationContext;
+			import remold.migration.MigrationResult;
+			import remold.migration.OldStateSnapshot;
+			public class Item {
+				public long b;
+				public String label() { return "NEW_LABEL"; }
+				@RemoldMigration(reads = { "a:I" }, writes = { "b:J" })
+				private static MigrationResult migrate(OldStateSnapshot o, MigrationContext c) {
+					return MigrationResult.builder().setLong("b", o.getInt("a") * 2L).build();
+				}
+			}
+			""");
+		byte[] stageA = StageAMigrationSkeleton.build(v2, v3, 7);
+		ClassNode cn = new ClassNode();
+		new ClassReader(stageA).accept(cn, 0);
+
+		MethodNode label = null;
+		MethodNode migrate = null;
+		for (MethodNode mn : cn.methods) {
+			if ("label".equals(mn.name)) label = mn;
+			if ("migrate".equals(mn.name)) migrate = mn;
+		}
+		assertNotNull(label);
+		assertNotNull(migrate);
+		assertTrue(containsStringLdc(label, "OLD_LABEL"), "Normal method must keep OLD body in Stage A");
+		assertFalse(containsStringLdc(label, "NEW_LABEL"), "Normal method must not expose NEW body in Stage A");
+		assertTrue(containsStringLdc(migrate, "b") && containsStringLdc(migrate, "a"),
+			"Reused-name @RemoldMigration method must adopt NEW body in Stage A");
+		assertFalse(containsStringLdc(migrate, "z"),
+			"Reused-name @RemoldMigration method must not retain previous round's body in Stage A");
+	}
+
+	private static boolean containsStringLdc(MethodNode mn, String needle) {
+		for (AbstractInsnNode insn = mn.instructions.getFirst(); insn != null; insn = insn.getNext()) {
+			if (insn instanceof LdcInsnNode && needle.equals(((LdcInsnNode) insn).cst)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static boolean markerPutPrecedesFieldPut(MethodNode mn, String markerName, String fieldName) {

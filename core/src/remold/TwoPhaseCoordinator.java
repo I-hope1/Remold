@@ -291,6 +291,12 @@ final class TwoPhaseCoordinator {
 		}
 		if (!customMigrationAborted.isEmpty()) {
 			for (String abortedName : customMigrationAborted) {
+				// Restore logical pre-Stage-A baseline so Round 2 recovery diffs V1 -> V2 cleanly
+				// instead of diffing Stage A (old U new) -> V2 (matches DynamicRedefineExecutor).
+				byte[] logicalOld = oldEffectiveBytes.get(abortedName);
+				if (logicalOld != null) {
+					recordRuntimeBytecode(abortedName, logicalOld);
+				}
 				skips.add(abortedName, RoundSkips.verdict("CUSTOM-MIGRATION-ABORTED",
 					"Custom Migration Stage B aborted; Stage C withheld", "retry or fix migration"));
 			}

@@ -108,7 +108,7 @@
 | INV-1 自描述指纹与 INV-2 禁止互相递归 | ✅ | [`03-cascading-pipeline.md`](topology/03-cascading-pipeline.md) §4 | `AnonClassHasher` / `AnonClassAligner` | `AnonClassReproJUnitTest.s25_designInvariants`；常量池扫描与内容变异架构守卫，防止雪崩污染与循环调用 |
 | 宿主级原子拒绝机制 | ✅ | [`04-tiers-and-rejection.md`](topology/04-tiers-and-rejection.md) §4 | `AlignmentRejectedException` / `RemoldAgent.rejectHostGroup` | strict 歧义、超限、超时或关闭时，宿主与派生类整组移出本轮并输出 `[HOTSWAP-REJECT]` |
 | 性能安全硬闸门 | ✅ | [`06-runtime-and-perf.md`](topology/06-runtime-and-perf.md) §3 | `AnonClassAligner.MAX_ANON_PER_HOST` (128), `ALIGN_TIMEOUT_MS` (2000) | 数量超限或超时直接触发宿主组原子拒绝 |
-| 嵌套深度硬上限 | 🔶 | [`04-tiers-and-rejection.md`](topology/04-tiers-and-rejection.md) §4.1 | `RemoldAgent.ANON_STRICT` / `AnonClassAligner` 的 `maxLevel > 4` 判定 | strict 模式下 `maxLevel > 4` 抛 `AlignmentRejectedException` 拒绝宿主组；常规模式下仅告警；缺的是该熔断的负向夹具（见 §4.2「嵌套深度 strict 熔断缺少夹具」）。`AnonClassHasher.MAX_DEPTH` 是从不生效的历史常量，不在此列（见 §4.2 末注） |
+| 嵌套深度硬上限 | ✅ | [`04-tiers-and-rejection.md`](topology/04-tiers-and-rejection.md) §4.1 | `RemoldAgent.ANON_STRICT` / `AnonClassAligner` 的 `maxLevel > 4` 判定 | strict 模式下 `maxLevel > 4` 抛 `AlignmentRejectedException` 拒绝宿主组；常规模式下仅告警；`AnonNestingDepthStrictGateTest` 3 用例覆盖 depth=5 strict 拒绝、depth=5 非 strict 放行、depth=4 strict 放行。`AnonClassHasher.MAX_DEPTH` 是从不生效的历史常量，不在此列（见 §4.2 末注） |
 | 事务生命周期与乐观预登记 | ✅ | [`06-runtime-and-perf.md`](topology/06-runtime-and-perf.md) §2 | `AlignmentTransaction.preRegister` | 重定义前预先登记 pending 注入项，消除类加载重入读取磁盘错位产物竞态 |
 | 匿名类合成捕获字段布局门 | ✅ | [`07-layout-gate-and-risks.md`](topology/07-layout-gate-and-risks.md) §1 | `LayoutGate.check` / `RemoldAgent.ANON_LAYOUT_GATE` | 阻断捕获字段增/改导致存活实例读取零值；默认模式 `reject` |
 | 具名类与用户显式字段布局门 | ✅ | [`07-layout-gate-and-risks.md`](topology/07-layout-gate-and-risks.md) §1 | `RemoldAgent.applyRedefineLayoutGate` / `LAYOUT_GATE` | 阻断用户字段删除、类型变更、静态性变更；默认模式 `reject`；纯新增放行交给 InitFix。**删除的判据是"批次外读者为空"**（不是"有删除就拒"，也不是"全局无读者"）：批次内的类扫新字节码、批次外的扫当前字节码，命中 `Fieldref` 才拒；无读者时以 `WAIVE_NO_READERS` 放行，扫描未完成时一律拒绝（§13.6、风险 12）。该判据对具名类与匿名类合成字段同样生效（匿名类的读者必在类内、类又必在批次内，天然可证），`LayoutGate.check` 只负责匿名类捕获字段那一段。要让删除真正落地，可先用 `warn`/`off` 观察，或把读者留在批次外（§13.5）；拆批/黑名单等手段同理。实测后果（JBR 21，[`07-p05-probe-results.md`](initfix/07-p05-probe-results.md) §13）：布局不压缩、废弃槽位不复用，批次外读者抛 `NoSuchFieldError`——是"错误被推迟到热更事务之外"，不是"读到脏数据"。**读者宇宙完整性（R42）**：本条判据经 `BatchLayoutCoordinator` 取的第 2 批 `classToPath` 决定根集，根集为空时宇宙只剩批次类（`docs/status.md` 风险 42）；R2 起覆盖不可证即判 `NOT_SCANNED` 并拒绝，故"未扫全"不再被本条当作"无读者"放行 |
@@ -290,50 +290,39 @@
 
 设计规格文档：[`docs/initfix/04-target-design.md`](initfix/04-target-design.md) 与各专题规范
 
-> **优先级定义**：
-> - **P1 (High)**：v0.2.9 必须收口——对应失效形态为"静默错值 / 进程级崩溃 / 环境完全不可用 / 有声拒绝需重启"；
-> - **P2 (Medium)**：v0.3 及之后演进，具备明确设计规格或已可量化的工作量；
-> - **P3 (Low / Long-term)**：长尾兼容与渐进增强，视外部环境或用户诉求按需引入；
-> - **停车 / 关闭**：明确不做或条目作废，统一移入 §4.1.3，不再以 P2/P3 常驻误导维护者。
+> **优先级定义（2026-12-17 重排，当前版本 `0.3.0`，下一目标版本 `v0.4.0`）**：
+> - **P1 (High)**：`v0.4.0` 收口项——对应失效形态为“静默错值 / 进程级崩溃 / 启动竞态 / 账实漂移 / 核心新特性缺真机产物验证”；
+> - **P2 (Medium)**：`v0.4.x / v0.5.0` 正确性与加载器生态深化，具备明确设计规格或可量化工作量；
+> - **P3 (Low / Long-term)**：长尾兼容与观测驱动增强，无真实读数或用户诉求前不占主线槽位；
+> - **停车 / 关闭**：明确不做或条目作废，统一移入 §4.1.3。
 >
-> **排序原则（2026-11-13 重排）**：
+> **排序原则**：
 > 1. 按**失效形态**排，不按架构优雅度：静默错值 > VM 级崩溃 > 环境断代完全不可用 > 有声拒绝需重启 > 性能回落 > 清理；
-> 2. 同档按**触发频率 × 用户群体**：Kotlin / Forge / NeoForge 主线用户优先；无用户证据的只做 spike，不做全量；
+> 2. 同档按**触发频率 × 用户群体**：Kotlin / Fabric / Forge / NeoForge 主线用户优先；无用户证据的只做 spike；
 > 3. **观测先于优化**：缺真实读数（批次规模 N、redefine 后吞吐恢复曲线、降级会话数）的性能与体验改造不得进 P1；
-> 4. **发布合规单独成门禁（G0）**：门户审核、坐标与文档口径不一致属发版阻断，不占功能槽位。
+> 4. **版本号语义**：本周期合入 Custom Migration（PR #168/#169）与 `@RemoldInit`（PR #170）两套公开 API，下一版按 SemVer 定为 **`v0.4.0`**。
 
 | 规划条目 | 优先级 | 版本槽位 | 规范章节 | 前置依赖 | 目标价值与关联问题 |
 |:---|:---:|:---:|:---|:---|:---|
-| **`@RemoldInit` T4 逃生口** | P1 | v0.2.9 ① | [`09-hotswapinit-design.md`](initfix/09-hotswapinit-design.md) §2~§4 | `InitFix.buildPatch` 候选集段；复用现有写协议 | 让 T3 拒绝的初始化式（Kotlin `?.`/`?:`、读配置、跨类依赖）由用户提供值，不再永久停在类型默认值；只换值来源，不换作用域与写协议。验收：三形态红→绿、T3 拒绝路径不放宽、变异检查、Kotlin 真产物夹具同批补 |
-| **入口字节码合法性门禁** | P1 | v0.2.9 ② | §5 风险 13；[`06-runtime-and-perf.md`](topology/06-runtime-and-perf.md) §1 | 无 | 在 `applyRedefinitions` 前校验 magic / class major / 二进制名 / 可解析性：把风险 13 的 VM 级 `EXCEPTION_ACCESS_VIOLATION` 降为可报告拒绝，并顺带闭环"未知 class major 显式拒绝"（原 P3）。必须带负向用例 |
-| **死代码与夹具清理** | P1 | v0.2.9 ② | §4.2 | 无 | 移除 `AnonClassAligner` 的 `tier5Matches` 死字段与 `case 5` 分支；补 `maxLevel > 4 + strict` 负向夹具 |
-| **PatchPlan 基线指纹校验** | P1 | v0.2.9 ③ | [`04-target-design.md`](initfix/04-target-design.md) §2 | 无（`baseClassHash` 在进程内自足） | Target 侧记录当前字节码哈希与分析期基线比对，不匹配即拒绝并重分析，防类漂移热更造成字节码损坏。**不依赖** Analyzer 库化（后者见 §4.1.3） |
-| **风险 16：`sourceBytecodeCache` staged/commit** | P1 | v0.2.9 ③ | [`11-source-bytecode-cache.md`](initfix/11-source-bytecode-cache.md) §9；§5 风险 16 | 与指纹校验同主题，同一批次 | 外部 redefine / retransform 在"写入→回滚"窗口读到未生效字节 → 跳过织入或取旧基线（**语义错判、无声**）；改为按轮次 staged/commit，读方只读已提交版本 |
-| **风险 15：pending 键加 ClassLoader 身份** | P1 | v0.2.9 ③ | [`03-cascading-pipeline.md`](topology/03-cascading-pipeline.md)；§5 风险 15 | 已有 `PendingAlignedMultiLoaderProbe` | 多 loader 串用对齐字节导致布局错配（现状 `[KNOWN-BUG]`）；键改为 `(loader 身份, 类名)` + 消费时校验 + 回归 |
-| **`redefineDynamic` 看门狗 + `plugin-forge.isHostReady()`** | P1 | v0.2.9 ④ | [历史归档 §0.10](releases/historical-rounds-archive.md) 残余 1/2 | 无 | 单类 API 入口卡死没有 `[HOTSWAP-STALL]` 线程栈；Forge 缺就绪门闩（默认 fail-open）。两处都是几十行改动 |
-| **真机验收：KnotServer/客户端 + 模板场景 1–8** | P1 | v0.2.9 ④ | [`acceptance/01-manual-checklist.md`](acceptance/01-manual-checklist.md) | 真实 Fabric 1.21.1 客户端（维护者执行） | `HostReadinessProbe` 的 `getTicks`/`world` 访问器名只有替身证据；人工验收结果列当前为空，是发布门槛 |
-| **NeoForge 生产 installer 启动路径验证** | P1 | v0.2.9 ⑤ | §6 `plugin-forge` 行 | 探针 | dev（ModDevGradle 目录 classpath）已证；生产 installer（`unix_args.txt`、模块层归属）未证，JPMS `--add-opens` 需求必须在生产路径重测 |
-| **观测包：批次 N + 吞吐曲线 + 降级会话数** | P1 | 持续（v0.2.9 起） | [`07-p05-probe-results.md`](initfix/07-p05-probe-results.md) §10–§11 | `HotswapBatchListener` / `applyPatch` 日志 / `[VM-INFO]` | 决定"单遍历按类分发""deopt 回落对策""`remold-launcher` 是否升 P1"；只采集数据，不改产品代码 |
-| **NeoForge 26.x / FML 10 代际适配** | P2 | v0.3（先 spike） | `plugin-forge`；原 §4.1.1 条目已并入本节 | FML 10 源码与 `net.neoforged.fml.startup.*` 入口 | 上游已移除 ModLauncher，现有跨 ClassLoader 桥不适用 = 该代际完全不可用；先量化工作量再决定是否全量（避免无用户证据的长期投入） |
-| **`ForgeMixinHotSwap` 接入内部类热更闭环** | P2 | v0.3 | [历史归档 §0.10](releases/historical-rounds-archive.md) 残余 8；[`mixin/08`](mixin/08-decisions-and-empirical-ledger.md) | 已有 Fabric 侧闭环可参照 | 拉平 Forge 与 Fabric 的 Mixin 匿名/内部类能力（含覆盖层与事务共退） |
-| **跨类批次拓扑排序** | ✅ | 已交付（见 §2 行「跨类批次字段依赖收敛与拓扑执行（PR4-A）」） | [`04-target-design.md`](initfix/04-target-design.md) §5 | 跨类字段依赖图构建器 | 类 X 新增字段被类 Y 初始化式依赖时的跨类事务顺序（含单类内部拓扑）；宿主级环与矛盾交错保守拒绝、独立字段仍可补；运行期 prerequisite 失败只跳精确下游 |
-| **对齐盲区收敛包** | P2 | v0.3 | 风险 2/3/5；[`03-cascading-pipeline.md`](topology/03-cascading-pipeline.md) §2、[`04-tiers-and-rejection.md`](topology/04-tiers-and-rejection.md) §1、[`09-lambda-capture-bridge.md`](lambda/01-capture-bridge.md) §6 | 无 | 同批收敛六处同源盲区：非方法上下文三态标签、同名局部类完整对齐、Tier 1.5 重叠评估（与 Tier 3.5 重复则撤销）、夹具 L 保守代价、`willForward` 转发桩被熔断器先炸、`BODY_MISMATCH` 去重键缺轮次 |
-| **反射与元数据漂移补齐** | P2 | v0.3 | [历史归档 §0.16/§0.17](releases/historical-rounds-archive.md) / 风险 10 | 无 | Gson/Jackson 真实缓存驱逐前后对照、`EvictionScope.WITH_DESCENDANTS` 评估、类级泛型签名漂移告警、`HashSemantics` 子类读父类新增字段扫描、`AnnotationDefault` 移除读 `SourceFile` 成因定位 |
-| **Mixin `schemaHash` 新合成类名方案** | P2 | v0.3（`[假设]` 先验） | [`mixin/08`](mixin/08-decisions-and-empirical-ledger.md) §4 | 无 | 捕获列表变化时用 `defineClass` 新类名 + 宿主 body-only redefine，验证 `newlyNull=0` 后打破"改 Mixin 匿名类捕获必须重启" |
-| **增强重定义四盲区验证与防护** | P2 | v0.3 | [`08-decisions.md`](topology/08-decisions.md) 附录 A | 专用探针套件 | JIT 内联观察、`volatile`/`final` 复杂修饰符、继承跨层遮蔽、JBR 25 复验 |
-| **Kotlin 真实产物夹具** | P2 | v0.3（T4 配套） | [`01-safety-gate.md`](initfix/01-safety-gate.md) §2.1；风险 4 | kotlinc 夹具 | 委托属性、协程状态机、内联高阶函数；当前 Kotlin 结论只经 Java 仿真验证 |
-| **性能：deopt 吞吐回落对策**（批次单遍历全堆已于 §2 交付） | P2 | v0.3（条件：槽位 ⑩） | §4.2 | 吞吐恢复曲线实测 | 批次实例收集与存活预探测已于 §2 交付（`LibTool.getInstancesBatch`/`hasLiveInstancesBatch`）；保留项仅为观察每次 redefine 导致的 C2 失效恢复曲线 |
-| **JBR 运行时自举启动器 (`remold-launcher`)** | P2 | v0.3（由降级会话数定） | 运行环境引导规范 | 增强能力探测 | 自动探测/就绪 JBR 并蹦床重启，砍掉接入门槛；无用户阻塞证据前不占 v0.2.9 槽位 |
-| **8 位完整效应掩码** | P3 | T4 之后 | [`01-safety-gate.md`](initfix/01-safety-gate.md) §2.2 | `AliasInterpreter` | T3 误拒精度；T4 已提供合法逃生口，扩静态分析白名单的边际收益下降 |
-| **子类引用多重集正交维度 + 夹具 L** | P3 | 见对齐盲区收敛包 | [`08-decisions.md#d-anon-1`](topology/08-decisions.md#d-anon-1) | `AnonClassHasher` 哈希解耦 | 解耦子类改动向父类逐级传导的雪崩退化 |
-| **MC 1.21.4+ gametest 探针重跑** | P3 | 按需 | §7 | `tests/fabric-gametest-1.21.4/` | 新版本 MC 覆盖；当前主模板为 1.21.1 |
-| **`plugin-arc` 资源热更残余 6 项** | P3 | 按用户反馈 | §6 | 无 | 贴图尺寸/运行期新增贴图/字体/音效/音乐/着色器；属画质级而非崩溃 |
-| **`access$NNN` 编号语义指纹** | P3 | 见对齐盲区收敛包 | 风险 3（D-ANON-5） | 无 | Java 11+ Nestmate 已消除绝大多数桥方法，属长尾 |
-| **`BytecodeSources` 驱逐上限** | P3 | 按需 | [历史归档 §0.10](releases/historical-rounds-archive.md) 残余 3 | 无 | 常驻内存无上限；键集合跨 reload 稳定但无驱逐策略 |
-| **ECJ 编译器矩阵** | P3 | 仅取证 | [`07-layout-gate-and-risks.md`](topology/07-layout-gate-and-risks.md) §4 | ECJ 夹具 | 无用户证据；先补 `$SWITCH_TABLE$`（惰性方法 + 缓存静态字段）形态实测半天 |
-| **新 javac × 旧 `-target` 矩阵** | P3 | 按需 | [`07-layout-gate-and-risks.md`](topology/07-layout-gate-and-risks.md) §3 | CI 任务 | 交叉编译产物命名与属性 |
+| **`redefineDynamic` 接入看门狗** | P1 | v0.4.0 PR-B | `BatchWatchdog` / `DynamicRedefineExecutor` | 无 | 单类 API 入口卡死目前没有 `[HOTSWAP-STALL]` 线程栈；补齐与 `processChanges` 一致的诊断能力 |
+| **`AnonClassAligner.align` 未知 class major 显式拒绝** | P1 | v0.4.0 PR-B | [`06-runtime-and-perf.md`](topology/06-runtime-and-perf.md) §1 | `MAX_CLASS_MAJOR` | 遇到高于当前 ASM 支持上限的 class major 时显式拒绝，避免 ASM `ClassReader` 直接抛错（入口 `redefineClasses` 已有 `RedefineEntryGate`） |
+| **`plugin-forge` `isHostReady()` 就绪门闩** | P1 | v0.4.0 PR-B | `HotswapPlugin.isHostReady()` | 无 | 消除 Forge/NeoForge 启动期默认 fail-open 窗口，与 Fabric 侧 `HostReadinessProbe` 对齐 |
+| **Kotlin 真实产物夹具（含 `@RemoldInit`）** | P1 | v0.4.0 PR-C | [`01-safety-gate.md`](initfix/01-safety-gate.md) §2.1；[`09-hotswapinit-design.md`](initfix/09-hotswapinit-design.md) | `tests/ktfix/` (`kotlinc`) | 用真实 `kotlinc` 产物验证 `?.`/`?:`/委托属性与 `@RemoldInit` + `companion object @JvmStatic fun remoldInit_*` |
+| **`NestView` 跨同文件兄弟类连带失效收敛** | P1 | v0.4.0 PR-C | §4.1.2.1 | 无 | 同 Nest 某嵌套类被 `LayoutGate` 拒绝时本轮不会重定义（JVM 仍跑旧字节），避免把未受影响兄弟类整片退回 `incomplete` |
+| **真机验收：Fabric 1.21.1 客户端 + 模板场景 1–8** | P1 | v0.4.0 发版门槛 | [`acceptance/01-manual-checklist.md`](acceptance/01-manual-checklist.md) | 真实 GUI 客户端（维护者执行） | 填满人工验收结果列后切 `v0.4.0` 发布 |
+| **PatchPlan 基线指纹校验（`baseClassHash`）** | P2 | v0.4.x / v0.5.0 | [`04-target-design.md`](initfix/04-target-design.md) §2 | 无（进程内自足） | 比对分析期与 `applyPatch` 时的基线哈希，不匹配即拒绝并重分析，防类漂移热更；不依赖 Analyzer 库化 |
+| **Custom Migration 矩阵收口** | P2 | v0.4.x / v0.5.0 | [`15-custom-migration-design.md`](initfix/15-custom-migration-design.md)；§5 风险 44 | `adversarial-full.yml` | 将 `MigrationMdoStressProbe`（`JBR-10786`）扩为长轮次接入 nightly；评估并明示 JBR 17 腿是否支持 |
+| **对齐盲区收敛包** | P2 | v0.4.x / v0.5.0 | 风险 2/3/5；[`03-cascading-pipeline.md`](topology/03-cascading-pipeline.md) §2、[`04-tiers-and-rejection.md`](topology/04-tiers-and-rejection.md) §1 | 无 | 收敛 SwitchMap 显式识别、局部类内嵌套匿名类 `Foo$1Helper$1`、非方法上下文三态标签、同名局部类完整对齐、Tier 1.5 与 Tier 3.5 重叠评估、夹具 L 保守代价 |
+| **反射与元数据漂移补齐** | P2 | v0.4.x / v0.5.0 | [历史归档 §0.16/§0.17](releases/historical-rounds-archive.md) / 风险 10 | 无 | Gson/Jackson 真实缓存驱逐对照、`EvictionScope.WITH_DESCENDANTS` 评估、类级泛型签名漂移告警、`HashSemantics` 子类读父类新增字段扫描 |
+| **NeoForge 生产 installer 启动路径验证** | P2 | v0.4.x / v0.5.0 | §6 `plugin-forge` 行 | 探针 | 生产 installer（`unix_args.txt` / 模块层归属）与 JPMS `--add-opens` 需求实测 |
+| **`ForgeMixinHotSwap` 接入内部类热更闭环** | P2 | v0.4.x / v0.5.0 | [`mixin/08`](mixin/08-decisions-and-empirical-ledger.md) | Fabric 侧闭环可参照 | 拉平 Forge 与 Fabric 的 Mixin 匿名/内部类能力（含覆盖层与事务共退） |
+| **NeoForge 26.x / FML 10 代际适配（先 spike）** | P2 | v0.5.0 | `plugin-forge` | FML 10 源码 | 上游移除 ModLauncher，先量化工作量再决定是否全量投入 |
+| **观测包：批次 N + deopt 吞吐曲线 + 降级会话数** | P3 | 持续（观测驱动） | [`07-p05-probe-results.md`](initfix/07-p05-probe-results.md) §10–§11 | 真实会话样本 | 采集数据后决定 InitFix 侧是否按 blob 缓存、deopt 吞吐回落对策与 `remold-launcher` 是否立项 |
+| **Mixin `schemaHash` 新合成类名方案** | P3 | `[假设]` 先验 | [`mixin/08`](mixin/08-decisions-and-empirical-ledger.md) §4 | 无 | 捕获列表变化时用 `defineClass` 新类名 + 宿主 body-only redefine，验证 `newlyNull=0` 后打破“改捕获必重启” |
+| **JBR 运行时自举启动器 (`remold-launcher`)** | P3 | 由降级会话数定 | 运行环境引导规范 | 增强能力探测 | 自动探测/就绪 JBR 并蹦床重启，砍掉接入门槛 |
+| **8 位完整效应掩码** | P3 | 按需 | [`01-safety-gate.md`](initfix/01-safety-gate.md) §2.2 | `AliasInterpreter` | T3 误拒精度；`@RemoldInit` 落地后扩静态白名单的边际收益显著下降 |
 | **伴生类 CAS 迁 `VarHandle`** | P3 | 等 JDK 21+ 下限 | [`03-runtime-driver.md`](initfix/03-runtime-driver.md) §3 | 运行时下限 | JEP 471 标准 API 取代 `Unsafe` 反射取偏移 |
-| **Mixin 证据补齐（F6 四类拆分 / 事实③）** | P3 | 按需 | [`mixin/08`](mixin/08-decisions-and-empirical-ledger.md) §4/§6.6 | 真机四类样本 | 观测缺口，不影响判定 |
+| **MC 1.21.4+ gametest / `plugin-arc` 资源残余 / `BytecodeSources` 上限 / 新 javac×旧 `-target` / ECJ 取证** | P3 | 按需 | §6 / §7 / [`07-layout-gate-and-risks.md`](topology/07-layout-gate-and-risks.md) | 对应夹具或反馈 | 长尾兼容与体验增强，无用户阻塞时不抢占主线 |
 
 #### 4.1.1 已完成项与候选清单 (Closed Items & Candidates)
 
@@ -344,23 +333,28 @@
 | ~~**Kotlin `apply {}` 静态持有者初值重放（A 档）**~~ | ✅ | — | `remold.ref.ApplyInitializerReplay` + `InitFix`（`applyFields`/`applyReplay$N`）+ `HotswapBridge.KIND_CONDITIONAL_EXPECTED`；设计见 [`13-kotlin-apply-replay.md`](initfix/13-kotlin-apply-replay.md) | 默认关（`-Dremold.agent.init_drift.apply_holders` 为空）；白名单持有者 `<clinit>` 直线形态、唯一 `NEW`/唯一 `PUTSTATIC dest`、目标字段基本类型/非 final/非 synthetic/非 `@RemoldReinit`、旧/新值均为编译期常量时，`GETSTATIC dest` 取回那一个对象后按**旧初值条件 CAS** 写；运行期改过的值跳过，dest null/类型不符 warn 跳过；不写 `FieldLedger`、不改 `patchGenerated`。验收与变异检查见 [历史归档 §0.6](releases/historical-rounds-archive.md)。未覆盖：Kotlin `var` setter、B 档（`<init>`）、C 档（方法体/局部）、引用类型、`final`、非常量、多静态字段共享同一对象。 |
 | `probeAll` 聚合任务（Gradle 内置 JVM 探针，不进 `check`） | ✅ | — | `tests/build.gradle` | 显式 `./gradlew probeAll` 全绿：e2eProbe + DCEVM 套件（除 alignBaselineProbe，见任务说明）+ entity/shadow/class-identity/double-brace/retry/inject-conflict/fingerprint/redefineDynamic/pending-multi-loader/retransform-baseline/addField/initFix-fallback/initDrift-noise+perf 全部 PASS；`doLast` 列出外部容器探针脚本（Fabric C3/C5/mm、Forge C5/mm）及证据路径；外部脚本不在 probeAll 内启动。 |
 | ~~**Forge/NeoForge `ClassInfo` 成员同步**~~ | ✅ | — | `plugin-forge` `ForgeClassInfoSync`；详见 [历史归档 §0.3](releases/historical-rounds-archive.md) | 2026-11-07 完成 Forge 侧实现与真机 E2E；NeoForge 21.1 亦已红→绿（见下行的已完成项与 [历史归档 §0.4](releases/historical-rounds-archive.md)） |
-| ~~**NeoForge Mixin 端到端验证（MDK 探针）**~~ | ✅ | — | `tests/neoforge-mixin-probe/`；详见 [历史归档 §0.4](releases/historical-rounds-archive.md) | NeoForge 21.1.265 dev `runServer` 红→绿（原生 `[[mixins]]`）；**生产 installer 启动路径与 26.x 代际仍开放**（已并入 §4.1 表，v0.2.9 ⑤ / v0.3） |
+| ~~**NeoForge Mixin 端到端验证（MDK 探针）**~~ | ✅ | — | `tests/neoforge-mixin-probe/`；详见 [历史归档 §0.4](releases/historical-rounds-archive.md) | NeoForge 21.1.265 dev `runServer` 红→绿（原生 `[[mixins]]`）；生产 installer 启动路径与 26.x 代际已并入 §4.1（P2） |
+| ~~**入口字节码合法性门禁（风险 13）**~~ | ✅ | — | `RedefineEntryGate` / `RedefineEntryGateCoverageTest` / `rejectCorpusJvm` | 所有生产 `redefineClasses` 调用点统一经 `RedefineEntryGate` 校验 magic / major / 常量池 / 名称；`AnonClassAligner.align` 前置 major 拦截留在 PR-B |
+| ~~**风险 15：`pendingAlignedClasses` 键加 ClassLoader 身份**~~ | ✅ | — | `AnnotationTransformer.PENDING_ALIGNED` | 键已改为 `scope + '\0' + 名字`，跨 loader 隔离 |
+| ~~**风险 16：`sourceBytecodeCache` staged/commit**~~ | ✅ | — | `BatchHotswapExecutor.rollbackSourceCache` | 候选字节仅进 staged，按 `redefinedOk` 原子并入或回滚 |
+| ~~**`tier5Matches` 死字段清理 + `maxLevel > 4 + strict` 夹具**~~ | ✅ | — | `AnonClassAligner` / `AnonNestingDepthStrictGateTest` | `tier5Matches` 已从源码移除；`AnonNestingDepthStrictGateTest` 3 用例覆盖 depth=5 strict/non-strict 与 depth=4 strict |
+| ~~**跨类批次拓扑排序（PR4-A）**~~ | ✅ | — | `InitFixBatchGraph` / `InitFix`（见 §2） | 同批按 `(Class, Field)` 构图、精确传播拒绝、按宿主拓扑序执行 |
+| ~~**Custom Migration（PR #168 / #169）**~~ | ✅ | — | `api/src/remold/migration/`、`core/src/remold/ref/migration/`、`CustomMigrationCoordinator`（见 §2） | Stage A 先行两阶段协议、3 态提交、跨 loader 与 compact-headers 预拒、全局熔断、8 套 JBR 探针与 CI 接线 |
+| ~~**`@RemoldInit` T4 逃生口（PR #170）**~~ | ✅ | — | `RemoldInit` / `RemoldInitProducers` / `InitFix` / `InitFixRuntimeDriver`（见 §2） | `remoldInit_<field>` 约定、单次评估静态槽、复用 `HashSemantics.reachableFrom` 成环检查、`RemoldInitTest` 13 例 + 3/3 变异击杀 |
 
 > **架构指引（v0.2.5 发版备忘，仅文档）**：后续若在命名模块层（如 `MC-BOOTSTRAP`）真的触发模块封装限制，**优先**由 Agent 自身在运行期用 `Instrumentation.redefineModule(ClassInfo.class.getModule(), extraOpens, …)` 补 opens，把命令行 `--add-opens` 诊断降级为兜底手段；不要把它当作首要修复。落地前需要两个前提证据：(1) 目标 JVM（JBR 21/25）上 `redefineModule` 对该模块确实生效（本仓库已有的「运行期破壁」先例是 `PackageUnsealer` 经 `IMPL_LOOKUP`/VarHandle 解除 Package 密封，可作为同类手段的可行性参照，但不是 `redefineModule` 本身的证据）；(2) `redefineModule` 生效后 `ClassInfo` 深反射与 `reload` 全链路在真机上红→绿（不能只断言 `isOpen` 返回 true）。
 
-#### 4.1.2 v0.2.9 范围冻结与验收门禁
+#### 4.1.2 v0.4.0 范围冻结与验收门禁
 
-> 只冻结"这一版做什么"；条目细节见上表。**G0 是发布门禁，不占功能槽位**；其余槽位按顺序推进，前一项未过验收不并行开工。
+> 2026-12-17 冻结（已基于 `0.3.0` + PR #168/#169/#170）。按顺序推进，前一项未过验收不并行开工。
 
 | 槽位 | 内容 | 验收口径（fail-closed） |
 |:---:|:---|:---|
-| **G0** | 发布合规（**本地已收口**）：`com.gradle.plugin-publish` 升至 `2.2.1`（≥ 2.1.0）+ `compatibility { features { configurationCache = true } }` + 真配置缓存改造 + `remold.attach(...)` + 门户口径统一（§7 / [`releases/v0.2.8.md`](releases/v0.2.8.md) / `README.md`） | `validatePlugins` + TestKit `--configuration-cache` 全绿（已过）；下一次发版 `publishPlugins` 门户端无兼容性告警 |
-| **①** | `@RemoldInit` T4 | 三形态红→绿、T3 拒绝路径不放宽、变异检查、Kotlin 真产物夹具 |
-| **②** | 入口字节码门禁 + 死代码/夹具清理 | 风险 13 负向用例（畸形字节 → 拒绝而非崩 VM）+ `maxLevel > 4 + strict` 负向夹具 |
-| **③** | 基线一致性三连（指纹 / 风险 16 / 风险 15） | 外部 redefine + 文件热更同一序列红/绿对照；多 loader 探针 |
-| **④** | 真机闭环包（`redefineDynamic` 看门狗 + `plugin-forge.isHostReady()` + KnotServer/客户端 + 模板 1–8） | 单类入口能留下 `[HOTSWAP-STALL]` 栈；门闩真机读数；清单结果列填满 |
-| **⑤** | NeoForge 生产 installer 验证 | 生产 installer 起服 + Mixin/ClassInfo 各一条真机证据 |
-| **⑩** | 观测包（持续采集） | 日志/读数落盘；结论前先声明样本窗口与统计口径 |
+| **G0** | 发布合规（**已完成**）：`com.gradle.plugin-publish` 2.2.1 + 配置缓存 + `remold.attach(...)` + 门户口径统一 | `validatePlugins` + TestKit `--configuration-cache` 全绿 |
+| **PR-A** | 账实同步与基础卫生（路线图重排 + `CHANGELOG.md` 补 PR #168/#169 + `hstestMinTests` 抬至 1606 + `AnonNestingDepthStrictGateTest`） | `./gradlew check` 全绿（1606/0 skipped） |
+| **PR-B** | 三处安全补齐（`redefineDynamic` `BatchWatchdog` + `AnonClassAligner.align` 未知 class major 拒绝 + `plugin-forge` `isHostReady()`） | 各自单测（含负向对照）+ `./gradlew check` 全绿 |
+| **PR-C** | Kotlin 真实产物夹具（`@RemoldInit` + `?.`/`?:`/委托属性）+ `NestView` 跨同文件兄弟类连带失效收敛 | `kotlinc` 真实夹具红→绿 + `NestView` 回归测试 + `./gradlew check` 全绿 |
+| **发版门** | Fabric 1.21.1 真机客户端完成 [`acceptance/01-manual-checklist.md`](acceptance/01-manual-checklist.md) 场景 1–8 | 清单结果列填满后切 `v0.4.0` 发布 |
 
 #### 4.1.2.1 外部极限压测带回的待办 (From External Limit Stress-Test)
 
@@ -398,8 +392,6 @@
 
 | 债务 / 清理项 | 优先级 | 影响位置 | 现状分析与消除方案 |
 |:---|:---:|:---|:---|
-| **`tier5Matches` 残余死字段清理** | P1 · v0.2.9 ② | `AnonClassAligner.AlignStats` / `recordTierMatch` | Tier 5（物理类名盲配）已彻底拔除，但统计结构体中仍残留 `tier5Matches` 字段、日志拼装与 `recordTierMatch` 的 `case 5` 分支；该分支**无任何调用者传入 5**，属可安全移除的死代码，需连同日志字段一并清理。与「嵌套深度 strict 熔断缺夹具」同批做（槽位 ②） |
-| **嵌套深度 strict 熔断缺少夹具** | P1 · v0.2.9 ② | `AnonClassAligner.align`（`maxLevel > 4`）/ `RemoldAgent.ANON_STRICT` | 该阈值是**诊断阈值而非能力边界**（真正的闸门是 `MAX_ANON_PER_HOST` 与 `ALIGN_TIMEOUT_MS`）；缺的是「`maxLevel > 4` + strict → 宿主组原子拒绝」的负向夹具，判定逻辑本身无须改动 |
 | **JDK 8 raw-bits CAS 自动化 CI 差异验证缺失** | 关闭（改判据） | `HotswapBridge` / `.github/workflows/ci.yml` | 运行期下限是 JDK 11（DCEVM 产物 v55），JDK 8 无法加载产品代码；改为源码守卫（禁止按名探测 `compareAndSetFloat/Double`）+ 现有 JDK 矩阵，见 §4.1.3 |
 | **批次内按类重复全堆遍历（已收口）** | 已收口（见 §2） | `LibTool.getInstancesBatch` / `hasLiveInstancesBatch` | §2 已按分块上限（16/64）与 K≥8 阈值交付单次全堆遍历，保留 `remold.LibToolTest#heapScanIncludesSubclassesButNotSuperclasses` 子类不对称语义与旧原生库降级路径 |
 | **每次 redefine 会大范围失效已编译代码** | P2（条件：槽位 ⑩） | 实测见 [`07-p05-probe-results.md`](initfix/07-p05-probe-results.md) §11 | 对照组实测：redefine 一个**无关类**（无论只改方法体还是新增字段），另一个类的 C2 版本同样在窗口内被 `made not entrant` → 每次热更后进程可能大范围回退到解释/C1 执行、出现预热回落。归因未定（可能是 DCEVM 的全局失效策略），成本真实；需要真实场景测一次热更后的吞吐恢复曲线。该成本按 redefine **次数**计，两阶段的两次 redefine 会把回落代价翻倍 |

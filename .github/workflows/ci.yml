@@ -231,7 +231,7 @@ jobs:
         run: |
           export JAVA_HOME="$JAVA_HOME_25_X64"
           ./gradlew :tests:productionMigrationIntegrationProbe :tests:batchWatcherMigrationProbe \
-            :tests:adversarialHardeningProbe :tests:migrationMdoStressProbe \
+            :tests:adversarialHardeningProbe :tests:migrationMdoStressProbe :tests:initialSyncProbe \
             -Pp05.jbr="${{ steps.jbr.outputs.path }}" \
             -Dorg.gradle.jvmargs="-Xmx2g --enable-native-access=ALL-UNNAMED" \
             -Dorg.gradle.java.installations.fromEnv=JAVA_HOME_8_X64,JAVA_HOME_11_X64,JAVA_HOME_17_X64,JAVA_HOME_21_X64,JAVA_HOME_25_X64 \

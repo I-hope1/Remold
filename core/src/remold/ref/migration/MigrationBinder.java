@@ -1,12 +1,16 @@
 package remold.ref.migration;
 
 import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ConstantDynamic;
+import org.objectweb.asm.Handle;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
+import org.objectweb.asm.tree.InvokeDynamicInsnNode;
+import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import remold.annotation.RemoldMigration;
@@ -18,15 +22,16 @@ import remold.migration.MigrationKey;
 import remold.migration.MigrationResult;
 import remold.migration.OldStateSnapshot;
 import remold.migration.RemoldMigrations;
+import remold.ref.BytecodeNormalFingerprint;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -69,6 +74,7 @@ public final class MigrationBinder {
 		private final MigrationFunction programmaticFunction;
 		private final String inlineMethodName;
 		private final String inlinePrepareMethodName;
+		private final String inlinePlanFingerprint;
 
 		ResolvedMigration(
 			String fromSchema,
@@ -78,7 +84,8 @@ public final class MigrationBinder {
 			MigrationConfig config,
 			MigrationFunction programmaticFunction,
 			String inlineMethodName,
-			String inlinePrepareMethodName
+			String inlinePrepareMethodName,
+			String inlinePlanFingerprint
 		) {
 			this.fromSchema = fromSchema;
 			this.toSchema = toSchema;
@@ -88,6 +95,7 @@ public final class MigrationBinder {
 			this.programmaticFunction = programmaticFunction;
 			this.inlineMethodName = inlineMethodName;
 			this.inlinePrepareMethodName = inlinePrepareMethodName;
+			this.inlinePlanFingerprint = inlinePlanFingerprint;
 		}
 
 		public String fromSchema() { return fromSchema; }
@@ -99,6 +107,7 @@ public final class MigrationBinder {
 		public MigrationFunction programmaticFunction() { return programmaticFunction; }
 		public String inlineMethodName() { return inlineMethodName; }
 		public String inlinePrepareMethodName() { return inlinePrepareMethodName; }
+		public String inlinePlanFingerprint() { return inlinePlanFingerprint; }
 	}
 
 	public static final class BindResult {
@@ -149,6 +158,7 @@ public final class MigrationBinder {
 			return new BindResult(OutcomeKind.INVALID_BINDING, null, fromSchema, toSchema,
 				prepareMethod.substring("ERROR:".length()));
 		}
+		MethodNode prepareNode = prepareMethod == null ? null : findPrepareMethodNode(newCn, prepareMethod);
 
 		for (MethodNode mn : newCn.methods) {
 			AnnotationNode ann = findAnnotation(mn, MIGRATION_ANN_DESC);
@@ -220,8 +230,11 @@ public final class MigrationBinder {
 				.maxRetries(intVal(ann, "maxRetries", MigrationConfig.DEFAULT_MAX_RETRIES))
 				.build();
 
+			String inlineFp = computeInlinePlanFingerprint(
+				newCn, mn, prepareNode, resolvedReads, resolvedWrites
+			);
 			matched.add(new ResolvedMigration(
-				fromSchema, toSchema, resolvedReads, resolvedWrites, cfg, null, mn.name, prepareMethod
+				fromSchema, toSchema, resolvedReads, resolvedWrites, cfg, null, mn.name, prepareMethod, inlineFp
 			));
 		}
 
@@ -255,7 +268,7 @@ public final class MigrationBinder {
 					"Target write field '" + shadowed + "' shadows an inherited superclass field (PH-X03 forbidden)");
 			}
 			matched.add(new ResolvedMigration(
-				fromSchema, toSchema, resolvedReads, resolvedWrites, entry.config(), entry.function(), null, null
+				fromSchema, toSchema, resolvedReads, resolvedWrites, entry.config(), entry.function(), null, null, null
 			));
 		}
 
@@ -339,6 +352,117 @@ public final class MigrationBinder {
 			found = mn.name;
 		}
 		return found;
+	}
+
+	private static MethodNode findPrepareMethodNode(ClassNode cn, String name) {
+		for (MethodNode mn : cn.methods) {
+			if (name.equals(mn.name) && findAnnotation(mn, PREPARE_ANN_DESC) != null) {
+				return mn;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Computes a canonical SHA-256 fingerprint of an inline migration plan covering:
+	 * entry method + optional {@code @RemoldMigrationPrepare} method + all transitively reachable
+	 * same-class callees (including invokedynamic/lambda bootstrap targets) + declared reads/writes.
+	 * Debug attributes (line numbers, local variable names) and edits to unrelated methods do not
+	 * perturb the fingerprint.
+	 */
+	private static String computeInlinePlanFingerprint(
+		ClassNode cn,
+		MethodNode entry,
+		MethodNode prepareMethod,
+		Map<String, SchemaFingerprint.FieldSpec> readFields,
+		Map<String, SchemaFingerprint.FieldSpec> writeFields
+	) {
+		Map<String, MethodNode> byKey = new HashMap<>();
+		for (MethodNode m : cn.methods) {
+			byKey.put(m.name + m.desc, m);
+		}
+		Map<String, MethodNode> reachable = new HashMap<>();
+		Deque<MethodNode> queue = new ArrayDeque<>();
+		enqueueMethod(entry, reachable, queue);
+		if (prepareMethod != null) {
+			enqueueMethod(prepareMethod, reachable, queue);
+		}
+
+		while (!queue.isEmpty()) {
+			MethodNode cur = queue.poll();
+			if (cur.instructions == null) continue;
+			for (AbstractInsnNode insn = cur.instructions.getFirst(); insn != null; insn = insn.getNext()) {
+				if (insn instanceof MethodInsnNode mi) {
+					if (cn.name.equals(mi.owner)) {
+						enqueueMethod(byKey.get(mi.name + mi.desc), reachable, queue);
+					}
+				} else if (insn instanceof InvokeDynamicInsnNode indy) {
+					collectHandleTarget(indy.bsm, cn.name, byKey, reachable, queue);
+					if (indy.bsmArgs != null) {
+						for (Object arg : indy.bsmArgs) {
+							collectConstantTargets(arg, cn.name, byKey, reachable, queue);
+						}
+					}
+				} else if (insn instanceof LdcInsnNode ldc) {
+					collectConstantTargets(ldc.cst, cn.name, byKey, reachable, queue);
+				}
+			}
+		}
+
+		List<MethodNode> sortedMethods = new ArrayList<>(reachable.values());
+		sortedMethods.sort(Comparator.comparing((MethodNode m) -> m.name).thenComparing(m -> m.desc));
+
+		StringBuilder sb = new StringBuilder();
+		sb.append("entry=").append(entry.name).append(entry.desc).append('\n');
+		sb.append("prepare=").append(prepareMethod == null ? "<none>" : prepareMethod.name + prepareMethod.desc).append('\n');
+
+		List<String> reads = new ArrayList<>(readFields.size());
+		for (SchemaFingerprint.FieldSpec fs : readFields.values()) reads.add(fs.signature());
+		Collections.sort(reads);
+		for (String r : reads) sb.append("read=").append(r).append('\n');
+
+		List<String> writes = new ArrayList<>(writeFields.size());
+		for (SchemaFingerprint.FieldSpec fs : writeFields.values()) writes.add(fs.signature());
+		Collections.sort(writes);
+		for (String w : writes) sb.append("write=").append(w).append('\n');
+
+		for (MethodNode m : sortedMethods) {
+			sb.append("body|").append(m.name).append(m.desc).append('=')
+				.append(BytecodeNormalFingerprint.ofMethod(m)).append('\n');
+		}
+		return BytecodeNormalFingerprint.sha256Hex(sb.toString());
+	}
+
+	private static void enqueueMethod(MethodNode mn, Map<String, MethodNode> reachable, Deque<MethodNode> queue) {
+		if (mn == null) return;
+		String key = mn.name + mn.desc;
+		if (reachable.putIfAbsent(key, mn) == null) {
+			queue.add(mn);
+		}
+	}
+
+	private static void collectHandleTarget(
+		Handle h, String ownerInternal, Map<String, MethodNode> byKey,
+		Map<String, MethodNode> reachable, Deque<MethodNode> queue
+	) {
+		if (h != null && ownerInternal.equals(h.getOwner())) {
+			enqueueMethod(byKey.get(h.getName() + h.getDesc()), reachable, queue);
+		}
+	}
+
+	private static void collectConstantTargets(
+		Object cst, String ownerInternal, Map<String, MethodNode> byKey,
+		Map<String, MethodNode> reachable, Deque<MethodNode> queue
+	) {
+		if (cst instanceof Handle h) {
+			collectHandleTarget(h, ownerInternal, byKey, reachable, queue);
+		} else if (cst instanceof ConstantDynamic cd) {
+			collectHandleTarget(cd.getBootstrapMethod(), ownerInternal, byKey, reachable, queue);
+			int count = cd.getBootstrapMethodArgumentCount();
+			for (int i = 0; i < count; i++) {
+				collectConstantTargets(cd.getBootstrapMethodArgument(i), ownerInternal, byKey, reachable, queue);
+			}
+		}
 	}
 
 	/** Walks same-class call graph from {@code entry} to detect any GETFIELD reading a target write field. */

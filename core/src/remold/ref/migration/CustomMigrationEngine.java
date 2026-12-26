@@ -1419,11 +1419,34 @@ public final class CustomMigrationEngine {
 
 	private static String computePlanFingerprint(MigrationBinder.ResolvedMigration resolved) {
 		if (resolved.isInline()) {
-			return "inline:" + resolved.inlineMethodName() + ":" + resolved.fromSchema() + "->" + resolved.toSchema();
+			return "inline:" + resolved.inlineMethodName() + ":" + resolved.inlinePlanFingerprint()
+				+ ":" + resolved.fromSchema() + "->" + resolved.toSchema();
 		}
 		MigrationFunction fn = resolved.programmaticFunction();
-		return "prog:" + fn.getClass().getName() + "@" + System.identityHashCode(fn)
-			+ ":" + resolved.fromSchema() + "->" + resolved.toSchema();
+		StringBuilder sb = new StringBuilder();
+		sb.append("prog:").append(fn.getClass().getName()).append('@').append(System.identityHashCode(fn))
+			.append(':').append(resolved.fromSchema()).append("->").append(resolved.toSchema());
+		appendCanonicalFields(sb, "|r=", resolved.readFields());
+		appendCanonicalFields(sb, "|w=", resolved.writeFields());
+		Callable<Object> prep = resolved.config().prepareAction();
+		if (prep != null) {
+			sb.append("|p=").append(prep.getClass().getName()).append('@').append(System.identityHashCode(prep));
+		}
+		return sb.toString();
+	}
+
+	private static void appendCanonicalFields(
+		StringBuilder sb, String prefix, Map<String, SchemaFingerprint.FieldSpec> fields
+	) {
+		if (fields == null || fields.isEmpty()) return;
+		List<String> sigs = new ArrayList<>(fields.size());
+		for (SchemaFingerprint.FieldSpec fs : fields.values()) sigs.add(fs.signature());
+		Collections.sort(sigs);
+		sb.append(prefix);
+		for (int i = 0; i < sigs.size(); i++) {
+			if (i > 0) sb.append(',');
+			sb.append(sigs.get(i));
+		}
 	}
 
 	private static Map<String, Long> snapshotDeclaredV2FieldOffsets(

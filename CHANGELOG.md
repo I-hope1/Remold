@@ -17,6 +17,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   （回写至 `PatchReport.runtimeSkippedFields`）。回归 `RemoldInitTest` 13 用例（覆盖 T1–T14 与无接收者评估失败隔离），
   §5.3 变异检查 3/3 击杀（成环检查 / 签名校验 / 单次评估静态槽）。
 
+- **Added（Custom Migration 与生产主链路集成，PR #168 / #169）**：按
+  `docs/initfix/15-custom-migration-design.md` 与 `docs/initfix/16-follow-references-probe-results.md`（`ADR-MIG-1`）
+  实现 Stage A 先行两阶段自定义存量实例迁移（`api/src/remold/{annotation,migration}/`、`core/src/remold/ref/migration/`、
+  `core/src/remold/CustomMigrationCoordinator.java`），并接入 `DynamicRedefineExecutor`、`BatchHotswapExecutor`、
+  `TwoPhaseCoordinator` 与 `InitFix.claimCustomMigrationFields`（同类共存不双写）。支持 `old ∪ new` 兼容骨架、
+  每类隔离世代标记 `$remold$migGen$<8-hex>` 3 态提交（防非幂等恢复重复执行）、只读字段级浅快照与乐观重校验、
+  `CrossLoaderConflictGate`（跨定义加载器同名冲突预拒 + `-XX:+UseCompactObjectHeaders` 预拒 `JBR-10785`）、
+  `HotSwapCircuitBreaker`（全局熔断）、`REDEFINE_SERIAL_LOCK`（`JBR-10900`）与 `RedefineEntryGate.gateOne` 门控；
+  生产不采用 JVMTI `FollowReferences`，`core/cpp/tool.cpp` 与 `core/libs/*.so` 保持零改动。PR #169 同步补齐
+  `BatchWatcherMigrationProbe`（真实 `FileWatcherService` 多类批次落盘）与 `MigrationMdoStressProbe`（6 轮 C2/MDO
+  压测，`JBR-10786`），接入 `.github/workflows/ci.yml` 的 `p05-probe` JBR 21/25 矩阵，并修复三处生产缺陷：
+  ① `CrossLoaderConflictGate` 跳过 `LayoutPredictor.isEphemeralLoader` 消除多轮误报；
+  ② `TwoPhaseCoordinator` 在 Stage B 中止时恢复逻辑 `oldEffectiveBytes` 支持 Round 2 恢复；
+  ③ `StageAMigrationSkeleton` 对跨轮复用同名的 `@RemoldMigration`/`@RemoldMigrationPrepare` 保留新版方法体。
+
 - **Fixed（并发）**：`@OnReload` 的"本轮去重"用进程级静态集合 + 派发前 `clear()` 表达，而 `postToMain` 在 Arc 上装的是异步的
   `arc.Core.app.post`（任务要到下一帧才跑）。于是"本轮开始"作用于派发线程、"是否已经跑过"在执行线程读取，两轮会互相擦除／互相压制：
   第二轮 `clear()` 在第一条任务执行前擦掉键，随后第一轮执行插回的键又把第二轮对同一个类的回调判成"已跑过"，**回调静默不执行**

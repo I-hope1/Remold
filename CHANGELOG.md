@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（初始同步与自定义迁移，PR #172）**：修复两处热更核心缺陷——① 初始同步磁盘哈希记账时机
+  （`core/src/remold/AgentWatchCoordinator.java`）：当磁盘字节与运行期内存字节不一致时，不再在
+  重定义完成前提前写入 `fileDiskHashes`，并清除陈旧的匹配哈希（`-1L`），统一交由
+  `BatchHotswapExecutor` 在重定义成功后落账；新增 JBR 端到端探针 `InitialSyncProbe`
+  （`:tests:initialSyncProbe`）并接入 `.github/workflows/ci.yml` 的 `p05-probe`（JBR 21/25）矩阵。
+  ② 内联 `STRICT_SAME_PLAN` 漂移检测（`core/src/remold/ref/migration/MigrationBinder.java`、
+  `core/src/remold/ref/migration/CustomMigrationEngine.java`）：通过 `BytecodeNormalFingerprint`
+  计算覆盖入口方法、可选 `@RemoldMigrationPrepare`、同类型可达被调方法（含 `invokedynamic`/lambda
+  目标）及声明 `reads`/`writes` 的规范化 `inlinePlanFingerprint`，并将编程式计划指纹同步纳入规范化
+  `reads`/`writes` 与 `prepareAction` 身份；新增 JBR 21 回归 `CM-X23c`（`AdversarialHardeningProbe`）
+  与单测（`CustomMigrationContractTest`）。
+
 - **Added（InitFix T4 `@RemoldInit`）**：按 `docs/initfix/09-hotswapinit-design.md` 实现 `@RemoldInit` 显式逃生口
   （`api/src/remold/annotation/RemoldInit.java`、`core/src/remold/ref/RemoldInitProducers.java`，接线至
   `InitFix` 与 `InitFixRuntimeDriver`）。对 T3 拒绝的候选字段（Kotlin `?.`/`?:`、分支、读配置、跨类调用等）

@@ -482,6 +482,198 @@ class CustomMigrationContractTest {
 			"Reused-name @RemoldMigration method must not retain previous round's body in Stage A");
 	}
 
+	@Test
+	void inlinePlanFingerprintDetectsBodyHelperPrepareLambdaAndDeclDriftButIgnoresUnrelatedEdits() throws Exception {
+		String cls = "test.planfp.Record";
+		byte[] v1 = compile(cls, """
+			package test.planfp;
+			public class Record {
+				public int id;
+				public int extra;
+			}
+			""");
+		byte[] v2Base = compile(cls, """
+			package test.planfp;
+			import java.util.function.IntFunction;
+			import remold.annotation.RemoldMigration;
+			import remold.annotation.RemoldMigrationPrepare;
+			import remold.migration.MigrationContext;
+			import remold.migration.MigrationResult;
+			import remold.migration.OldStateSnapshot;
+			public class Record {
+				public int id;
+				public int extra;
+				public String label;
+				public String unrelated() { return "A"; }
+				private static String fmt(String p, int x) { return p + x; }
+				@RemoldMigrationPrepare
+				private static Object prep() { return "P1-"; }
+				@RemoldMigration(reads = { "id:I" }, writes = { "label:Ljava/lang/String;" })
+				private static MigrationResult migrate(OldStateSnapshot old, MigrationContext ctx) {
+					IntFunction<String> fn = n -> fmt((String) ctx.sharedState(), n);
+					return MigrationResult.builder().setRef("label", fn.apply(old.getInt("id"))).build();
+				}
+			}
+			""");
+		byte[] v2UnrelatedEdit = compile(cls, """
+			package test.planfp;
+			import java.util.function.IntFunction;
+			import remold.annotation.RemoldMigration;
+			import remold.annotation.RemoldMigrationPrepare;
+			import remold.migration.MigrationContext;
+			import remold.migration.MigrationResult;
+			import remold.migration.OldStateSnapshot;
+			public class Record {
+				public int id;
+				public int extra;
+				public String label;
+				// Added comment & changed unrelated method body: must NOT change inlinePlanFingerprint!
+				public String unrelated() { return "B-" + id; }
+				private static String fmt(String p, int x) { return p + x; }
+				@RemoldMigrationPrepare
+				private static Object prep() { return "P1-"; }
+				@RemoldMigration(reads = { "id:I" }, writes = { "label:Ljava/lang/String;" })
+				private static MigrationResult migrate(OldStateSnapshot old, MigrationContext ctx) {
+					IntFunction<String> fn = n -> fmt((String) ctx.sharedState(), n);
+					return MigrationResult.builder().setRef("label", fn.apply(old.getInt("id"))).build();
+				}
+			}
+			""");
+		byte[] v2BodyChanged = compile(cls, """
+			package test.planfp;
+			import java.util.function.IntFunction;
+			import remold.annotation.RemoldMigration;
+			import remold.annotation.RemoldMigrationPrepare;
+			import remold.migration.MigrationContext;
+			import remold.migration.MigrationResult;
+			import remold.migration.OldStateSnapshot;
+			public class Record {
+				public int id;
+				public int extra;
+				public String label;
+				public String unrelated() { return "A"; }
+				private static String fmt(String p, int x) { return p + x; }
+				@RemoldMigrationPrepare
+				private static Object prep() { return "P1-"; }
+				@RemoldMigration(reads = { "id:I" }, writes = { "label:Ljava/lang/String;" })
+				private static MigrationResult migrate(OldStateSnapshot old, MigrationContext ctx) {
+					IntFunction<String> fn = n -> fmt((String) ctx.sharedState(), n);
+					return MigrationResult.builder().setRef("label", fn.apply(old.getInt("id") + 1)).build();
+				}
+			}
+			""");
+		byte[] v2HelperChanged = compile(cls, """
+			package test.planfp;
+			import java.util.function.IntFunction;
+			import remold.annotation.RemoldMigration;
+			import remold.annotation.RemoldMigrationPrepare;
+			import remold.migration.MigrationContext;
+			import remold.migration.MigrationResult;
+			import remold.migration.OldStateSnapshot;
+			public class Record {
+				public int id;
+				public int extra;
+				public String label;
+				public String unrelated() { return "A"; }
+				private static String fmt(String p, int x) { return p + "#" + x; }
+				@RemoldMigrationPrepare
+				private static Object prep() { return "P1-"; }
+				@RemoldMigration(reads = { "id:I" }, writes = { "label:Ljava/lang/String;" })
+				private static MigrationResult migrate(OldStateSnapshot old, MigrationContext ctx) {
+					IntFunction<String> fn = n -> fmt((String) ctx.sharedState(), n);
+					return MigrationResult.builder().setRef("label", fn.apply(old.getInt("id"))).build();
+				}
+			}
+			""");
+		byte[] v2LambdaChanged = compile(cls, """
+			package test.planfp;
+			import java.util.function.IntFunction;
+			import remold.annotation.RemoldMigration;
+			import remold.annotation.RemoldMigrationPrepare;
+			import remold.migration.MigrationContext;
+			import remold.migration.MigrationResult;
+			import remold.migration.OldStateSnapshot;
+			public class Record {
+				public int id;
+				public int extra;
+				public String label;
+				public String unrelated() { return "A"; }
+				private static String fmt(String p, int x) { return p + x; }
+				@RemoldMigrationPrepare
+				private static Object prep() { return "P1-"; }
+				@RemoldMigration(reads = { "id:I" }, writes = { "label:Ljava/lang/String;" })
+				private static MigrationResult migrate(OldStateSnapshot old, MigrationContext ctx) {
+					IntFunction<String> fn = n -> fmt((String) ctx.sharedState(), n * 2);
+					return MigrationResult.builder().setRef("label", fn.apply(old.getInt("id"))).build();
+				}
+			}
+			""");
+		byte[] v2PrepareChanged = compile(cls, """
+			package test.planfp;
+			import java.util.function.IntFunction;
+			import remold.annotation.RemoldMigration;
+			import remold.annotation.RemoldMigrationPrepare;
+			import remold.migration.MigrationContext;
+			import remold.migration.MigrationResult;
+			import remold.migration.OldStateSnapshot;
+			public class Record {
+				public int id;
+				public int extra;
+				public String label;
+				public String unrelated() { return "A"; }
+				private static String fmt(String p, int x) { return p + x; }
+				@RemoldMigrationPrepare
+				private static Object prep() { return "P2-"; }
+				@RemoldMigration(reads = { "id:I" }, writes = { "label:Ljava/lang/String;" })
+				private static MigrationResult migrate(OldStateSnapshot old, MigrationContext ctx) {
+					IntFunction<String> fn = n -> fmt((String) ctx.sharedState(), n);
+					return MigrationResult.builder().setRef("label", fn.apply(old.getInt("id"))).build();
+				}
+			}
+			""");
+		byte[] v2ReadsChanged = compile(cls, """
+			package test.planfp;
+			import java.util.function.IntFunction;
+			import remold.annotation.RemoldMigration;
+			import remold.annotation.RemoldMigrationPrepare;
+			import remold.migration.MigrationContext;
+			import remold.migration.MigrationResult;
+			import remold.migration.OldStateSnapshot;
+			public class Record {
+				public int id;
+				public int extra;
+				public String label;
+				public String unrelated() { return "A"; }
+				private static String fmt(String p, int x) { return p + x; }
+				@RemoldMigrationPrepare
+				private static Object prep() { return "P1-"; }
+				@RemoldMigration(reads = { "id:I", "extra:I" }, writes = { "label:Ljava/lang/String;" })
+				private static MigrationResult migrate(OldStateSnapshot old, MigrationContext ctx) {
+					IntFunction<String> fn = n -> fmt((String) ctx.sharedState(), n);
+					return MigrationResult.builder().setRef("label", fn.apply(old.getInt("id"))).build();
+				}
+			}
+			""");
+
+		ClassLoader cl = getClass().getClassLoader();
+		String fpBase = MigrationBinder.resolve(cl, cls, v1, v2Base, null).binding().inlinePlanFingerprint();
+		String fpUnrelated = MigrationBinder.resolve(cl, cls, v1, v2UnrelatedEdit, null).binding().inlinePlanFingerprint();
+		String fpBody = MigrationBinder.resolve(cl, cls, v1, v2BodyChanged, null).binding().inlinePlanFingerprint();
+		String fpHelper = MigrationBinder.resolve(cl, cls, v1, v2HelperChanged, null).binding().inlinePlanFingerprint();
+		String fpLambda = MigrationBinder.resolve(cl, cls, v1, v2LambdaChanged, null).binding().inlinePlanFingerprint();
+		String fpPrepare = MigrationBinder.resolve(cl, cls, v1, v2PrepareChanged, null).binding().inlinePlanFingerprint();
+		String fpReads = MigrationBinder.resolve(cl, cls, v1, v2ReadsChanged, null).binding().inlinePlanFingerprint();
+
+		assertNotNull(fpBase);
+		assertEquals(64, fpBase.length());
+		assertEquals(fpBase, fpUnrelated, "Unrelated method/comment edits must not alter inline plan fingerprint");
+		assertNotEquals(fpBase, fpBody, "Editing inline migration body must alter plan fingerprint");
+		assertNotEquals(fpBase, fpHelper, "Editing same-class helper called by inline migration must alter plan fingerprint");
+		assertNotEquals(fpBase, fpLambda, "Editing lambda inside inline migration must alter plan fingerprint");
+		assertNotEquals(fpBase, fpPrepare, "Editing @RemoldMigrationPrepare body must alter plan fingerprint");
+		assertNotEquals(fpBase, fpReads, "Changing reads declaration must alter plan fingerprint");
+	}
+
 	private static boolean containsStringLdc(MethodNode mn, String needle) {
 		for (AbstractInsnNode insn = mn.instructions.getFirst(); insn != null; insn = insn.getNext()) {
 			if (insn instanceof LdcInsnNode && needle.equals(((LdcInsnNode) insn).cst)) {

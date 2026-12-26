@@ -91,9 +91,9 @@ final class AgentWatchCoordinator {
 								if (memBytes != null && calculateHash(memBytes) != diskHash) {
 									if (DEBUG) log("[INIT-SYNC] " + cName + " (direct jar) out of sync.");
 									outOfSync.add(outPath);
-								}
-								synchronized (fileDiskHashes) {
-									fileDiskHashes.put(CRC64.hashString(cName), diskHash);
+									clearStaleDiskHash(cName, diskHash);
+								} else {
+									recordInitialDiskHash(cName, diskHash);
 								}
 							}
 						} catch (Throwable t) {
@@ -150,9 +150,9 @@ final class AgentWatchCoordinator {
 												Files.write(outPath, diskBytes);
 												JarExtractor.tmpToJar().put(outPath, absJar);
 												outOfSync.add(outPath);
-											}
-											synchronized (fileDiskHashes) {
-												fileDiskHashes.put(CRC64.hashString(cName), diskHash);
+												clearStaleDiskHash(cName, diskHash);
+											} else {
+												recordInitialDiskHash(cName, diskHash);
 											}
 										}
 									} catch (Throwable t) {
@@ -213,15 +213,12 @@ final class AgentWatchCoordinator {
 			try {
 				long diskHash = calculateHash(diskBytes);
 				byte[] memBytes = getRuntimeBytecode(cName);
-				if (memBytes != null) {
-					long memHash = calculateHash(memBytes);
-					if (diskHash != memHash) {
-						if (DEBUG) log("[INIT-SYNC] " + cName + " is out of sync. Reloading...");
-						pendingChanges.add(path);
-					}
-				}
-				synchronized (fileDiskHashes) {
-					fileDiskHashes.put(CRC64.hashString(cName), diskHash);
+				if (memBytes != null && calculateHash(memBytes) != diskHash) {
+					if (DEBUG) log("[INIT-SYNC] " + cName + " is out of sync. Reloading...");
+					pendingChanges.add(path);
+					clearStaleDiskHash(cName, diskHash);
+				} else {
+					recordInitialDiskHash(cName, diskHash);
 				}
 			} catch (Throwable t) {
 				// 这个类既没入队也没落指纹：静默吞掉就等于"它没被扫描到"，必须点名（C1）。
@@ -233,6 +230,27 @@ final class AgentWatchCoordinator {
 		// （旧 watcher 排进 scheduler 的任务期间可能又有类被加载）。改走 triggerHotswap()，
 		// 由它在锁内重新取一份新鲜快照。
 		if (!pendingChanges.isEmpty() || !pendingAssetChanges.isEmpty()) triggerHotswap();
+	}
+
+	private static void recordInitialDiskHash(String className, long diskHash) {
+		synchronized (fileDiskHashes) {
+			fileDiskHashes.put(CRC64.hashString(className), diskHash);
+		}
+	}
+
+	/**
+	 * 首次扫描发现磁盘字节码与运行期基线不一致时，不得在 {@link #triggerHotswap()} 成功前提前写入
+	 * {@code fileDiskHashes}，否则紧随其后的 {@code BatchHotswapExecutor} 会将其误判为
+	 * "file hash unchanged" 而跳过。若此前已残留相同哈希则重置为 {@code -1L}；真正落账交由
+	 * {@code BatchHotswapExecutor} 在重定义成功后完成。
+	 */
+	private static void clearStaleDiskHash(String className, long diskHash) {
+		long key = CRC64.hashString(className);
+		synchronized (fileDiskHashes) {
+			if (fileDiskHashes.get(key) == diskHash) {
+				fileDiskHashes.put(key, -1L);
+			}
+		}
 	}
 
 	/**

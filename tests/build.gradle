@@ -1431,6 +1431,36 @@ tasks.register("fingerprintDiskHashProbe", JavaExec) {
 	}
 }
 
+tasks.register("initialSyncProbe", JavaExec) {
+	group = "verification"
+	description = "首次同步 E2E 探针 (InitialSyncProbe)：使用正式 ShadowJar Agent 在真实 JBR 上覆盖 3 种入口 + 负对照 + 门禁保持"
+	dependsOn classes
+	dependsOn project(":core").tasks.named("shadowJar")
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = "InitialSyncProbe"
+	maxHeapSize = "1g"
+	def jbrHome = (project.findProperty("p05.jbr") as String)
+		?: System.getenv("JBR_HOME") ?: System.getenv("JAVA_HOME_DCEVM") ?: System.getenv("JAVA_HOME_21_X64")
+	if (jbrHome != null) {
+		def javaBin = new File(jbrHome, probeIsWindows ? "bin/java.exe" : "bin/java")
+		if (javaBin.exists()) {
+			executable = javaBin.absolutePath
+			javaLauncher.set((JavaLauncher) null)
+		}
+	}
+	doFirst {
+		jvmArgs "-javaagent:${coreAgentJarPath.get()}",
+		        "-XX:+IgnoreUnrecognizedVMOptions",
+		        "-XX:+AllowEnhancedClassRedefinition",
+		        "-Dremold.plugins=__probe_none__",
+		        "-Dremold.agent.file_shake_ms=150",
+		        "--add-exports", "java.base/jdk.internal.misc=ALL-UNNAMED",
+		        "--add-exports", "java.base/jdk.internal.reflect=ALL-UNNAMED",
+		        "--add-exports", "java.base/jdk.internal.loader=ALL-UNNAMED",
+		        "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8"
+	}
+}
+
 tasks.register("initDriftNoiseProbe", JavaExec) {
 	group = "verification"
 	description = "L0 具名类 int x=1 -> 2 的实际 warn 输出"

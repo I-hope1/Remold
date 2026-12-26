@@ -104,6 +104,7 @@ public final class AdversarialHardeningProbe {
 		testCmX21WriteTargetThenThrowBeforeMigGen();
 		testCmX22FaultBetweenTargetFieldsNoPrematureMigGen();
 		testCmX23PartialSuccessThenDifferentFunctionInR2();
+		testCmX23cInlineSameNameModifiedBodyRejectedByStrictSamePlan();
 		testCmX24AbortV2ThenSwitchTargetToV3();
 		testCmX25ConstructorBlockedAcrossStageABC();
 		testCmX26LateStageBFieldHandleVsStageCLayoutShift();
@@ -391,6 +392,147 @@ public final class AdversarialHardeningProbe {
 			check("[CM-X23b] RESUME_PARTIAL skipped 4 already-completed R1 instances (r2Calls==6, 4 R1 + 6 R2) (" + r2b + ")",
 				r2b.status() == Status.APPLIED && r2b.windowSkipped() == 4 && r2b.migratedCount() == 6
 					&& r2bCalls.get() == 6 && r1Labels == 4 && r2Labels == 6);
+		}
+	}
+
+	// ---- CM-X23c: Inline @RemoldMigration partial success -> R2 modifies body of SAME-NAMED method ----
+	private static void testCmX23cInlineSameNameModifiedBodyRejectedByStrictSamePlan() throws Exception {
+		System.out.println("\n--- [CM-X23c] Inline @RemoldMigration Partial Success -> R2 Modified Same-Named Method Body ---");
+		String clsName = "probe.hard.InlineDrift23";
+		byte[] v1 = compileSingle(clsName, """
+			package probe.hard;
+			public class InlineDrift23 {
+				public int id;
+				public InlineDrift23(int id) { this.id = id; }
+				public String view() { return "V1:" + id; }
+			}
+			""");
+		byte[] v2R1 = compileSingle(clsName, """
+			package probe.hard;
+			import remold.annotation.RemoldMigration;
+			import remold.migration.MigrationContext;
+			import remold.migration.MigrationResult;
+			import remold.migration.OldStateSnapshot;
+			public class InlineDrift23 {
+				public int id;
+				public String label;
+				public InlineDrift23(int id) { this.id = id; this.label = "ctor"; }
+				public String view() { return "V2:" + id + ":" + label; }
+				@RemoldMigration(
+					reads = { "id:I" },
+					writes = { "label:Ljava/lang/String;" },
+					chunked = true
+				)
+				private static MigrationResult migrate(OldStateSnapshot old, MigrationContext ctx) {
+					int v = old.getInt("id");
+					if (ctx.instanceIndex() >= Integer.getInteger("remold.probe.x23c.failFrom", 4)) {
+						throw new IllegalStateException("inline R1 failure at idx=" + ctx.instanceIndex());
+					}
+					return MigrationResult.builder().setRef("label", "R1-" + v).build();
+				}
+			}
+			""");
+		// Same method name `migrate`, same reads/writes, same schema pair, DIFFERENT method body!
+		byte[] v2R2ModifiedBody = compileSingle(clsName, """
+			package probe.hard;
+			import remold.annotation.RemoldMigration;
+			import remold.migration.MigrationContext;
+			import remold.migration.MigrationResult;
+			import remold.migration.OldStateSnapshot;
+			public class InlineDrift23 {
+				public int id;
+				public String label;
+				public InlineDrift23(int id) { this.id = id; this.label = "ctor"; }
+				public String view() { return "V2:" + id + ":" + label; }
+				@RemoldMigration(
+					reads = { "id:I" },
+					writes = { "label:Ljava/lang/String;" },
+					chunked = true
+				)
+				private static MigrationResult migrate(OldStateSnapshot old, MigrationContext ctx) {
+					int calls = Integer.getInteger("remold.probe.x23c.r2Calls", 0) + 1;
+					System.setProperty("remold.probe.x23c.r2Calls", Integer.toString(calls));
+					int v = old.getInt("id");
+					return MigrationResult.builder().setRef("label", "R2-" + v).build();
+				}
+			}
+			""");
+		// Positive control: UNCHANGED `migrate` method body, only unrelated `view()` method changed.
+		byte[] v2R2SameBodyUnrelatedEdit = compileSingle(clsName, """
+			package probe.hard;
+			import remold.annotation.RemoldMigration;
+			import remold.migration.MigrationContext;
+			import remold.migration.MigrationResult;
+			import remold.migration.OldStateSnapshot;
+			public class InlineDrift23 {
+				public int id;
+				public String label;
+				public InlineDrift23(int id) { this.id = id; this.label = "ctor"; }
+				public String view() { return "V2-EDITED:" + id + ":" + label; }
+				@RemoldMigration(
+					reads = { "id:I" },
+					writes = { "label:Ljava/lang/String;" },
+					chunked = true
+				)
+				private static MigrationResult migrate(OldStateSnapshot old, MigrationContext ctx) {
+					int v = old.getInt("id");
+					if (ctx.instanceIndex() >= Integer.getInteger("remold.probe.x23c.failFrom", 4)) {
+						throw new IllegalStateException("inline R1 failure at idx=" + ctx.instanceIndex());
+					}
+					return MigrationResult.builder().setRef("label", "R1-" + v).build();
+				}
+			}
+			""");
+
+		ClassLoader loader = new MapLoader(Map.of(clsName, v1));
+		Class<?> cls = Class.forName(clsName, true, loader);
+		Constructor<?> ctor = cls.getConstructor(int.class);
+		List<Object> items = new ArrayList<>();
+		for (int i = 0; i < 12; i++) items.add(ctor.newInstance(i));
+
+		System.setProperty("remold.probe.x23c.failFrom", "4");
+		System.setProperty("remold.probe.x23c.r2Calls", "0");
+		try {
+			MigrationReport r1 = CustomMigrationEngine.execute(cls, v1, v2R1, inst);
+			check("[CM-X23c] R1 inline chunked migration partially committed 4/12 then aborted (" + r1 + ")",
+				r1.status() == Status.ABORTED_EXECUTION && r1.migratedCount() == 4
+					&& r1.stageAApplied() && !r1.stageCApplied());
+
+			// R2 with modified body of SAME-NAMED inline method -> MUST be rejected under default STRICT_SAME_PLAN!
+			MigrationReport r2Mod = CustomMigrationEngine.execute(cls, v1, v2R2ModifiedBody, inst);
+			Field fLabel = cls.getField("label");
+			int r1AfterMod = 0;
+			int r2AfterMod = 0;
+			int nullAfterMod = 0;
+			for (Object it : items) {
+				String lbl = (String) fLabel.get(it);
+				if (lbl == null) nullAfterMod++;
+				else if (lbl.startsWith("R1-")) r1AfterMod++;
+				else if (lbl.startsWith("R2-")) r2AfterMod++;
+			}
+			int r2Calls = Integer.getInteger("remold.probe.x23c.r2Calls", 0);
+			check("[CM-X23c-1] STRICT_SAME_PLAN rejects modified same-named inline method body (" + r2Mod.status()
+				+ ", r2Calls=" + r2Calls + ", r1=" + r1AfterMod + ", r2=" + r2AfterMod
+				+ ", null=" + nullAfterMod + ")",
+				r2Mod.status() == Status.REJECTED_RECOVERY_PLAN_DRIFT
+					&& r2Calls == 0
+					&& r1AfterMod == 4 && r2AfterMod == 0 && nullAfterMod == 8);
+
+			// Positive control: clear transient failure and retry with UNCHANGED migrate body (only unrelated method edited).
+			System.setProperty("remold.probe.x23c.failFrom", "100");
+			MigrationReport r2Same = CustomMigrationEngine.execute(cls, v1, v2R2SameBodyUnrelatedEdit, inst);
+			Field fLabelAfter = cls.getField("label");
+			int allR1Count = 0;
+			for (int i = 0; i < items.size(); i++) {
+				if (("R1-" + i).equals(fLabelAfter.get(items.get(i)))) allR1Count++;
+			}
+			check("[CM-X23c-2] STRICT_SAME_PLAN allows unchanged inline body (with unrelated edit) and completes remaining 8 ("
+				+ r2Same + ", allR1=" + allR1Count + ")",
+				r2Same.status() == Status.APPLIED && r2Same.stageCApplied()
+					&& r2Same.windowSkipped() == 4 && r2Same.migratedCount() == 8 && allR1Count == 12);
+		} finally {
+			System.clearProperty("remold.probe.x23c.failFrom");
+			System.clearProperty("remold.probe.x23c.r2Calls");
 		}
 	}
 

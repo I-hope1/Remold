@@ -192,4 +192,152 @@ class ChangesetRevertTest {
 		assertTrue(plan.targets().containsKey("a/B"));
 		assertNotEquals(plan.targets().get("a/A").effHash(), plan.targets().get("a/B").effHash());
 	}
+
+	/**
+	 * R03 (default 32-gen window): seq 1 modifies Foo (Eff_0 -> A1), seq 2..32 modify only Z,
+	 * and seq 33 modifies Foo -> A2 (evicting seq 1 from the 32-generation window).
+	 * Reverting to seq 32 MUST restore A1 (GENERATION), NEVER silently fall back to Eff_0.
+	 */
+	@Test
+	void defaultWindowEvictionRestoresEvictedPriorGenerationNotEff0() {
+		assertEquals(32, ChangesetLog.window(), "precondition: default window is 32");
+		ChangesetLog log = ChangesetLog.INSTANCE;
+		byte[] fooEff0 = bytes("foo-eff0");
+		byte[] fooA1 = bytes("foo-A1");
+		byte[] fooA2 = bytes("foo-A2");
+
+		commit(log, "r1", "p/Foo", fooEff0, fooA1);
+		for (int i = 2; i <= 32; i++) {
+			commit(log, "r" + i, "p/Z", i == 2 ? bytes("z-eff0") : null, bytes("z-" + i));
+		}
+		commit(log, "r33", "p/Foo", fooA2);
+
+		assertEquals(32, log.size(SCOPE), "precondition: window holds 32 generations");
+		assertTrue(log.bySeq(SCOPE, 1L).isEmpty(), "precondition: seq 1 was evicted by seq 33");
+		assertTrue(log.bySeq(SCOPE, 32L).isPresent(), "precondition: seq 32 is still in window");
+		assertEquals(33L, log.head(SCOPE).orElseThrow().seq(), "precondition: head is seq 33");
+
+		ChangesetLog.RevertPlan plan = log.revertPlan(SCOPE, 32L);
+		assertEquals(1, plan.targets().size(), "only Foo changed in (32, 33]");
+		ChangesetLog.RevertTarget foo = plan.targets().get("p/Foo");
+		assertEquals(ChangesetLog.RevertTargetKind.GENERATION, foo.kind(),
+		 "Foo was modified at evicted seq 1, so seq 32 must restore GENERATION A1, not EFF0");
+		assertArrayEquals(fooA1, foo.bytes(),
+		 "reverting to seq 32 must restore A1 bytes, not Eff_0");
+		assertEquals(ChangesetLog.effSha256(fooA1), foo.effHash());
+	}
+
+	/**
+	 * R03 (small window=2 contrast): verifies evicted-frontier restoration AND fail-closed refusal
+	 * when targetSeq is older than the evicted window floor or when frontier bytes were dropped.
+	 */
+	@Test
+	void smallWindowEvictedFrontierRestoresPriorGenerationAndFailsClosedWhenUnavailable() {
+		System.setProperty("remold.vcs.changeset_window", "2");
+		assertEquals(2, ChangesetLog.window(), "precondition: window overridden to 2");
+
+		ChangesetLog log = ChangesetLog.INSTANCE;
+		byte[] fooEff0 = bytes("foo-eff0");
+		byte[] fooA1 = bytes("foo-A1");
+		byte[] fooA2 = bytes("foo-A2");
+
+		commit(log, "r1", "p/Foo", fooEff0, fooA1);
+		commit(log, "r2", "p/Z", bytes("z-eff0"), bytes("z-1"));
+		commit(log, "r3", "p/Foo", fooA2);
+
+		assertEquals(2, log.size(SCOPE), "precondition: window size is 2");
+		assertTrue(log.bySeq(SCOPE, 1L).isEmpty(), "precondition: seq 1 was evicted");
+
+		ChangesetLog.RevertPlan toTwo = log.revertPlan(SCOPE, 2L);
+		ChangesetLog.RevertTarget foo = toTwo.targets().get("p/Foo");
+		assertEquals(ChangesetLog.RevertTargetKind.GENERATION, foo.kind(),
+		 "evicted pre-window modification must resolve as GENERATION, not EFF0");
+		assertArrayEquals(fooA1, foo.bytes(), "must restore A1 from evicted frontier");
+
+		// Target older than the window floor (evicted seq 1) must be refused fail-closed.
+		ChangesetLog.NotRevertableException evictedTarget = assertThrows(
+		 ChangesetLog.NotRevertableException.class,
+		 () -> log.revertPlan(SCOPE, 1L));
+		assertEquals(Changeset.Availability.ADDRESSABLE, evictedTarget.level());
+		assertTrue(evictedTarget.getMessage().contains("NOT_REVERTABLE"));
+
+		// Frontier bytes unavailable (dropped by eff_bytes budget) while Eff_0 IS still retained:
+		// MUST refuse fail-closed rather than silently falling back to Eff_0!
+		log.reset();
+		System.setProperty("remold.vcs.eff_bytes", "64");
+		byte[] largeA1 = bytes("A".repeat(128));
+		commit(log, "r1", "p/Foo", fooEff0, largeA1);
+		commit(log, "r2", "p/Z", bytes("z0"), bytes("z1"));
+		commit(log, "r3", "p/Foo", fooA2);
+
+		assertTrue(log.bySeq(SCOPE, 1L).isEmpty(), "precondition: seq 1 was evicted");
+		assertTrue(log.effDroppedCount() > 0, "precondition: largeA1 exceeded eff_bytes budget and was dropped");
+
+		ChangesetLog.NotRevertableException missingFrontier = assertThrows(
+		 ChangesetLog.NotRevertableException.class,
+		 () -> log.revertPlan(SCOPE, 2L),
+		 "missing evicted-frontier bytes must refuse fail-closed, never fall back to Eff_0");
+		assertEquals(Changeset.Availability.REPLAYABLE, missingFrontier.level());
+		assertTrue(missingFrontier.missingClasses().contains("p/Foo"),
+		 "refusal must identify p/Foo as missing: " + missingFrontier.missingClasses());
+	}
+
+	/**
+	 * R03 negative control: a class genuinely modified for the FIRST time at seq 33 (never touched
+	 * in seq 1..32, even though seq 1 was evicted) must still cleanly revert to EFF0.
+	 */
+	@Test
+	void firstTimeClassAfterWindowEvictionStillRevertsToEff0() {
+		assertEquals(32, ChangesetLog.window(), "precondition: default window is 32");
+		ChangesetLog log = ChangesetLog.INSTANCE;
+		for (int i = 1; i <= 32; i++) {
+			commit(log, "r" + i, "p/Z", i == 1 ? bytes("z-eff0") : null, bytes("z-" + i));
+		}
+		byte[] freshEff0 = bytes("fresh-eff0");
+		byte[] freshV1 = bytes("fresh-v1");
+		commit(log, "r33", "p/Fresh", freshEff0, freshV1);
+
+		assertEquals(32, log.size(SCOPE), "precondition: window holds 32 generations");
+		assertTrue(log.bySeq(SCOPE, 1L).isEmpty(), "precondition: seq 1 was evicted");
+
+		ChangesetLog.RevertPlan plan = log.revertPlan(SCOPE, 32L);
+		assertEquals(1, plan.targets().size());
+		ChangesetLog.RevertTarget fresh = plan.targets().get("p/Fresh");
+		assertEquals(ChangesetLog.RevertTargetKind.EFF0, fresh.kind(),
+		 "a class never modified at or before seq 32 must still revert to EFF0");
+		assertArrayEquals(freshEff0, fresh.bytes());
+	}
+
+	/**
+	 * In-window forward-revert to Eff_0 must resolve with RevertTargetKind.EFF0 (symmetric with
+	 * evictedFrontiers): if seq 1 edits Z, seq 2 introduces Foo (Eff_0 -> V1), seq 3 forward-reverts
+	 * to seq 1 (restoring Foo to Eff_0), and seq 4 edits Foo -> V2, then reverting to in-window seq 3
+	 * must classify Foo as EFF0 (not GENERATION, which would fail AlignmentMetaStore.hasGeneration).
+	 */
+	@Test
+	void inWindowForwardRevertToEff0PreservesEff0TargetKind() {
+		ChangesetLog log = ChangesetLog.INSTANCE;
+		byte[] fooEff0 = bytes("foo-eff0");
+		byte[] fooV1 = bytes("foo-v1");
+		byte[] fooV2 = bytes("foo-v2");
+
+		commit(log, "r1", "p/Z", bytes("z-eff0"), bytes("z-v1"));
+		commit(log, "r2", "p/Foo", fooEff0, fooV1);
+
+		ChangesetLog.RevertPlan toOne = log.revertPlan(SCOPE, 1L);
+		assertEquals(ChangesetLog.RevertTargetKind.EFF0, toOne.targets().get("p/Foo").kind());
+		Changeset forward = log.appendForwardRevert(SCOPE, toOne, "revert-to-1",
+		 Changeset.currentAlgoVersion(), "", Changeset.PatchTiming.AFTER_COMMIT);
+		assertEquals(3L, forward.seq());
+
+		commit(log, "r4", "p/Foo", fooV2);
+		assertTrue(log.bySeq(SCOPE, 3L).isPresent(), "precondition: forward-revert seq 3 is still in window");
+
+		ChangesetLog.RevertPlan toForward = log.revertPlan(SCOPE, 3L);
+		ChangesetLog.RevertTarget foo = toForward.targets().get("p/Foo");
+		assertEquals(ChangesetLog.RevertTargetKind.EFF0, foo.kind(),
+		 "in-window forward-revert entry at Eff_0 must resolve as EFF0, not GENERATION");
+		assertArrayEquals(fooEff0, foo.bytes());
+		assertEquals(ChangesetLog.effSha256(fooEff0), foo.effHash());
+	}
 }

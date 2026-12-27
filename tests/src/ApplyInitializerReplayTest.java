@@ -30,7 +30,12 @@ public class ApplyInitializerReplayTest {
 		for (String cls : new String[]{
 			"ahr1.Turret", "ahp1.Turret", "ahnw1.Turret", "ahnc1.Turret", "ahref1.Turret",
 			"ahfin1.Turret", "ahdesc1.Turret", "ahmulti1.Turret", "ahkind1.Turret", "ahsetter1.Turret",
-			"ahold1.Turret", "ahinit1.Turret"}) {
+			"ahold1.Turret", "ahinit1.Turret",
+			"ahr4a1.Turret", "ahr4a2.Turret", "ahr4b1.Turret", "ahr4b2.Turret",
+			"ahr4c1.Turret", "ahr4c2.Turret", "ahr4c3.Turret",
+			"ahr5a1.Turret", "ahr5a2.Turret", "ahr5a3.Turret",
+			"ahr5b1.Turret", "ahr5b2.Turret", "ahr5b3.Turret", "ahr5b4.Turret",
+			"ahrctrl1.Turret"}) {
 			RemoldAgent.bytecodeCache.remove(cls);
 		}
 	}
@@ -410,6 +415,461 @@ public class ApplyInitializerReplayTest {
 		Plan plan = planFor(pkg, a, b);
 		assertTrue(plan.fields().isEmpty(), "no apply write site: " + plan.fields());
 		assertTrue(plan.notices().isEmpty(), "no notice for a plain holder: " + plan.notices());
+	}
+
+	// ------------------------------------------------------------------------------------------------
+	// R04: repeated PUTFIELD writes to the same field in straight-line <clinit>.
+	// ------------------------------------------------------------------------------------------------
+	@Test
+	void repeatedPutFieldUsesFinalConstant() throws Exception {
+		// R04a-1: old x = 1, new x = 20; x = 10 -> must replay 10 (not 20).
+		String pkg1 = "ahr4a1";
+		System.setProperty(PROPERTY, pkg1 + ".Blocks");
+		Map<String, String> a1 = Map.of(
+			pkg1 + ".Turret", "package ahr4a1; public class Turret { public int health; public Turret(String n) { } }",
+			pkg1 + ".Blocks", """
+				package ahr4a1;
+				public class Blocks {
+				    public static final Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 1; duo = t; }
+				}
+				""");
+		Map<String, String> b1 = Map.of(
+			pkg1 + ".Turret", a1.get(pkg1 + ".Turret"),
+			pkg1 + ".Blocks", """
+				package ahr4a1;
+				public class Blocks {
+				    public static final Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 20; t.health = 10; duo = t; }
+				}
+				""");
+		Plan plan1 = planFor(pkg1, a1, b1);
+		assertTrue(plan1.notices().isEmpty(), "unexpected notices: " + plan1.notices());
+		assertEquals(1, plan1.fields().size(), "one field must be planned: " + plan1.fields());
+		ApplyInitializerReplay.ReplayField field1 = plan1.fields().get("duo -> ahr4a1.Turret.health");
+		assertNotNull(field1, "missing health replay: " + plan1.fields());
+		assertEquals(Integer.valueOf(1), field1.expected(), "expected old value must be 1");
+		assertEquals(Integer.valueOf(10), field1.newRaw(), "final new value must be 10 (not 20)");
+		assertEquals("replayed", plan1.decisions().get(field1.key()));
+
+		// R04a-2: old x = 10, new x = 20; x = 10 -> effective value unchanged, NO drift / NO replay!
+		String pkg2 = "ahr4a2";
+		System.setProperty(PROPERTY, pkg2 + ".Blocks");
+		Map<String, String> a2 = Map.of(
+			pkg2 + ".Turret", "package ahr4a2; public class Turret { public int health; public Turret(String n) { } }",
+			pkg2 + ".Blocks", """
+				package ahr4a2;
+				public class Blocks {
+				    public static final Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 10; duo = t; }
+				}
+				""");
+		Map<String, String> b2 = Map.of(
+			pkg2 + ".Turret", a2.get(pkg2 + ".Turret"),
+			pkg2 + ".Blocks", """
+				package ahr4a2;
+				public class Blocks {
+				    public static final Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 20; t.health = 10; duo = t; }
+				}
+				""");
+		Plan plan2 = planFor(pkg2, a2, b2);
+		assertTrue(plan2.fields().isEmpty(), "effective value is unchanged (10 -> 10), must not replay 20: " + plan2.fields());
+		assertTrue(plan2.decisions().isEmpty(), "no decision when effective value is unchanged: " + plan2.decisions());
+		assertTrue(plan2.notices().isEmpty(), "no notice when effective value is unchanged: " + plan2.notices());
+	}
+
+	@Test
+	void repeatedPutFieldOverwrittenByNonConstantIsRefused() throws Exception {
+		// R04b-1: old x = 1, new x = 20; x = nonConstant() -> must NOT replay 20!
+		String pkg1 = "ahr4b1";
+		System.setProperty(PROPERTY, pkg1 + ".Blocks");
+		Map<String, String> a1 = Map.of(
+			pkg1 + ".Turret", "package ahr4b1; public class Turret { public int health; public Turret(String n) { } }",
+			pkg1 + ".Blocks", """
+				package ahr4b1;
+				public class Blocks {
+				    static int compute() { return 42; }
+				    public static final Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 1; duo = t; }
+				}
+				""");
+		Map<String, String> b1 = Map.of(
+			pkg1 + ".Turret", a1.get(pkg1 + ".Turret"),
+			pkg1 + ".Blocks", """
+				package ahr4b1;
+				public class Blocks {
+				    static int compute() { return 42; }
+				    public static final Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 20; t.health = compute(); duo = t; }
+				}
+				""");
+		Plan plan1 = planFor(pkg1, a1, b1);
+		assertTrue(plan1.fields().isEmpty(), "earlier constant overwritten by non-constant must not replay: " + plan1.fields());
+		assertTrue(plan1.decisions().isEmpty(), "refused non-constant must not be recorded as replayed: " + plan1.decisions());
+		assertTrue(plan1.notices().stream().anyMatch(n -> n.contains("not a compile-time constant")),
+			"expected constant-refusal notice, actual=" + plan1.notices());
+
+		// R04b-2: old x = 1, new x = nonConstant(); x = 10 -> straight-line unconditional final constant 10.
+		String pkg2 = "ahr4b2";
+		System.setProperty(PROPERTY, pkg2 + ".Blocks");
+		Map<String, String> a2 = Map.of(
+			pkg2 + ".Turret", "package ahr4b2; public class Turret { public int health; public Turret(String n) { } }",
+			pkg2 + ".Blocks", """
+				package ahr4b2;
+				public class Blocks {
+				    static int compute() { return 42; }
+				    public static final Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 1; duo = t; }
+				}
+				""");
+		Map<String, String> b2 = Map.of(
+			pkg2 + ".Turret", a2.get(pkg2 + ".Turret"),
+			pkg2 + ".Blocks", """
+				package ahr4b2;
+				public class Blocks {
+				    static int compute() { return 42; }
+				    public static final Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = compute(); t.health = 10; duo = t; }
+				}
+				""");
+		Plan plan2 = planFor(pkg2, a2, b2);
+		assertTrue(plan2.notices().isEmpty(), "unexpected notices: " + plan2.notices());
+		assertEquals(1, plan2.fields().size(), "final unconditional constant 10 should replay: " + plan2.fields());
+		assertEquals(Integer.valueOf(10), plan2.fields().get("duo -> ahr4b2.Turret.health").newRaw());
+	}
+
+	@Test
+	void repeatedPutFieldInOldClinitUsesFinalOldConstant() throws Exception {
+		// R04c-1: old x = 1; x = 5, new x = 1; x = 10 -> expected = 5, new = 10.
+		String pkg1 = "ahr4c1";
+		System.setProperty(PROPERTY, pkg1 + ".Blocks");
+		Map<String, String> a1 = Map.of(
+			pkg1 + ".Turret", "package ahr4c1; public class Turret { public int health; public Turret(String n) { } }",
+			pkg1 + ".Blocks", """
+				package ahr4c1;
+				public class Blocks {
+				    public static final Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 1; t.health = 5; duo = t; }
+				}
+				""");
+		Map<String, String> b1 = Map.of(
+			pkg1 + ".Turret", a1.get(pkg1 + ".Turret"),
+			pkg1 + ".Blocks", """
+				package ahr4c1;
+				public class Blocks {
+				    public static final Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 1; t.health = 10; duo = t; }
+				}
+				""");
+		Plan plan1 = planFor(pkg1, a1, b1);
+		assertTrue(plan1.notices().isEmpty(), "unexpected notices: " + plan1.notices());
+		assertEquals(1, plan1.fields().size(), "one field must be planned: " + plan1.fields());
+		ApplyInitializerReplay.ReplayField field1 = plan1.fields().get("duo -> ahr4c1.Turret.health");
+		assertNotNull(field1);
+		assertEquals(Integer.valueOf(5), field1.expected(), "old effective value must be 5 (not 1)");
+		assertEquals(Integer.valueOf(10), field1.newRaw(), "new effective value must be 10 (not 1)");
+
+		// R04c-2: old x = 1; x = 5, new x = 1; x = 5 -> unchanged effective value, NO replay.
+		String pkg2 = "ahr4c2";
+		System.setProperty(PROPERTY, pkg2 + ".Blocks");
+		Map<String, String> a2 = Map.of(
+			pkg2 + ".Turret", "package ahr4c2; public class Turret { public int health; public Turret(String n) { } }",
+			pkg2 + ".Blocks", """
+				package ahr4c2;
+				public class Blocks {
+				    public static final Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 1; t.health = 5; duo = t; }
+				}
+				""");
+		Plan plan2 = planFor(pkg2, a2, a2);
+		assertTrue(plan2.fields().isEmpty(), "same final value (5 -> 5) must not replay earlier write 1: " + plan2.fields());
+		assertTrue(plan2.decisions().isEmpty(), "no decision when final value is unchanged: " + plan2.decisions());
+
+		// R04c-3: old x = 5; x = nonConstant(), new x = 10 -> old effective value is non-constant, refused.
+		String pkg3 = "ahr4c3";
+		System.setProperty(PROPERTY, pkg3 + ".Blocks");
+		Map<String, String> a3 = Map.of(
+			pkg3 + ".Turret", "package ahr4c3; public class Turret { public int health; public Turret(String n) { } }",
+			pkg3 + ".Blocks", """
+				package ahr4c3;
+				public class Blocks {
+				    static int compute() { return 5; }
+				    public static final Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 5; t.health = compute(); duo = t; }
+				}
+				""");
+		Map<String, String> b3 = Map.of(
+			pkg3 + ".Turret", a3.get(pkg3 + ".Turret"),
+			pkg3 + ".Blocks", """
+				package ahr4c3;
+				public class Blocks {
+				    static int compute() { return 5; }
+				    public static final Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 10; duo = t; }
+				}
+				""");
+		Plan plan3 = planFor(pkg3, a3, b3);
+		assertTrue(plan3.fields().isEmpty(), "old value overwritten by non-constant must be refused: " + plan3.fields());
+		assertTrue(plan3.notices().stream().anyMatch(n -> n.contains("not a compile-time constant")),
+			"expected constant-refusal notice, actual=" + plan3.notices());
+	}
+
+	// ------------------------------------------------------------------------------------------------
+	// R05: multi-object / multi-PUTSTATIC writes to the same static dest must poison the ENTIRE dest.
+	// ------------------------------------------------------------------------------------------------
+	@Test
+	void multipleObjectsStoredToSameDestPoisonsEntireDest() throws Exception {
+		// R05a-1: two apply objects both stored to duo -> 0 replay entries (neither 20 nor 30).
+		String pkg1 = "ahr5a1";
+		System.setProperty(PROPERTY, pkg1 + ".Blocks");
+		Map<String, String> a1 = Map.of(
+			pkg1 + ".Turret", "package ahr5a1; public class Turret { public int health; public Turret(String n) { } }",
+			pkg1 + ".Blocks", """
+				package ahr5a1;
+				public class Blocks {
+				    public static Turret duo;
+				    static {
+				        Turret t1 = new Turret("a"); t1.health = 10; duo = t1;
+				        Turret t2 = new Turret("b"); t2.health = 15; duo = t2;
+				    }
+				}
+				""");
+		Map<String, String> b1 = Map.of(
+			pkg1 + ".Turret", a1.get(pkg1 + ".Turret"),
+			pkg1 + ".Blocks", """
+				package ahr5a1;
+				public class Blocks {
+				    public static Turret duo;
+				    static {
+				        Turret t1 = new Turret("a"); t1.health = 20; duo = t1;
+				        Turret t2 = new Turret("b"); t2.health = 30; duo = t2;
+				    }
+				}
+				""");
+		Plan plan1 = planFor(pkg1, a1, b1);
+		assertTrue(plan1.fields().isEmpty(),
+			"conflicting PUTSTATIC to duo must poison entire dest (neither 20 nor 30): " + plan1.fields());
+		assertFalse(plan1.notices().isEmpty(), "expected a refusal notice for conflicting dest writes");
+
+		// R05a-2: three objects stored to duo (checks poisoning is sticky) while independent dest other replays cleanly.
+		String pkg2 = "ahr5a2";
+		System.setProperty(PROPERTY, pkg2 + ".Blocks");
+		Map<String, String> a2 = Map.of(
+			pkg2 + ".Turret", "package ahr5a2; public class Turret { public int health; public Turret(String n) { } }",
+			pkg2 + ".Blocks", """
+				package ahr5a2;
+				public class Blocks {
+				    public static Turret duo;
+				    public static final Turret other;
+				    static {
+				        Turret t1 = new Turret("a"); t1.health = 10; duo = t1;
+				        Turret t2 = new Turret("b"); t2.health = 15; duo = t2;
+				        Turret t3 = new Turret("c"); t3.health = 25; duo = t3;
+				        Turret o = new Turret("o"); o.health = 90; other = o;
+				    }
+				}
+				""");
+		Map<String, String> b2 = Map.of(
+			pkg2 + ".Turret", a2.get(pkg2 + ".Turret"),
+			pkg2 + ".Blocks", """
+				package ahr5a2;
+				public class Blocks {
+				    public static Turret duo;
+				    public static final Turret other;
+				    static {
+				        Turret t1 = new Turret("a"); t1.health = 20; duo = t1;
+				        Turret t2 = new Turret("b"); t2.health = 30; duo = t2;
+				        Turret t3 = new Turret("c"); t3.health = 40; duo = t3;
+				        Turret o = new Turret("o"); o.health = 100; other = o;
+				    }
+				}
+				""");
+		Plan plan2 = planFor(pkg2, a2, b2);
+		assertEquals(1, plan2.fields().size(), "only independent dest other should replay: " + plan2.fields());
+		assertFalse(plan2.fields().containsKey("duo -> ahr5a2.Turret.health"),
+			"poisoned duo must have zero replay entries: " + plan2.fields());
+		assertEquals(Integer.valueOf(100), plan2.fields().get("other -> ahr5a2.Turret.health").newRaw());
+		assertTrue(plan2.notices().stream().anyMatch(n -> n.contains("duo")),
+			"expected notice naming duo, actual=" + plan2.notices());
+
+		// R05a-3: conflict only in old <clinit>, single clean write in new <clinit> -> still rejected!
+		String pkg3 = "ahr5a3";
+		System.setProperty(PROPERTY, pkg3 + ".Blocks");
+		Map<String, String> a3 = Map.of(
+			pkg3 + ".Turret", "package ahr5a3; public class Turret { public int health; public Turret(String n) { } }",
+			pkg3 + ".Blocks", """
+				package ahr5a3;
+				public class Blocks {
+				    public static Turret duo;
+				    static {
+				        Turret t1 = new Turret("a"); t1.health = 10; duo = t1;
+				        Turret t2 = new Turret("b"); t2.health = 15; duo = t2;
+				    }
+				}
+				""");
+		Map<String, String> b3 = Map.of(
+			pkg3 + ".Turret", a3.get(pkg3 + ".Turret"),
+			pkg3 + ".Blocks", """
+				package ahr5a3;
+				public class Blocks {
+				    public static Turret duo;
+				    static {
+				        Turret t1 = new Turret("a"); t1.health = 20; duo = t1;
+				    }
+				}
+				""");
+		Plan plan3 = planFor(pkg3, a3, b3);
+		assertTrue(plan3.fields().isEmpty(),
+			"conflicting PUTSTATIC in old <clinit> must refuse replay: " + plan3.fields());
+		assertFalse(plan3.notices().isEmpty(), "expected notice for old <clinit> conflict");
+	}
+
+	@Test
+	void destOverwrittenByNullOrOtherRefPoisonsDest() throws Exception {
+		// R05b-1: new <clinit> writes duo = t1; duo = null; -> must poison duo!
+		String pkg1 = "ahr5b1";
+		System.setProperty(PROPERTY, pkg1 + ".Blocks");
+		Map<String, String> a1 = Map.of(
+			pkg1 + ".Turret", "package ahr5b1; public class Turret { public int health; public Turret(String n) { } }",
+			pkg1 + ".Blocks", """
+				package ahr5b1;
+				public class Blocks {
+				    public static Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 10; duo = t; }
+				}
+				""");
+		Map<String, String> b1 = Map.of(
+			pkg1 + ".Turret", a1.get(pkg1 + ".Turret"),
+			pkg1 + ".Blocks", """
+				package ahr5b1;
+				public class Blocks {
+				    public static Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 20; duo = t; duo = null; }
+				}
+				""");
+		Plan plan1 = planFor(pkg1, a1, b1);
+		assertTrue(plan1.fields().isEmpty(),
+			"dest overwritten by null must be rejected: " + plan1.fields());
+		assertTrue(plan1.notices().stream().anyMatch(n -> n.contains("duo")),
+			"expected notice naming duo, actual=" + plan1.notices());
+
+		// R05b-2: new <clinit> writes duo = t1; duo = fallback; -> must poison duo!
+		String pkg2 = "ahr5b2";
+		System.setProperty(PROPERTY, pkg2 + ".Blocks");
+		Map<String, String> a2 = Map.of(
+			pkg2 + ".Turret", "package ahr5b2; public class Turret { public int health; public Turret(String n) { } }",
+			pkg2 + ".Blocks", """
+				package ahr5b2;
+				public class Blocks {
+				    static Turret fallback = new Turret("fb");
+				    public static Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 10; duo = t; }
+				}
+				""");
+		Map<String, String> b2 = Map.of(
+			pkg2 + ".Turret", a2.get(pkg2 + ".Turret"),
+			pkg2 + ".Blocks", """
+				package ahr5b2;
+				public class Blocks {
+				    static Turret fallback = new Turret("fb");
+				    public static Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 20; duo = t; duo = fallback; }
+				}
+				""");
+		Plan plan2 = planFor(pkg2, a2, b2);
+		assertTrue(plan2.fields().isEmpty(),
+			"dest overwritten by another reference must be rejected: " + plan2.fields());
+		assertTrue(plan2.notices().stream().anyMatch(n -> n.contains("duo")),
+			"expected notice naming duo, actual=" + plan2.notices());
+
+		// R05b-3: new <clinit> writes duo = t1; duo = new Turret("plain"); (2nd has no apply writes) -> must poison duo!
+		String pkg3 = "ahr5b3";
+		System.setProperty(PROPERTY, pkg3 + ".Blocks");
+		Map<String, String> a3 = Map.of(
+			pkg3 + ".Turret", "package ahr5b3; public class Turret { public int health; public Turret(String n) { } }",
+			pkg3 + ".Blocks", """
+				package ahr5b3;
+				public class Blocks {
+				    public static Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 10; duo = t; }
+				}
+				""");
+		Map<String, String> b3 = Map.of(
+			pkg3 + ".Turret", a3.get(pkg3 + ".Turret"),
+			pkg3 + ".Blocks", """
+				package ahr5b3;
+				public class Blocks {
+				    public static Turret duo;
+				    static {
+				        Turret t = new Turret("duo"); t.health = 20; duo = t;
+				        duo = new Turret("plain");
+				    }
+				}
+				""");
+		Plan plan3 = planFor(pkg3, a3, b3);
+		assertTrue(plan3.fields().isEmpty(),
+			"dest overwritten by plain new object must be rejected: " + plan3.fields());
+		assertTrue(plan3.notices().stream().anyMatch(n -> n.contains("duo")),
+			"expected notice naming duo, actual=" + plan3.notices());
+
+		// R05b-4: old <clinit> writes duo = t1; duo = null; new <clinit> writes duo = t1; -> must poison duo!
+		String pkg4 = "ahr5b4";
+		System.setProperty(PROPERTY, pkg4 + ".Blocks");
+		Map<String, String> a4 = Map.of(
+			pkg4 + ".Turret", "package ahr5b4; public class Turret { public int health; public Turret(String n) { } }",
+			pkg4 + ".Blocks", """
+				package ahr5b4;
+				public class Blocks {
+				    public static Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 10; duo = t; duo = null; }
+				}
+				""");
+		Map<String, String> b4 = Map.of(
+			pkg4 + ".Turret", a4.get(pkg4 + ".Turret"),
+			pkg4 + ".Blocks", """
+				package ahr5b4;
+				public class Blocks {
+				    public static Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 20; duo = t; }
+				}
+				""");
+		Plan plan4 = planFor(pkg4, a4, b4);
+		assertTrue(plan4.fields().isEmpty(),
+			"old dest overwritten by null must be rejected: " + plan4.fields());
+		assertFalse(plan4.notices().isEmpty(), "expected refusal notice for old <clinit> overwrite");
+	}
+
+	@Test
+	void positiveControlSingleObjectSingleDestCleanDrift() throws Exception {
+		String pkg = "ahrctrl1";
+		System.setProperty(PROPERTY, pkg + ".Blocks");
+		Map<String, String> a = Map.of(
+			pkg + ".Turret", "package ahrctrl1; public class Turret { public int health; public Turret(String n) { } }",
+			pkg + ".Blocks", """
+				package ahrctrl1;
+				public class Blocks {
+				    public static final Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 1; duo = t; }
+				}
+				""");
+		Map<String, String> b = Map.of(
+			pkg + ".Turret", a.get(pkg + ".Turret"),
+			pkg + ".Blocks", """
+				package ahrctrl1;
+				public class Blocks {
+				    public static final Turret duo;
+				    static { Turret t = new Turret("duo"); t.health = 20; duo = t; }
+				}
+				""");
+		Plan plan = planFor(pkg, a, b);
+		assertTrue(plan.notices().isEmpty(), "unexpected notices: " + plan.notices());
+		assertEquals(1, plan.fields().size(), "single clean drift must replay: " + plan.fields());
+		ApplyInitializerReplay.ReplayField field = plan.fields().get("duo -> ahrctrl1.Turret.health");
+		assertNotNull(field);
+		assertEquals(Integer.valueOf(1), field.expected());
+		assertEquals(Integer.valueOf(20), field.newRaw());
+		assertEquals("replayed", plan.decisions().get(field.key()));
 	}
 
 	// ==================== fixture helpers ====================

@@ -177,8 +177,13 @@ public final class ApplyInitializerReplay {
 			String dest = shape.dest();
 			ObjectShape old = oldShape.objects().get(dest);
 			if (old == null) {
-				notices.add("static field " + dest + " is not written by the old <clinit>;"
-				            + " the live value is unknown; not replayed");
+				if (oldShape.poisonedDests().contains(dest)) {
+					notices.add("old <clinit>: static field " + dest
+					            + " is written multiple times; unique provenance is not proven; not replayed");
+				} else {
+					notices.add("static field " + dest + " is not written by the old <clinit>;"
+					            + " the live value is unknown; not replayed");
+				}
 				continue;
 			}
 			if (!old.destDesc().equals(shape.destDesc())) {
@@ -197,7 +202,7 @@ public final class ApplyInitializerReplay {
 			Map<String, Write> oldWrites = writesByField(old.alloc());
 			Map<String, Write> newWrites = writesByField(shape.alloc());
 			String target = shape.alloc().type;
-			for (Write write : shape.alloc().writes) {
+			for (Write write : newWrites.values()) {
 				String suffix = fieldKey(write.insn());
 				String key = dest + " -> " + target.replace('/', '.') + "." + write.insn().name;
 				Write oldWrite = oldWrites.get(suffix);
@@ -242,7 +247,7 @@ public final class ApplyInitializerReplay {
 				decisions.put(key, "replayed");
 			}
 
-			for (Write oldWrite : old.alloc().writes) {
+			for (Write oldWrite : oldWrites.values()) {
 				if (newWrites.containsKey(fieldKey(oldWrite.insn()))) continue;
 				notices.add("static field " + dest + "." + oldWrite.insn().name
 				            + ": the new <clinit> no longer writes this field;"
@@ -272,6 +277,10 @@ public final class ApplyInitializerReplay {
 		return null;
 	}
 
+	/**
+	 * Collapse straight-line {@code PUTFIELD} writes on one allocation by field key so later
+	 * assignments supersede earlier ones and only the final effective write per field survives.
+	 */
 	private static Map<String, Write> writesByField(Alloc alloc) {
 		Map<String, Write> out = new LinkedHashMap<>();
 		for (Write write : alloc.writes) out.put(fieldKey(write.insn()), write);
@@ -394,8 +403,8 @@ public final class ApplyInitializerReplay {
 	private record ObjectShape(String dest, String destDesc, int destAccess, Alloc alloc) {
 	}
 
-	private record Shape(Map<String, ObjectShape> objects, List<String> notices) {
-		static final Shape EMPTY = new Shape(Map.of(), List.of());
+	private record Shape(Map<String, ObjectShape> objects, Set<String> poisonedDests, List<String> notices) {
+		static final Shape EMPTY = new Shape(Map.of(), Set.of(), List.of());
 	}
 
 	/**
@@ -405,7 +414,7 @@ public final class ApplyInitializerReplay {
 	 */
 	private static Shape analyse(ClassNode node, MethodNode clinit) {
 		if (clinit.tryCatchBlocks != null && !clinit.tryCatchBlocks.isEmpty()) {
-			return new Shape(Map.of(),
+			return new Shape(Map.of(), Set.of(),
 			 List.of("<clinit> has exception handlers; the apply replay requires a straight-line static initializer"));
 		}
 
@@ -418,6 +427,7 @@ public final class ApplyInitializerReplay {
 		ArrayDeque<Value> stack = new ArrayDeque<>();
 		Value[] locals = new Value[Math.max(clinit.maxLocals, 1)];
 		List<Alloc> allocs = new ArrayList<>();
+		Map<String, Integer> staticPutCounts = new LinkedHashMap<>();
 		boolean sawReturn = false;
 
 		for (int i = 0; i < insns.size(); i++) {
@@ -499,6 +509,9 @@ public final class ApplyInitializerReplay {
 					Value value = pop(stack);
 					if (value == null) return unsupported(insn, "stack underflow");
 					FieldInsnNode field = (FieldInsnNode) insn;
+					if (field.owner.equals(node.name)) {
+						staticPutCounts.merge(field.name, 1, Integer::sum);
+					}
 					if (value.alloc() != null) {
 						if (field.owner.equals(node.name)) {
 							value.alloc().destPuts.add(field);
@@ -580,7 +593,7 @@ public final class ApplyInitializerReplay {
 				case Opcodes.RETURN -> {
 					sawReturn = true;
 					if (i != insns.size() - 1) {
-						return new Shape(Map.of(),
+						return new Shape(Map.of(), Set.of(),
 						 List.of("<clinit> has instructions after RETURN; not a straight-line"
 						         + " static initializer; not replayed"));
 					}
@@ -592,11 +605,12 @@ public final class ApplyInitializerReplay {
 			}
 		}
 		if (!sawReturn) {
-			return new Shape(Map.of(), List.of("<clinit> has no RETURN; not a straight-line"
+			return new Shape(Map.of(), Set.of(), List.of("<clinit> has no RETURN; not a straight-line"
 			                                   + " static initializer; not replayed"));
 		}
 
 		Map<String, ObjectShape> objects = new LinkedHashMap<>();
+		Set<String> poisonedDests = new LinkedHashSet<>();
 		List<String> notices = new ArrayList<>();
 		for (Alloc alloc : allocs) {
 			// Silent skip: neither a field write nor an escape -> a plain `new T()` stored into a
@@ -646,14 +660,26 @@ public final class ApplyInitializerReplay {
 				notices.add("static field " + destPut.name + " is not static; not replayed");
 				continue;
 			}
-			if (objects.containsKey(destPut.name)) {
-				notices.add("more than one apply object is stored in static field " + destPut.name
-				            + "; not replayed");
+			int putCount = staticPutCounts.getOrDefault(destPut.name, 0);
+			if (putCount > 1) {
+				objects.remove(destPut.name);
+				if (poisonedDests.add(destPut.name)) {
+					notices.add("static field " + destPut.name + " is written " + putCount
+					            + " times in <clinit>; unique provenance is not proven; not replayed");
+				}
+				continue;
+			}
+			if (objects.containsKey(destPut.name) || poisonedDests.contains(destPut.name)) {
+				objects.remove(destPut.name);
+				if (poisonedDests.add(destPut.name)) {
+					notices.add("more than one apply object is stored in static field " + destPut.name
+					            + "; not replayed");
+				}
 				continue;
 			}
 			objects.put(destPut.name, new ObjectShape(destPut.name, destPut.desc, destField.access, alloc));
 		}
-		return new Shape(objects, notices);
+		return new Shape(objects, poisonedDests, notices);
 	}
 
 	/**
@@ -699,7 +725,7 @@ public final class ApplyInitializerReplay {
 	}
 
 	private static Shape unsupported(AbstractInsnNode insn, String detail) {
-		return new Shape(Map.of(),
+		return new Shape(Map.of(), Set.of(),
 		 List.of("<clinit> contains unsupported bytecode at opcode " + insn.getOpcode()
 		         + " (" + detail + "); the Kotlin apply-inlined shape is not matched;"
 		         + " this holder is not replayed"));

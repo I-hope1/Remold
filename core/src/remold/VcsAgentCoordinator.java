@@ -2,6 +2,7 @@ package remold;
 
 import remold.ref.InitFix;
 import remold.util.CRC64;
+import remold.util.Names;
 import remold.vcs.AlignmentMetaStore;
 import remold.vcs.BytecodePack;
 import remold.vcs.Changeset;
@@ -19,17 +20,19 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static remold.RemoldAgent.DEBUG;
+import static remold.RemoldAgent.INVENTED_SLOTS;
 import static remold.RemoldAgent.batchWatchLabel;
 import static remold.RemoldAgent.dotted;
 import static remold.RemoldAgent.fileDiskHashes;
 import static remold.RemoldAgent.getRuntimeBytecode;
+import static remold.RemoldAgent.getSourceBytecode;
 import static remold.RemoldAgent.inst;
-import static remold.RemoldAgent.inventedSlots;
 import static remold.RemoldAgent.log;
 import static remold.RemoldAgent.recordRuntimeBytecode;
 import static remold.RemoldAgent.recordSourceBytecode;
@@ -282,16 +285,20 @@ final class VcsAgentCoordinator {
 		// 入口门禁的台账：回退路径没有"本轮跳过摘要"，但被拒的类必须与批次路径同一套记录。
 		RoundSkips skips = new RoundSkips();
 		Map<Long, List<ClassDefinition>> gated = new LinkedHashMap<>();
+		Class<?>[] allLoadedClasses = null;
 		for (long scope : ChangesetLog.INSTANCE.liveScopes()) {
 			ChangesetLog.RevertPlan plan = ChangesetLog.INSTANCE.revertPlan(scope, targetSeq);
 			plans.put(scope, plan);
 			if (plan.isEmpty()) continue;
+			if (allLoadedClasses == null) allLoadedClasses = inst.getAllLoadedClasses();
 			RevertScope step = new RevertScope(scope, plan);
 			for (ChangesetLog.RevertTarget target : plan.targets().values()) {
-				Class<?> cls = findLoadedClassByName(target.className());
-				if (cls == null) {
-					throw new IllegalStateException("NOT_REVERTABLE: class is not loaded: " + target.className());
+				LoadedResolution resolution = resolveLoadedClassForScope(allLoadedClasses, scope, target.className());
+				if (resolution.matched == null) {
+					throw new IllegalStateException("NOT_REVERTABLE: class is not loaded in scope " + scope
+					 + ": " + target.className());
 				}
+				Class<?> cls = resolution.matched;
 				ClassLoader loader = cls.getClassLoader();
 				// {@code Eff_0} 从未进过 AlignmentMetaStore，{@code hasGeneration} 对它必然 false：
 				// 两条路径必须分开判，用同一个放水判据会让"回退到原始态"永远被拒。
@@ -300,8 +307,20 @@ final class VcsAgentCoordinator {
 					throw new IllegalStateException("NOT_REVERTABLE: working head for " + target.className()
 					 + " is no longer addressable at the target generation");
 				}
-				step.add(new RevertClass(cls, loader, target,
-				 getRuntimeBytecode(target.className().replace('/', '.'))));
+				Optional<Changeset.Entry> preEntry = ChangesetLog.INSTANCE.latestEntry(scope, target.className());
+				AlignmentMetaStore.Entry preHead = AlignmentMetaStore.INSTANCE.head(loader, target.className());
+				String preEffHash = preEntry.map(Changeset.Entry::effHash)
+				 .filter(h -> !h.isEmpty())
+				 .orElse(preHead == null ? "" : preHead.jvmEffSha256);
+				String preRawHash = preEntry.map(Changeset.Entry::rawHash)
+				 .filter(h -> !h.isEmpty())
+				 .orElse(preHead == null ? "" : preHead.preAlignSha256);
+				byte[] preRevertBytes = preEffHash.isEmpty() ? null : ChangesetLog.INSTANCE.effBlob(preEffHash);
+				if (preRevertBytes == null && !resolution.hasOtherLoader) {
+					preRevertBytes = getRuntimeBytecode(Names.external(target.className()));
+				}
+				step.add(new RevertClass(cls, loader, target, preRevertBytes, preEffHash, preRawHash,
+				 resolution.hasOtherLoader));
 			}
 			// 门禁必须在"任何 redefine 之前"跑完整批：回退是结构+方法体一起倒拨，少装一个类
 			// 就是"一半在目标代、一半在原代"的半套回退。被拒的类由 gate 逐类 warn + 记账，
@@ -371,7 +390,7 @@ final class VcsAgentCoordinator {
 				for (RevertClass rc : done.classes) {
 					// 四张 agent 内存表必须与"JVM 现在真正在跑的字节"对齐，否则下一轮
 					// LambdaAligner / ClassDiffUtil / 磁盘跳过判据都会拿被退掉的污染代当基线。
-					syncCachesAfterRevert(rc.loader, rc.target);
+					syncCachesAfterRevert(scope, rc);
 					if (forwardLoader == null) forwardLoader = rc.loader;
 				}
 			}
@@ -390,9 +409,13 @@ final class VcsAgentCoordinator {
 		return summary.toString();
 	}
 
-	/** 一次回退里的一个类：类对象、目标，以及回退前 JVM 里跑的字节（失败回滚用）。 */
+	/** 一次回退里的一个类：类对象、目标、回退前 JVM 字节与哈希，以及是否存在其他 loader 同名副本。 */
 	private record RevertClass(Class<?> type, ClassLoader loader, ChangesetLog.RevertTarget target,
-	                           byte[] preRevertBytes) { }
+	                           byte[] preRevertBytes, String preEffHash, String preRawHash,
+	                           boolean hasOtherLoader) { }
+
+	/** 按 {@code (loaderScope, internalName)} 精确解析已加载类的结果。 */
+	private record LoadedResolution(Class<?> matched, boolean hasOtherLoader) { }
 
 	/** 一个 scope 的回退单元（records 不能增量构建，这里用可变容器）。 */
 	private static final class RevertScope {
@@ -458,40 +481,80 @@ final class VcsAgentCoordinator {
 	 * 决定源码基线，{@code inventedSlots} 决定自造名身份，{@code fileDiskHashes} 决定"磁盘没变就跳过"。
 	 * 任一留着污染代的值，回退后的第一次热更就会静默用错代配对，或在字段增删上判"本来就有"而跳过初始化。</p>
 	 */
-	private static void syncCachesAfterRevert(ClassLoader loader, ChangesetLog.RevertTarget target) {
+	private static void syncCachesAfterRevert(long scope, RevertClass rc) {
+		ChangesetLog.RevertTarget target = rc.target;
 		String dotted = target.className().replace('/', '.');
-		recordRuntimeBytecode(dotted, target.bytes().clone());
-		AlignmentMetaStore.Entry head = AlignmentMetaStore.INSTANCE.head(loader, target.className());
+		AlignmentMetaStore.Entry head = AlignmentMetaStore.INSTANCE.head(rc.loader, target.className());
 		Set<String> invented = head == null ? Set.of() : head.inventedNames;
-		if (invented.isEmpty()) inventedSlots.remove(dotted);
-		else inventedSlots.put(dotted, Set.copyOf(invented));
-		byte[] raw = head == null ? null : head.rawPrevBytes();
-		if (raw == null) {
-			// 拿不到目标代的 Raw 源字节时宁可清空：读侧会退回 {@code bytecodeCache}，
-			// 而留着污染代的源码基线会让下一轮拿错代的源码去配对。
-			removeSourceBytecode(dotted);
-		} else {
-			recordSourceBytecode(dotted, raw.clone());
+		if (invented.isEmpty()) INVENTED_SLOTS.remove(scope, dotted);
+		else INVENTED_SLOTS.put(scope, dotted, Set.copyOf(invented));
+
+		boolean ownsRuntimeCache = !rc.hasOtherLoader
+		 || matchesAnyHash(getRuntimeBytecode(dotted), rc.preEffHash, "");
+		if (ownsRuntimeCache) {
+			recordRuntimeBytecode(dotted, target.bytes().clone());
 		}
+
+		boolean ownsSourceCache = !rc.hasOtherLoader
+		 || matchesAnyHash(getSourceBytecode(dotted), rc.preRawHash, rc.preEffHash);
+		if (ownsSourceCache) {
+			byte[] raw = head == null ? null : head.rawPrevBytes();
+			if (raw == null) {
+				// 拿不到目标代的 Raw 源字节时宁可清空：读侧会退回 {@code bytecodeCache}，
+				// 而留着污染代的源码基线会让下一轮拿错代的源码去配对。
+				removeSourceBytecode(dotted);
+			} else {
+				recordSourceBytecode(dotted, raw.clone());
+			}
+		}
+
 		// 磁盘上仍是被退掉的那份内容。标记"无可信基线"（-1 是 changedOnDisk 判据里的无值约定），
 		// 让下一轮扫描把它当改动重新热更上去，而不是误判"未修改"把 JVM 永远留在目标代。
-		synchronized (fileDiskHashes) {
-			fileDiskHashes.put(CRC64.hashString(dotted), -1L);
+		// 当存在其他 loader 的同名类且共享缓存并不属于本 scope 时，避免覆盖对方的磁盘指纹基线。
+		if (ownsRuntimeCache || ownsSourceCache) {
+			synchronized (fileDiskHashes) {
+				fileDiskHashes.put(CRC64.hashString(dotted), -1L);
+			}
 		}
+	}
+
+	private static boolean matchesAnyHash(byte[] bytes, String hashA, String hashB) {
+		if (bytes == null || bytes.length == 0) return false;
+		boolean hasA = hashA != null && !hashA.isEmpty();
+		boolean hasB = hashB != null && !hashB.isEmpty();
+		if (!hasA && !hasB) return false;
+		String actual = ChangesetLog.effSha256(bytes);
+		return (hasA && hashA.equals(actual)) || (hasB && hashB.equals(actual));
 	}
 
 	private static String batchWatchLabelFromNames(Collection<String> names) {
 		return "revert:" + String.join(",", new TreeSet<>(names));
 	}
 
-	/** 按点分名找已加载类（回退入口用；找不到即拒绝，不做隐式加载）。 */
-	private static Class<?> findLoadedClassByName(String dottedName) {
-		if (inst == null || dottedName == null) return null;
-		String internal = dottedName.replace('.', '/');
-		for (Class<?> cls : inst.getAllLoadedClasses()) {
-			if (cls.getName().replace('.', '/').equals(internal)) return cls;
+	/**
+	 * 按精确 {@code (loaderScope, internalName)} 解析已加载类（回退入口用；找不到或同 scope 歧义均 fail-closed）。
+	 */
+	private static LoadedResolution resolveLoadedClassForScope(Class<?>[] allLoadedClasses,
+	                                                           long loaderScope, String className) {
+		if (allLoadedClasses == null || className == null) return new LoadedResolution(null, false);
+		String internal = Names.internal(className);
+		Class<?> matched = null;
+		boolean hasOtherLoader = false;
+		for (Class<?> cls : allLoadedClasses) {
+			if (cls == null) continue;
+			if (!Names.internal(cls.getName()).equals(internal)) continue;
+			long clsScope = AlignmentMetaStore.INSTANCE.loaderScopeId(cls.getClassLoader());
+			if (clsScope == loaderScope) {
+				if (matched != null && matched != cls) {
+					throw new IllegalStateException("NOT_REVERTABLE: ambiguous loaded classes for " + className
+					 + " in scope " + loaderScope);
+				}
+				matched = cls;
+			} else {
+				hasOtherLoader = true;
+			}
 		}
-		return null;
+		return new LoadedResolution(matched, hasOtherLoader);
 	}
 
 }

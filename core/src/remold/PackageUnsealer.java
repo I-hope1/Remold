@@ -71,7 +71,6 @@ public class PackageUnsealer {
 			Package pkg = cl.getDefinedPackage(normalized);
 			if (pkg != null && pkg.isSealed()) {
 				unsealPackage(pkg);
-				return;
 			}
 		}
 	}

@@ -41,7 +41,7 @@ import static remold.RemoldAgent.log;
 public class MountManager {
 	//region Caches
 	/** 一个目录 对应一个 ClassLoader */
-	private static final Map<Path, WeakReference<ClassLoader>>   rootToLoader   = new ConcurrentHashMap<>();
+	static final Map<Path, WeakReference<ClassLoader>>   rootToLoader   = new ConcurrentHashMap<>();
 	/**
 	 * 维护一个 ClassLoader 索引，用于快速查找某个包应该属于哪个 Loader
 	 * <code>PackageName (e.g., "com.example.service") --> WeakReference<ClassLoader></code>
@@ -114,7 +114,7 @@ public class MountManager {
 
 		// 解除当前类所属包的密封限制，防止挂载后加载报错 sealing violation
 		try {
-			Path rel    = rootDir.relativize(classFilePath.toAbsolutePath());
+			Path rel    = rootDir.toAbsolutePath().normalize().relativize(classFilePath.toAbsolutePath().normalize());
 			Path parent = rel.getParent();
 			if (parent != null) {
 				String pkgName = parent.toString().replace('/', '.').replace('\\', '.');
@@ -146,6 +146,8 @@ public class MountManager {
 			}
 			Object fileLoader = getLoaderHandle.invoke(ucp, rootUrl);
 			synchronized (ucp) {
+				// 二次检查：防止释放 ucp 锁期间另一线程已完成同路径挂载
+				if (path.contains(rootUrl)) return;
 				var unopenedUrls = (ArrayDeque<URL>) unopenedUrlsGetter.invoke(ucp);
 				var loaders      = (ArrayList) loadersGetter.invoke(ucp);
 
@@ -177,7 +179,7 @@ public class MountManager {
 	 * 例如：/tmp/remold-hotswap/foo-abc123/com/example/Foo.class → /tmp/remold-hotswap/foo-abc123
 	 */
 	private static Path findTmpMountRoot(Path classFilePath) {
-		Path abs = classFilePath.toAbsolutePath();
+		Path abs = classFilePath.toAbsolutePath().normalize();
 		Path p   = abs.getParent();
 		while (p != null) {
 			Path parent = p.getParent();
@@ -193,10 +195,10 @@ public class MountManager {
 	//region ClassLoader Resolution
 	/** 在已注册的监控目录中查找匹配的根路径 */
 	static Path findMatchingRoot(Path classFile) {
-		// 必须转化为绝对路径进行比较
-		Path absoluteClass = classFile.toAbsolutePath();
+		// 必须转化为规范化绝对路径进行比较，避免含 ".."/"." 时误判
+		Path absoluteClass = classFile.toAbsolutePath().normalize();
 		for (Path root : RemoldAgent.activeWatchDirs) {
-			if (absoluteClass.startsWith(root.toAbsolutePath())) {
+			if (absoluteClass.startsWith(root.toAbsolutePath().normalize())) {
 				return root;
 			}
 		}
@@ -312,10 +314,11 @@ public class MountManager {
 		}
 	}
 
-	private static void bindRoot(Path classFilePath, ClassLoader loader) {
+	static void bindRoot(Path classFilePath, ClassLoader loader) {
 		Path root = findMatchingRoot(classFilePath);
 		if (root != null && loader != null) {
-			rootToLoader.putIfAbsent(root, new WeakReference<>(loader));
+			rootToLoader.compute(root, (k, existing) ->
+			 (existing != null && existing.get() != null) ? existing : new WeakReference<>(loader));
 		}
 	}
 

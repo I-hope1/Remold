@@ -1,5 +1,7 @@
 package remold;
 
+import java.util.concurrent.TimeUnit;
+
 /**
  * 启动就绪门闩的纯状态机（不依赖真实时钟、线程或调度器）。
  *
@@ -38,7 +40,7 @@ public final class StartupGate {
 	 * @param timeoutMillis PENDING 状态超时（毫秒）；{@code <= 0} 表示不超时放行
 	 */
 	public StartupGate(long timeoutMillis) {
-		this.timeoutNanos = Math.max(0L, timeoutMillis) * 1_000_000L;
+		this.timeoutNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMillis));
 	}
 
 	/**

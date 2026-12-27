@@ -161,6 +161,7 @@ public final class PendingLoadPatch {
 	public static Decision decide(long loaderScope, String internalName, byte[] buffer,
 	                              boolean projectLocated,
 	                              BiFunction<String, byte[], byte[]> applySourceTransforms) {
+		if (internalName == null) return Decision.NONE;
 		Pending pending;
 		synchronized (LOCK) {
 			String exact = key(loaderScope, internalName);
@@ -254,6 +255,7 @@ public final class PendingLoadPatch {
 		long scope = AlignmentMetaStore.INSTANCE.loaderScopeId(loader);
 		synchronized (LOCK) {
 			PENDING.remove(key(scope, internalName));
+			PENDING.remove(key(ANY_SCOPE, internalName));
 		}
 	}
 

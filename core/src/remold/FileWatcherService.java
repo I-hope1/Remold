@@ -261,7 +261,7 @@ final class FileWatcherService {
 			super("HotSwap-FileWatcher-" + root.getFileName()
 			      + (specificJar != null ? "[" + specificJar.getFileName() + "]" : ""));
 			this.root = root;
-			this.specificJar = specificJar != null ? specificJar.toAbsolutePath() : null;
+			this.specificJar = specificJar != null ? specificJar.toAbsolutePath().normalize() : null;
 			this.watchService = FileSystems.getDefault().newWatchService();
 		}
 
@@ -286,7 +286,7 @@ final class FileWatcherService {
 
 						// specificJar 模式：只响应目标 jar 文件本身，忽略其他一切
 						if (specificJar != null) {
-							if (fullPath.toAbsolutePath().equals(specificJar)) {
+							if (fullPath.toAbsolutePath().normalize().equals(specificJar)) {
 								handleJarChange(fullPath);
 							}
 							continue;
@@ -314,6 +314,7 @@ final class FileWatcherService {
 							// 立即扫描该目录下现有的 .class 与资源文件（jar/zip 仅在 root 一级处理，新子目录不扫）
 							try (Stream<Path> subFiles = Files.walk(fullPath)) {
 								subFiles.filter(Files::isRegularFile).forEach(p -> {
+									if (RemoldAgent.isWatchPathIgnored(p)) return;
 									String pName = p.toString();
 									if (pName.endsWith(".class")) {
 										if (DEBUG) log("[WATCH] Found existing file in new dir: " + p);

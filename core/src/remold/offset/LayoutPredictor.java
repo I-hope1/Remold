@@ -1,6 +1,7 @@
 package remold.offset;
 
 import remold.Reflect;
+import remold.util.Names;
 import sun.misc.Unsafe;
 
 import java.lang.reflect.Field;
@@ -141,7 +142,7 @@ public final class LayoutPredictor {
 		Map<String, byte[]> batch = new HashMap<>();
 		if (newBytecodes != null) {
 			for (Map.Entry<String, byte[]> e : newBytecodes.entrySet()) {
-				String key = e.getKey() == null ? null : e.getKey().replace('.', '/');
+				String key = Names.internal(e.getKey());
 				if (key != null) batch.put(key, e.getValue());
 			}
 		}

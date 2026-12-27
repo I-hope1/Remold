@@ -219,6 +219,10 @@ public final class GenerationalReplayGate {
 
 	private static int charOf(String literal) {
 		if (literal.length() == 1) return literal.charAt(0);
-		return Integer.parseInt(literal.trim());
+		int value = Integer.parseInt(literal.trim());
+		if (value < Character.MIN_VALUE || value > Character.MAX_VALUE) {
+			throw new IllegalArgumentException("char out of range: " + literal);
+		}
+		return value;
 	}
 }

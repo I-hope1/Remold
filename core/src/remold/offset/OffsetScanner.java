@@ -71,7 +71,7 @@ public final class OffsetScanner {
      */
     record Sym(char k, String v, int p) {
         static final Sym UNK = new Sym('U', null, -1);
-        static Sym c(String s) { return new Sym('C', s, -1); }
+        static Sym c(String s) { return s == null ? UNK : new Sym('C', s, -1); }
         boolean isConst() { return k == 'C'; }
         Sym merge(Sym o) { return equals(o) ? this : UNK; }
 
@@ -253,12 +253,14 @@ public final class OffsetScanner {
      * 登记为 producer，后续轮次把引用了 producer 的类也纳入，直至不动点。
      */
     public Report scanAll(Collection<String> classNames) {
+        if (classNames == null || classNames.isEmpty()) return rep;
         Set<String> pending = new LinkedHashSet<>(classNames);
         boolean progress = true;
         while (progress && !pending.isEmpty()) {
             progress = false;
             for (Iterator<String> it = pending.iterator(); it.hasNext(); ) {
                 String n = it.next();
+                if (n == null) { it.remove(); continue; }
                 byte[] b = src.bytes(n);
                 if (b == null) { rep.unreadable.add(n); it.remove(); continue; }
                 if (shouldScan(b)) {
@@ -274,6 +276,7 @@ public final class OffsetScanner {
 
     /** 增量扫描单个类（ClassFileTransformer 里调用）。未通过预过滤返回空列表。 */
     public List<Binding> scan(byte[] classBytes) {
+        if (classBytes == null || classBytes.length == 0) return List.of();
         return shouldScan(classBytes) ? scanBytes(classBytes) : List.of();
     }
 

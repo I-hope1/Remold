@@ -108,7 +108,7 @@ public class LongLongMap {
 	public boolean isEmpty() { return size() == 0; }
 
 	private void rehash() {
-		if (capacity > MAXIMUM_CAPACITY) {
+		if (capacity >= MAXIMUM_CAPACITY) {
 			throw new IllegalStateException("LongLongMap capacity exceeded: " + MAXIMUM_CAPACITY);
 		}
 
@@ -116,11 +116,16 @@ public class LongLongMap {
 		long[] oldValues = values;
 		int    oldCap    = capacity;
 
-		capacity <<= 1;
-		mask = capacity - 1;
-		threshold = (int) (capacity * LOAD_FACTOR);
-		keys = new long[capacity];
-		values = new long[capacity];
+		int    newCap    = capacity << 1;
+		int    newMask   = newCap - 1;
+		long[] newKeys   = new long[newCap];
+		long[] newValues = new long[newCap];
+
+		capacity = newCap;
+		mask = newMask;
+		threshold = (int) (newCap * LOAD_FACTOR);
+		keys = newKeys;
+		values = newValues;
 
 		// 内部快速搬迁：不检查重复、不走递归 put、不需要更新 size
 		for (int i = 0; i < oldCap; i++) {

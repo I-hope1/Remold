@@ -2,6 +2,10 @@ package remold.reflect.mixin;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.Collection;
+import java.util.Map;
+
+import remold.util.Names;
 
 /**
  * 反射访问 Mixin 内部结构的公共工具。Mixin 由宿主加载器提供，Remold 不在编译期依赖
@@ -96,6 +100,24 @@ final class MixinReflection {
 			}
 		}
 		return null;
+	}
+
+	static boolean isTargetMapped(Object mappingObject, String dotTarget) {
+		if (!(mappingObject instanceof Map<?, ?> mapping) || dotTarget == null) {
+			return false;
+		}
+		Object byDot = mapping.get(dotTarget);
+		if (byDot instanceof Collection<?> list && !list.isEmpty()) {
+			return true;
+		}
+		String internal = Names.internal(dotTarget);
+		if (!internal.equals(dotTarget)) {
+			Object byInternal = mapping.get(internal);
+			if (byInternal instanceof Collection<?> list && !list.isEmpty()) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	static String describe(Throwable t) {

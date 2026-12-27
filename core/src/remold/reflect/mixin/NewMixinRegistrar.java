@@ -13,6 +13,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 
 import remold.RemoldAgent;
+import remold.util.Names;
 
 /**
  * 运行期新增 Mixin 类的登记器（纯反射，无 Mixin / 加载器编译期依赖）。
@@ -282,7 +283,10 @@ public final class NewMixinRegistrar {
 				Object targets = MixinReflection.invoke(info, "getTargetClasses");
 				if (targets instanceof List<?> list) {
 					for (Object target : list) {
-						set.remove(String.valueOf(target).replace('/', '.'));
+						String targetDot = Names.external(String.valueOf(target));
+						if (!MixinReflection.isTargetMapped(mappingObject, targetDot)) {
+							set.remove(targetDot);
+						}
 					}
 				}
 			}

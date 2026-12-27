@@ -19,6 +19,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import remold.RemoldAgent;
+import remold.util.Names;
 
 /**
  * 运行期 {@code *.mixins.json} 差异应用（纯反射，无 Mixin / 加载器编译期依赖）。
@@ -275,6 +276,7 @@ public final class MixinConfigDiffer {
 				if (!(configsObject instanceof List<?> configs)) {
 					return;
 				}
+				boolean registeredAny = false;
 				for (String dotClassName : new ArrayList<>(PENDING_UNRESOLVED.keySet())) {
 					Pending pending = PENDING_UNRESOLVED.get(dotClassName);
 					if (pending == null) {
@@ -299,12 +301,16 @@ public final class MixinConfigDiffer {
 					}
 					List<String> affected = new ArrayList<>();
 					registerAddedMixin(ctx, dotClassName, node, affected);
+					registeredAny = true;
 					PENDING_UNRESOLVED.remove(dotClassName);
 					RemoldAgent.info("[Mixin] Deferred mixin " + dotClassName
 						+ " is now registered; affected target(s): " + affected);
 					if (!affected.isEmpty() && ctx.targetScheduler() != null) {
 						ctx.targetScheduler().accept(affected);
 					}
+				}
+				if (registeredAny) {
+					MixinTargetIndex.publish(List.copyOf(configs));
 				}
 			}
 		} catch (Throwable t) {
@@ -374,24 +380,40 @@ public final class MixinConfigDiffer {
 
 	/** 返回数组内的字符串；key 不存在返回空列表，key 存在但数组不完整返回 {@code null}。 */
 	public static List<String> quotedArray(String json, String key) {
-		int keyIndex = json.indexOf("\"" + key + "\"");
-		if (keyIndex < 0) {
-			return Collections.emptyList();
+		String needle = "\"" + key + "\"";
+		int searchFrom = 0;
+		while (true) {
+			int keyIndex = json.indexOf(needle, searchFrom);
+			if (keyIndex < 0) {
+				return Collections.emptyList();
+			}
+			int pos = keyIndex + needle.length();
+			while (pos < json.length() && Character.isWhitespace(json.charAt(pos))) {
+				pos++;
+			}
+			if (pos >= json.length() || json.charAt(pos) != ':') {
+				searchFrom = keyIndex + needle.length();
+				continue;
+			}
+			pos++;
+			while (pos < json.length() && Character.isWhitespace(json.charAt(pos))) {
+				pos++;
+			}
+			if (pos >= json.length() || json.charAt(pos) != '[') {
+				return null;
+			}
+			int open = pos;
+			int close = json.indexOf(']', open);
+			if (close < 0) {
+				return null;
+			}
+			List<String> out = new ArrayList<>();
+			Matcher matcher = QUOTED.matcher(json.substring(open + 1, close));
+			while (matcher.find()) {
+				out.add(matcher.group(1));
+			}
+			return out;
 		}
-		int open = json.indexOf('[', keyIndex);
-		if (open < 0) {
-			return null;
-		}
-		int close = json.indexOf(']', open);
-		if (close < 0) {
-			return null;
-		}
-		List<String> out = new ArrayList<>();
-		Matcher matcher = QUOTED.matcher(json.substring(open + 1, close));
-		while (matcher.find()) {
-			out.add(matcher.group(1));
-		}
-		return out;
 	}
 
 	private static Map<String, Object> currentMixins(Object config, String mixinPackage) {
@@ -446,7 +468,10 @@ public final class MixinConfigDiffer {
 			Object targets = MixinReflection.invoke(info, "getTargetClasses");
 			if (targets instanceof List<?> list) {
 				for (Object target : list) {
-					set.remove(String.valueOf(target).replace('/', '.'));
+					String targetDot = Names.external(String.valueOf(target));
+					if (!MixinReflection.isTargetMapped(mappingObject, targetDot)) {
+						set.remove(targetDot);
+					}
 				}
 			}
 		}

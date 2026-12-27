@@ -56,12 +56,14 @@ public final class MixinRetarget {
 		private final List<Object> oldDeclaredTargets;
 		private final Map<String, List<Object>> removedMapping;
 		private final Set<String> removedUnhandled;
+		private final Set<String> addedUnhandled;
 		private final Map<Object, Set<Object>> removedClassInfoMixins;
 
 		private Result(List<String> affected, List<String> oldTargets, List<String> newTargets,
 				Object config, Object info, List<Object> oldTargetClasses, List<Object> oldTargetClassNames,
 				List<Object> oldDeclaredTargets, Map<String, List<Object>> removedMapping,
-				Set<String> removedUnhandled, Map<Object, Set<Object>> removedClassInfoMixins) {
+				Set<String> removedUnhandled, Set<String> addedUnhandled,
+				Map<Object, Set<Object>> removedClassInfoMixins) {
 			this.affected = affected;
 			this.oldTargets = oldTargets;
 			this.newTargets = newTargets;
@@ -72,6 +74,7 @@ public final class MixinRetarget {
 			this.oldDeclaredTargets = oldDeclaredTargets;
 			this.removedMapping = removedMapping;
 			this.removedUnhandled = removedUnhandled;
+			this.addedUnhandled = addedUnhandled;
 			this.removedClassInfoMixins = removedClassInfoMixins;
 		}
 
@@ -157,6 +160,7 @@ public final class MixinRetarget {
 
 			Map<String, List<Object>> removedMapping = new LinkedHashMap<>();
 			Set<String> removedUnhandled = new LinkedHashSet<>();
+			Set<String> addedUnhandled = new LinkedHashSet<>();
 			Map<Object, Set<Object>> removedClassInfoMixins = new LinkedHashMap<>();
 
 			// 1) MixinInfo 的目标元数据：内容替换（字段是 final 容器，只能改内容）
@@ -194,7 +198,7 @@ public final class MixinRetarget {
 				@SuppressWarnings("unchecked")
 				Set<Object> unhandled = (Set<Object>) set;
 				for (String target : oldTargets) {
-					if (unhandled.remove(target)) {
+					if (!MixinReflection.isTargetMapped(mapping, target) && unhandled.remove(target)) {
 						removedUnhandled.add(target);
 					}
 				}
@@ -235,7 +239,9 @@ public final class MixinRetarget {
 				if (unhandledObject instanceof Set<?> set) {
 					@SuppressWarnings("unchecked")
 					Set<Object> unhandled = (Set<Object>) set;
-					unhandled.add(target);
+					if (unhandled.add(target)) {
+						addedUnhandled.add(target);
+					}
 				}
 			}
 
@@ -243,7 +249,7 @@ public final class MixinRetarget {
 			affected.addAll(newTargets);
 			return new Result(new ArrayList<>(affected), oldTargets, newTargets, config, info,
 				oldTargetClasses, oldTargetClassNames, oldDeclaredTargets, removedMapping,
-				removedUnhandled, removedClassInfoMixins);
+				removedUnhandled, addedUnhandled, removedClassInfoMixins);
 		} catch (Throwable t) {
 			return null;
 		}
@@ -296,8 +302,10 @@ public final class MixinRetarget {
 			if (unhandledObject instanceof Set<?> set) {
 				@SuppressWarnings("unchecked")
 				Set<Object> unhandled = (Set<Object>) set;
-				for (String newTarget : result.newTargets) {
-					unhandled.remove(newTarget);
+				for (String addedTarget : result.addedUnhandled) {
+					if (!MixinReflection.isTargetMapped(mapping, addedTarget)) {
+						unhandled.remove(addedTarget);
+					}
 				}
 				unhandled.addAll(result.removedUnhandled);
 			}

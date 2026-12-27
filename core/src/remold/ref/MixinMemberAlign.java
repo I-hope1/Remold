@@ -451,7 +451,10 @@ public final class MixinMemberAlign {
 			public Object mapValue(Object value) {
 				if (value instanceof Handle) {
 					Handle h = (Handle) value;
-					String mapped = mapMethodName(h.getOwner(), h.getName(), h.getDesc());
+					boolean isFieldHandle = h.getTag() >= Opcodes.H_GETFIELD && h.getTag() <= Opcodes.H_PUTSTATIC;
+					String mapped = isFieldHandle
+						? mapFieldName(h.getOwner(), h.getName(), h.getDesc())
+						: mapMethodName(h.getOwner(), h.getName(), h.getDesc());
 					if (!mapped.equals(h.getName())) {
 						return new Handle(h.getTag(), h.getOwner(), mapped, h.getDesc(), h.isInterface());
 					}

@@ -111,20 +111,23 @@ final class RemoldInitProducers {
 
 			MethodNode zeroArg = null;
 			MethodNode withReceiver = null;
+			boolean duplicateSameParams = false;
 			for (MethodNode mn : named) {
 				int close = mn.desc.indexOf(')');
 				if (close < 0) continue;
 				String params = mn.desc.substring(0, close + 1);
 				if ("()".equals(params)) {
+					if (zeroArg != null) duplicateSameParams = true;
 					zeroArg = mn;
 				} else if (!isStatic && receiverArgDesc.equals(params)) {
+					if (withReceiver != null) duplicateSameParams = true;
 					withReceiver = mn;
 				}
 			}
-			if (zeroArg != null && withReceiver != null) {
+			if (duplicateSameParams || (zeroArg != null && withReceiver != null)) {
 				rejected.put(fieldName,
 				 "@RemoldInit producer method '" + expectedName
-				 + "' is ambiguous: both 0-arg and receiver overloads exist");
+				 + "' is ambiguous: multiple matching overloads exist");
 				continue;
 			}
 			MethodNode chosen = zeroArg != null ? zeroArg : withReceiver;

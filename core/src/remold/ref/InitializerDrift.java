@@ -233,7 +233,14 @@ public final class InitializerDrift {
 				for (String owner : owners) {
 					if (!superNames.contains(owner)) continue;
 					inheritedWrite = true;
-					if (reinitFields.stream().anyMatch(r -> r.endsWith("." + name))) inheritedAnnotated = true;
+					for (String ancestor : superNames) {
+						if (ancestor.equals(newNode.name)) continue;
+						if (reinitFields.contains(ancestor + "." + name)
+						    || reinitFields.contains(Names.external(ancestor) + "." + name)) {
+							inheritedAnnotated = true;
+							break;
+						}
+					}
 				}
 				if (!inheritedWrite) continue;
 				if (inheritedAnnotated) inheritedReinit.add(name); else inherited.add(name);

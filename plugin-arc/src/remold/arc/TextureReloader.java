@@ -11,36 +11,61 @@ import arc.graphics.g2d.TextureAtlas.AtlasRegion;
 import arc.struct.ObjectMap;
 import arc.struct.Seq;
 import arc.util.Log;
+import arc.util.Strings;
 import arc.util.Time;
+import arc.util.serialization.Jval;
 import mindustry.Vars;
 import mindustry.ctype.UnlockableContent;
+import mindustry.gen.Tex;
 import mindustry.mod.Mods.LoadedMod;
+import mindustry.ui.Styles;
 
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Enumeration;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Predicate;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /**
  * Arc / Mindustry 贴图动态重载器。
  *
- * <p>支持三条路径：
+ * <p>严格遵守「先证明模组归属，再定位目标区域」原则，对齐 Mindustry v160.5 {@code Mods.packSprites} 命名规则：
  * <ul>
- *   <li><b>Tier 1 (In-Place 原位直刷)</b>：当新旧贴图尺寸完全一致时，通过 {@link arc.graphics.Texture#draw(Pixmap, int, int)}
- *       直调 {@code Gl.texSubImage2D} 原位写入显存，耗时 &lt; 5ms，零指针与零材质引用失效；</li>
- *   <li><b>Tier 2 (拓扑重构与元数据同步)</b>：当尺寸变动时，写入新像素并级联刷新图集 Drawable 缓存、
- *       地表网格、全局样式与单位裁剪半径；</li>
- *   <li><b>新增贴图 (Standalone 注册)</b>：图集里尚不存在该区域时，为它单独建一张 {@link Texture} 并
- *       {@link TextureAtlas#addRegion} 注册进 {@code Core.atlas}。区域名严格按 Mindustry 的打包规则推导
- *       （{@code sprites/} 加模组前缀、{@code sprites-override/} 不加），保证热更与重启后的名字一致；
- *       推导不出归属模组时拒绝注册（宁可漏加，不可写错名字）。</li>
+ *   <li>先从路径溯源归属的已启用 {@link LoadedMod}（显式注册资产根 → 精确目录模组根 → 监控 JAR 来源映射 →
+ *       开发目录或归档内 {@code [mod|plugin].[h]json} 元数据），绝不按目录名猜测，无法证明归属时 fail-closed 拒绝；</li>
+ *   <li>按 Mindustry 规则推导唯一目标区域名：{@code sprites-override/} 不加前缀；{@code sprites/} 下若基名第一个连字符后
+ *       已以 {@code <modName>-} 开头（如 {@code block-beta-category-full}）则不重复加前缀，否则加 {@code <modName>-}；</li>
+ *   <li><b>Tier 1 (In-Place 原位直刷)</b>：尺寸一致时直调 {@link Texture#draw(Pixmap, int, int)} 原位写入；</li>
+ *   <li><b>Tier 2 (尺寸变化级联刷新)</b>：尺寸变动时刷新 Drawable、UI 样式、Content、地表与单位裁剪半径；</li>
+ *   <li><b>新增贴图 (Standalone 注册)</b>：归属已证明且图集尚无该区域时，以同一规则推导出的唯一区域名建独立纹理注册。</li>
  * </ul>
  * </p>
  */
 public final class TextureReloader {
+	private static final String[] META_FILES = { "mod.json", "mod.hjson", "plugin.json", "plugin.hjson" };
+
 	private static Field drawablesField;
+	private static volatile Method sourceJarOfMethod;
+	private static volatile boolean sourceJarLookupResolved;
 
 	/** 由本类创建的独立纹理：区域名 -> Texture。同名重建时据此释放旧纹理，避免泄漏。 */
 	private static final ObjectMap<String, Texture> addedTextures = new ObjectMap<>();
+
+	/** 显式注册的开发资产根目录 -> 模组内部名（供无就近 mod.hjson 的开发布局显式声明归属）。 */
+	private static final Map<Path, String> registeredAssetRoots = new ConcurrentHashMap<>();
 
 	static {
 		try {
@@ -48,9 +73,43 @@ public final class TextureReloader {
 			drawablesField.setAccessible(true);
 		} catch (Throwable ignored) {
 		}
+		loadAssetRootsFromSystemProperty();
 	}
 
 	private TextureReloader() {}
+
+	/**
+	 * 显式声明一个开发资产根目录（项目根或 {@code assets} 目录）归属于指定模组。
+	 *
+	 * @param assetRoot 资产根目录（含 {@code sprites/} / {@code sprites-override/} 或 {@code assets/sprites/}）
+	 * @param modName   模组名（按 Mindustry 规则归一化）
+	 */
+	public static void registerAssetRoot(Path assetRoot, String modName) {
+		if (assetRoot == null) return;
+		String normalized = normalizeModName(modName);
+		if (normalized == null || normalized.isEmpty()) return;
+		registeredAssetRoots.put(assetRoot.toAbsolutePath().normalize(), normalized);
+	}
+
+	/** 取消一个显式资产根目录映射。 */
+	public static void unregisterAssetRoot(Path assetRoot) {
+		if (assetRoot == null) return;
+		registeredAssetRoots.remove(assetRoot.toAbsolutePath().normalize());
+	}
+
+	private static void loadAssetRootsFromSystemProperty() {
+		String raw = System.getProperty("remold.arc.asset_roots");
+		if (raw == null || raw.trim().isEmpty()) return;
+		for (String entry : raw.split(File.pathSeparator)) {
+			String trimmed = entry.trim();
+			int eq = trimmed.lastIndexOf('=');
+			if (eq <= 0 || eq >= trimmed.length() - 1) continue;
+			try {
+				registerAssetRoot(Paths.get(trimmed.substring(0, eq).trim()), trimmed.substring(eq + 1).trim());
+			} catch (Throwable ignored) {
+			}
+		}
+	}
 
 	/**
 	 * 重载单个贴图文件。
@@ -67,20 +126,32 @@ public final class TextureReloader {
 		String baseName = spriteBaseName(fi.nameWithoutExtension());
 		if (baseName.isEmpty()) return false;
 
+		ResolvedSprite resolved = resolveOwnedSprite(texturePath, baseName);
+		if (resolved == null) {
+			Log.warn("[Remold-Arc] Sprite '@' skipped: cannot prove owning enabled mod for path '@'.",
+				baseName, texturePath);
+			return false;
+		}
+
 		Pixmap pixmap;
 		try {
 			pixmap = new Pixmap(fi);
 		} catch (Throwable t) {
-			Log.err("[Remold-Arc] Failed to decode image for @: @", baseName, t.getMessage());
+			Log.err("[Remold-Arc] Failed to decode image for @: @", resolved.regionName, t.getMessage());
 			return false;
 		}
 
 		AtlasRegion region = null;
 		try {
-			region = findMatchingRegion(baseName);
+			if (Core.atlas.has(resolved.regionName)) {
+				AtlasRegion candidate = Core.atlas.find(resolved.regionName);
+				if (Core.atlas.isFound(candidate)) {
+					region = candidate;
+				}
+			}
 			if (region == null || region.texture == null) {
-				// 图集里没有该区域：按“新增贴图”注册成独立纹理
-				return registerNewSprite(texturePath, baseName, pixmap);
+				// 图集里没有该归属区域：按“新增贴图”以已证明的区域名注册成独立纹理
+				return registerNewSprite(resolved.regionName, pixmap);
 			}
 			// Tier 1: 尺寸完全一致，执行原位直刷
 			if (pixmap.width == region.width && pixmap.height == region.height) {
@@ -104,32 +175,22 @@ public final class TextureReloader {
 			Log.info("[Remold-Arc] Sprite '@' dimensions changed (@x@ -> @x@), applying Tier 2 refresh",
 				region.name, region.width, region.height, pixmap.width, pixmap.height);
 
-			// 尽量原位写（如果原位容纳不下，由下游或图集刷新处理）
 			if (Core.settings != null && Core.settings.getBool("linear", true)) {
 				Pixmaps.bleed(pixmap, 2);
 			}
 			region.texture.draw(pixmap, region.getX(), region.getY());
 
-			// 清理图集 drawable 单例缓存
 			clearDrawablesCache();
-
-			// 重新加载 UI 切片与全局样式
 			reloadTexAndStyles();
-
-			// 级联刷新 Content 图标与属性
 			reloadContent();
-
-			// 地表方块刷新
 			invalidateFloorRenderer();
-
-			// 单位 clipSize 刷新
 			updateUnitClipSize(region);
 
 			long elapsed = Time.millis() - startTime;
 			Log.info("[Remold-Arc] Tier 2 reloaded sprite '@' in @ms", region.name, elapsed);
 			return true;
 		} catch (Throwable t) {
-			Log.err("[Remold-Arc] Error applying sprite reload for " + (region != null ? region.name : baseName), t);
+			Log.err("[Remold-Arc] Error applying sprite reload for " + (region != null ? region.name : resolved.regionName), t);
 			return false;
 		} finally {
 			pixmap.dispose();
@@ -138,17 +199,18 @@ public final class TextureReloader {
 
 	/**
 	 * 在当前图集中寻找与 baseName 最匹配的 AtlasRegion。
+	 *
+	 * @deprecated 不校验文件路径归属，同名贴图会误写原版或其他模组；热重载主路径已改用路径归属解析。
 	 */
+	@Deprecated
 	public static AtlasRegion findMatchingRegion(String baseName) {
 		if (Core.atlas == null || baseName == null || baseName.isEmpty()) return null;
 
-		// 1. 精确名称查找
 		if (Core.atlas.has(baseName)) {
 			AtlasRegion r = Core.atlas.find(baseName);
 			if (Core.atlas.isFound(r)) return r;
 		}
 
-		// 2. 携带 Mod 名称前缀查找（如 example-mod-copper-wall）
 		if (Vars.mods != null) {
 			for (LoadedMod mod : Vars.mods.list()) {
 				if (mod.enabled()) {
@@ -161,7 +223,6 @@ public final class TextureReloader {
 			}
 		}
 
-		// 3. 扫描图集遍历后缀匹配
 		try {
 			for (AtlasRegion r : Core.atlas.getRegions()) {
 				if (r != null && r.name != null) {
@@ -176,25 +237,368 @@ public final class TextureReloader {
 		return null;
 	}
 
+	// ==================== 模组归属解析与上游命名规则 ====================
+
+	private static final class ResolvedSprite {
+		final String modName;
+		final boolean override;
+		final String regionName;
+
+		ResolvedSprite(String modName, boolean override, String regionName) {
+			this.modName = modName;
+			this.override = override;
+			this.regionName = regionName;
+		}
+	}
+
+	private static final class SpriteFolderMatch {
+		final Path spriteRoot;
+		final boolean override;
+
+		SpriteFolderMatch(Path spriteRoot, boolean override) {
+			this.spriteRoot = spriteRoot;
+			this.override = override;
+		}
+	}
+
+	private static ResolvedSprite resolveOwnedSprite(Path texturePath, String baseName) {
+		if (texturePath == null || baseName == null || baseName.isEmpty() || Vars.mods == null) {
+			return null;
+		}
+		List<LoadedMod> enabledMods = collectEnabledMods();
+		if (enabledMods.isEmpty()) return null;
+
+		Path normPath = texturePath.toAbsolutePath().normalize();
+
+		// 1. 显式注册的开发资产根目录映射（最长前缀优先，并列则拒绝）
+		ResolvedSprite explicit = resolveFromRegisteredRoots(normPath, baseName, enabledMods);
+		if (explicit != null) return explicit;
+
+		// 2. 已启用目录模组的精确 root 匹配（最长前缀优先，并列则拒绝）
+		ResolvedSprite dirMod = resolveFromDirectoryMods(normPath, baseName, enabledMods);
+		if (dirMod != null) return dirMod;
+
+		// 3. JAR/ZIP 模组：经由 JarExtractor 追溯原始 JAR 路径或归档内 [mod|plugin].[h]json
+		Path sourceJar = resolveSourceJar(texturePath, normPath);
+		if (sourceJar != null) {
+			SpriteFolderMatch folder = findLastSpriteFolder(normPath);
+			if (folder == null) return null;
+			String jarOwner = resolveJarModOwner(sourceJar, enabledMods);
+			if (jarOwner != null) {
+				String regionName = applyModPrefixRule(baseName, jarOwner, folder.override);
+				return regionName == null ? null : new ResolvedSprite(jarOwner, folder.override, regionName);
+			}
+		}
+
+		// 4. 开发目录 / 解压目录的权威元数据文件 ([mod|plugin].[h]json)
+		SpriteFolderMatch folder = findLastSpriteFolder(normPath);
+		if (folder == null) return null;
+		String metaOwner = resolveOwnerFromMetadataDirs(folder.spriteRoot, enabledMods);
+		if (metaOwner == null) return null;
+		String regionName = applyModPrefixRule(baseName, metaOwner, folder.override);
+		return regionName == null ? null : new ResolvedSprite(metaOwner, folder.override, regionName);
+	}
+
+	private static ResolvedSprite resolveFromRegisteredRoots(
+		Path normPath, String baseName, List<LoadedMod> enabledMods
+	) {
+		if (registeredAssetRoots.isEmpty()) return null;
+		String matchedMod = null;
+		boolean matchedOverride = false;
+		int bestDepth = -1;
+		boolean ambiguous = false;
+
+		for (Map.Entry<Path, String> e : registeredAssetRoots.entrySet()) {
+			Path root = e.getKey();
+			String declaredMod = e.getValue();
+			if (!isEnabledMod(declaredMod, enabledMods)) continue;
+
+			SpriteFolderMatch match = matchSpriteUnderRoot(normPath, root);
+			if (match == null) {
+				match = matchSpriteUnderRoot(normPath, root.resolve("assets"));
+			}
+			if (match == null) continue;
+
+			int depth = match.spriteRoot.getNameCount();
+			if (depth > bestDepth) {
+				bestDepth = depth;
+				matchedMod = declaredMod;
+				matchedOverride = match.override;
+				ambiguous = false;
+			} else if (depth == bestDepth && !declaredMod.equals(matchedMod)) {
+				ambiguous = true;
+			}
+		}
+		if (ambiguous || matchedMod == null) return null;
+		String regionName = applyModPrefixRule(baseName, matchedMod, matchedOverride);
+		return regionName == null ? null : new ResolvedSprite(matchedMod, matchedOverride, regionName);
+	}
+
+	private static ResolvedSprite resolveFromDirectoryMods(
+		Path normPath, String baseName, List<LoadedMod> enabledMods
+	) {
+		String matchedMod = null;
+		boolean matchedOverride = false;
+		int bestDepth = -1;
+		boolean ambiguous = false;
+
+		for (LoadedMod mod : enabledMods) {
+			if (mod.root == null || !mod.root.isDirectory() || mod.root.file() == null) continue;
+			Path modRoot = mod.root.file().toPath().toAbsolutePath().normalize();
+			SpriteFolderMatch match = matchSpriteUnderRoot(normPath, modRoot);
+			if (match == null) continue;
+
+			int depth = modRoot.getNameCount();
+			if (depth > bestDepth) {
+				bestDepth = depth;
+				matchedMod = mod.name;
+				matchedOverride = match.override;
+				ambiguous = false;
+			} else if (depth == bestDepth && !mod.name.equals(matchedMod)) {
+				ambiguous = true;
+			}
+		}
+		if (ambiguous || matchedMod == null) return null;
+		String regionName = applyModPrefixRule(baseName, matchedMod, matchedOverride);
+		return regionName == null ? null : new ResolvedSprite(matchedMod, matchedOverride, regionName);
+	}
+
+	private static SpriteFolderMatch matchSpriteUnderRoot(Path normPath, Path root) {
+		Path spritesOverride = root.resolve("sprites-override");
+		if (normPath.startsWith(spritesOverride) && !normPath.equals(spritesOverride)) {
+			return new SpriteFolderMatch(root, true);
+		}
+		Path sprites = root.resolve("sprites");
+		if (normPath.startsWith(sprites) && !normPath.equals(sprites)) {
+			return new SpriteFolderMatch(root, false);
+		}
+		return null;
+	}
+
+	private static SpriteFolderMatch findLastSpriteFolder(Path normPath) {
+		Path parent = normPath.getParent();
+		while (parent != null && parent.getFileName() != null) {
+			String seg = parent.getFileName().toString();
+			if ("sprites-override".equalsIgnoreCase(seg) && parent.getParent() != null) {
+				return new SpriteFolderMatch(parent.getParent(), true);
+			}
+			if ("sprites".equalsIgnoreCase(seg) && parent.getParent() != null) {
+				return new SpriteFolderMatch(parent.getParent(), false);
+			}
+			parent = parent.getParent();
+		}
+		return null;
+	}
+
+	private static String resolveJarModOwner(Path sourceJar, List<LoadedMod> enabledMods) {
+		Path normJar = sourceJar.toAbsolutePath().normalize();
+		String matched = null;
+		for (LoadedMod mod : enabledMods) {
+			if (mod.file == null || mod.file.file() == null) continue;
+			Path modFile = mod.file.file().toPath().toAbsolutePath().normalize();
+			if (normJar.equals(modFile)) {
+				if (matched != null && !matched.equals(mod.name)) return null;
+				matched = mod.name;
+			}
+		}
+		if (matched != null) return matched;
+
+		// 构建产物 JAR 路径与游戏加载的 mods/*.jar 路径不同时，读取归档内权威元数据
+		String metaName = readModNameFromArchive(normJar);
+		return metaName != null && isEnabledMod(metaName, enabledMods) ? metaName : null;
+	}
+
+	private static String resolveOwnerFromMetadataDirs(Path spriteRoot, List<LoadedMod> enabledMods) {
+		if (spriteRoot == null) return null;
+		List<Path> candidates = new ArrayList<>(3);
+		candidates.add(spriteRoot);
+
+		Path name = spriteRoot.getFileName();
+		if (name != null && "assets".equalsIgnoreCase(name.toString()) && spriteRoot.getParent() != null) {
+			candidates.add(spriteRoot.getParent());
+		} else if (endsWithSegments(spriteRoot, "src", "main", "resources")
+			|| endsWithSegments(spriteRoot, "build", "resources", "main")) {
+			Path projectRoot = spriteRoot.getParent().getParent().getParent();
+			if (projectRoot != null) {
+				candidates.add(projectRoot);
+				candidates.add(projectRoot.resolve("assets"));
+			}
+		}
+
+		for (Path dir : candidates) {
+			String metaName = readModNameFromDir(dir);
+			if (metaName != null) {
+				return isEnabledMod(metaName, enabledMods) ? metaName : null;
+			}
+		}
+		return null;
+	}
+
+	private static boolean endsWithSegments(Path path, String a, String b, String c) {
+		if (path == null || path.getNameCount() < 3) return false;
+		int n = path.getNameCount();
+		return a.equalsIgnoreCase(path.getName(n - 3).toString())
+			&& b.equalsIgnoreCase(path.getName(n - 2).toString())
+			&& c.equalsIgnoreCase(path.getName(n - 1).toString());
+	}
+
+	private static String readModNameFromDir(Path dir) {
+		if (dir == null || !Files.isDirectory(dir)) return null;
+		for (String metaFile : META_FILES) {
+			Path p = dir.resolve(metaFile);
+			if (!Files.isRegularFile(p)) continue;
+			try {
+				String text = Files.readString(p, StandardCharsets.UTF_8);
+				return parseModNameFromMetaText(text);
+			} catch (Throwable ignored) {
+				return null;
+			}
+		}
+		return null;
+	}
+
+	private static String readModNameFromArchive(Path archive) {
+		if (archive == null || !Files.isRegularFile(archive)) return null;
+		try (ZipFile zip = new ZipFile(archive.toFile())) {
+			for (String metaFile : META_FILES) {
+				ZipEntry direct = zip.getEntry(metaFile);
+				if (direct != null && !direct.isDirectory()) {
+					return readModNameFromZipEntry(zip, direct);
+				}
+			}
+			// 匹配 Mindustry Mods.resolveRoot：若归档仅含唯一顶层目录，允许 <top>/<metaFile>
+			String singleTopDir = null;
+			boolean multipleTop = false;
+			Enumeration<? extends ZipEntry> entries = zip.entries();
+			while (entries.hasMoreElements()) {
+				String en = entries.nextElement().getName();
+				int slash = en.indexOf('/');
+				if (slash <= 0) {
+					multipleTop = true;
+					break;
+				}
+				String top = en.substring(0, slash);
+				if (singleTopDir == null) {
+					singleTopDir = top;
+				} else if (!singleTopDir.equals(top)) {
+					multipleTop = true;
+					break;
+				}
+			}
+			if (!multipleTop && singleTopDir != null) {
+				for (String metaFile : META_FILES) {
+					ZipEntry nested = zip.getEntry(singleTopDir + "/" + metaFile);
+					if (nested != null && !nested.isDirectory()) {
+						return readModNameFromZipEntry(zip, nested);
+					}
+				}
+			}
+		} catch (IOException ignored) {
+		}
+		return null;
+	}
+
+	private static String readModNameFromZipEntry(ZipFile zip, ZipEntry entry) throws IOException {
+		try (InputStream in = zip.getInputStream(entry)) {
+			String text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+			return parseModNameFromMetaText(text);
+		}
+	}
+
+	/** 与 Mindustry {@code Mods.findMeta} + {@code ModMeta.cleanup} + {@code Mods.loadMod} 同口径解析模组内部名。 */
+	static String parseModNameFromMetaText(String text) {
+		if (text == null || text.isEmpty()) return null;
+		try {
+			Jval root = Jval.read(text);
+			if (root == null || !root.isObject()) return null;
+			String raw = root.getString("name", null);
+			return normalizeModName(raw);
+		} catch (Throwable ignored) {
+			return null;
+		}
+	}
+
+	static String normalizeModName(String raw) {
+		if (raw == null) return null;
+		String stripped = Strings.stripColors(raw).trim();
+		if (stripped.isEmpty()) return null;
+		return stripped.toLowerCase(Locale.ROOT).replace(" ", "-");
+	}
+
+	/**
+	 * Mindustry v160.5 {@code Mods.packSprites} 精确前缀规则：
+	 * <ul>
+	 *   <li>{@code sprites-override/}：不加模组前缀；</li>
+	 *   <li>{@code sprites/}：若第一个 {@code '-'} 之后已以 {@code <modName>-} 开头（如 {@code block-beta-category-full}），
+	 *       保留原名；否则加 {@code <modName>-} 前缀。</li>
+	 * </ul>
+	 */
+	static String applyModPrefixRule(String baseName, String modName, boolean override) {
+		if (baseName == null || baseName.isEmpty()) return null;
+		if (override) return baseName;
+		if (modName == null || modName.isEmpty()) return null;
+		int hyphen = baseName.indexOf('-');
+		if (hyphen != -1 && baseName.substring(hyphen + 1).startsWith(modName + "-")) {
+			return baseName;
+		}
+		return modName + "-" + baseName;
+	}
+
+	private static List<LoadedMod> collectEnabledMods() {
+		List<LoadedMod> out = new ArrayList<>();
+		if (Vars.mods == null) return out;
+		for (LoadedMod mod : Vars.mods.list()) {
+			if (mod != null && mod.enabled() && mod.name != null && !mod.name.isEmpty()) {
+				out.add(mod);
+			}
+		}
+		return out;
+	}
+
+	private static boolean isEnabledMod(String modName, List<LoadedMod> enabledMods) {
+		if (modName == null) return false;
+		for (LoadedMod mod : enabledMods) {
+			if (modName.equals(mod.name)) return true;
+		}
+		return false;
+	}
+
+	private static Path resolveSourceJar(Path originalPath, Path normalizedPath) {
+		Method m = getSourceJarOfMethod();
+		if (m == null) return null;
+		try {
+			Object r = m.invoke(null, originalPath);
+			if (r instanceof Path) return (Path) r;
+			if (!normalizedPath.equals(originalPath)) {
+				Object r2 = m.invoke(null, normalizedPath);
+				if (r2 instanceof Path) return (Path) r2;
+			}
+		} catch (Throwable ignored) {
+		}
+		return null;
+	}
+
+	private static Method getSourceJarOfMethod() {
+		if (!sourceJarLookupResolved) {
+			try {
+				Class<?> agent = Class.forName("remold.RemoldAgent", false, TextureReloader.class.getClassLoader());
+				sourceJarOfMethod = agent.getMethod("sourceJarOf", Path.class);
+			} catch (Throwable ignored) {
+				sourceJarOfMethod = null;
+			} finally {
+				sourceJarLookupResolved = true;
+			}
+		}
+		return sourceJarOfMethod;
+	}
+
 	// ==================== 新增贴图（Standalone 注册） ====================
 
 	/**
-	 * 为图集里尚不存在的贴图注册一个独立区域。
-	 *
-	 * <p>区域名必须与「重启后 Mindustry 打包出来的名字」一致，否则热更与冷启行为会分叉：</p>
-	 * <ul>
-	 *   <li>{@code sprites/}：{@code <模组内部名>-<文件名>}；</li>
-	 *   <li>{@code sprites-override/}：直接用文件名（覆盖同名原版区域）。</li>
-	 * </ul>
-	 * <p>归属模组通过「同目录已存在的兄弟贴图」反查得出；查不出且启用了多个模组时拒绝注册。</p>
+	 * 为图集里尚不存在的贴图注册一个独立区域，区域名由归属解析严格给出。
 	 */
-	private static boolean registerNewSprite(Path texturePath, String baseName, Pixmap pixmap) {
-		String regionName = resolveRegionName(baseName, isOverrideSprite(texturePath),
-			enabledModNames(), siblingSpriteBaseNames(texturePath), TextureReloader::regionExists);
-
-		if (regionName == null) {
-			Log.warn("[Remold-Arc] New sprite '@' skipped: cannot infer its mod prefix "
-				+ "(multiple mods enabled and no sibling sprite matched). Restart the game to load it.", baseName);
+	private static boolean registerNewSprite(String regionName, Pixmap pixmap) {
+		if (regionName == null || regionName.isEmpty()) {
 			return false;
 		}
 
@@ -265,7 +669,7 @@ public final class TextureReloader {
 		if (baseName == null || baseName.isEmpty()) return null;
 		if (override) return baseName;
 		String prefix = inferModPrefix(enabledMods, siblingBaseNames, regionExists);
-		return prefix == null ? null : prefix + "-" + baseName;
+		return prefix == null ? null : applyModPrefixRule(baseName, prefix, false);
 	}
 
 	/**
@@ -285,32 +689,6 @@ public final class TextureReloader {
 			}
 		}
 		return enabledMods.size == 1 ? enabledMods.first() : null;
-	}
-
-	private static Seq<String> enabledModNames() {
-		Seq<String> out = new Seq<>();
-		if (Vars.mods == null) return out;
-		for (LoadedMod mod : Vars.mods.list()) {
-			if (mod != null && mod.enabled() && mod.name != null) out.add(mod.name);
-		}
-		return out;
-	}
-
-	private static Seq<String> siblingSpriteBaseNames(Path texturePath) {
-		Seq<String> out = new Seq<>();
-		Path parent = texturePath == null ? null : texturePath.getParent();
-		if (parent == null) return out;
-
-		String self = spriteBaseName(new Fi(texturePath.toFile()).nameWithoutExtension());
-		Fi[] files = new Fi(parent.toFile()).list();
-		if (files == null) return out;
-
-		for (Fi file : files) {
-			if (file == null || !file.extEquals("png")) continue;
-			String name = spriteBaseName(file.nameWithoutExtension());
-			if (!name.isEmpty() && !name.equals(self)) out.add(name);
-		}
-		return out;
 	}
 
 	private static boolean regionExists(String name) {
@@ -364,11 +742,11 @@ public final class TextureReloader {
 
 	private static void reloadTexAndStyles() {
 		try {
-			mindustry.gen.Tex.load();
+			Tex.load();
 		} catch (Throwable ignored) {
 		}
 		try {
-			mindustry.ui.Styles.load();
+			Styles.load();
 		} catch (Throwable ignored) {
 		}
 	}

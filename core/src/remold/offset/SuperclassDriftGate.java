@@ -331,13 +331,14 @@ public final class SuperclassDriftGate {
 					prediction.unpredictedClasses(), blindSpotCount,
 					"UNPREDICTABLE_LAYOUT_DRIFT: Incomplete layout prediction in strict mode for: " + prediction.unpredictedClasses());
 			}
-			// 非严格模式下：如果未复现的子孙类自身在 index 中被引用，仍必须阻断
+			// 非严格模式下：如果未复现的子孙类自身在 index 中被引用（精确字段或类级通配），仍必须阻断
 			if (index != null && !index.isEmpty()) {
 				for (String unpredClass : prediction.unpredictedClasses()) {
-					List<Binding> bound = index.lookup(unpredClass, "*");
+					List<Binding> bound = index.lookupAllForClass(unpredClass);
 					if (!bound.isEmpty()) {
 						for (Binding b : bound) {
-							hits.add(new DriftHit(unpredClass, "*", b));
+							String field = b.targetField() != null ? b.targetField() : "*";
+							hits.add(new DriftHit(unpredClass, field, b));
 						}
 					}
 				}
@@ -370,7 +371,7 @@ public final class SuperclassDriftGate {
 		InstanceFieldProvider fieldProvider,
 		LiveInstancePredicate liveInstancePredicate
 	) {
-		if (baseClassInternal == null || index == null || index.isEmpty()) {
+		if (baseClassInternal == null || index == null || index.isEmpty() || descendantSupplier == null) {
 			return DriftDecision.pass(baseClassInternal);
 		}
 
@@ -382,16 +383,24 @@ public final class SuperclassDriftGate {
 
 		List<DriftHit> hits = new ArrayList<>();
 
-		// 1. 遍历全部已加载子孙类的全部实例字段，检查是否存在已知偏移持有者
+		// 1. 遍历全部已加载子孙类的全部实例字段与类级通配绑定，检查是否存在已知偏移持有者
 		for (String descendant : descendants) {
 			if (descendant == null || descendant.equals(baseClassInternal)) continue;
 
+			List<Binding> classWildcards = index.lookupClassWildcards(descendant);
+			for (Binding b : classWildcards) {
+				hits.add(new DriftHit(descendant, "*", b));
+			}
+
+			if (fieldProvider == null) continue;
 			Collection<String> instanceFields = fieldProvider.getDeclaredInstanceFields(descendant);
 			if (instanceFields == null || instanceFields.isEmpty()) continue;
 
 			for (String fieldName : instanceFields) {
+				if (fieldName == null) continue;
 				List<Binding> bound = index.lookup(descendant, fieldName);
 				for (Binding b : bound) {
+					if (b.conf() == OffsetScanner.Confidence.WILDCARD_FIELD || b.targetField() == null) continue;
 					hits.add(new DriftHit(descendant, fieldName, b));
 				}
 			}

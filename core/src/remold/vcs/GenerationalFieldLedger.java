@@ -318,7 +318,10 @@ public final class GenerationalFieldLedger {
 			candidate = fact;
 			break;
 		}
-		if (!sawAnyAtOrBefore) return NO_FACT;
+		if (!sawAnyAtOrBefore) {
+			return log.bySeq(scope, target).isEmpty()
+			 ? miss(Resolution.MISS_WINDOW, target, null) : NO_FACT;
+		}
 		Changeset source = log.bySeq(scope, candidate.gen().seq()).orElse(null);
 		if (source == null || !source.id().equals(candidate.gen().changesetId())) {
 			// 代已出窗，或 id 对不上（同 seq 不同代）：拒绝，且不回落到"最近活代"顶替。

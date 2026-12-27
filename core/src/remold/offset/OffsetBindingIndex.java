@@ -171,6 +171,31 @@ public final class OffsetBindingIndex {
 	}
 
 	/**
+	 * 查询作用于指定类的全部偏移持有绑定（所有精确字段绑定与类级通配绑定的并集）。
+	 */
+	public List<Binding> lookupAllForClass(String targetClassInternal) {
+		if (targetClassInternal == null) return Collections.emptyList();
+
+		Map<String, List<Binding>> fieldMap = exact.get(targetClassInternal);
+		List<Binding> wildcardHits = wildcard.get(targetClassInternal);
+
+		if ((fieldMap == null || fieldMap.isEmpty()) && (wildcardHits == null || wildcardHits.isEmpty())) {
+			return Collections.emptyList();
+		}
+
+		List<Binding> merged = new ArrayList<>();
+		if (fieldMap != null) {
+			for (List<Binding> exactHits : fieldMap.values()) {
+				merged.addAll(exactHits);
+			}
+		}
+		if (wildcardHits != null) {
+			merged.addAll(wildcardHits);
+		}
+		return Collections.unmodifiableList(merged);
+	}
+
+	/**
 	 * 是否存在持有指定字段偏移的已知记录。
 	 */
 	public boolean hasHolders(String targetClassInternal, String targetField) {

@@ -229,15 +229,21 @@ final class KotlinDefaultCtorExtractor {
 	}
 
 	/** 确认默认构造器以 {@code invokespecial <this>.<init>(rootDesc)} 结尾，不调用其它构造器。 */
-	private static boolean delegatesToRootCtor(String ownerInternal, MethodNode defaultCtor, String rootDesc) {
+	static boolean delegatesToRootCtor(String ownerInternal, MethodNode defaultCtor, String rootDesc) {
 		int matchingDelegates = 0;
+		int newDepth = 0;
 		for (AbstractInsnNode n : defaultCtor.instructions) {
-			if (n instanceof MethodInsnNode m
+			if (n.getOpcode() == Opcodes.NEW) {
+				newDepth++;
+			} else if (n instanceof MethodInsnNode m
 			    && m.getOpcode() == Opcodes.INVOKESPECIAL
-			    && "<init>".equals(m.name)
-			    && ownerInternal.equals(m.owner)) {
-				if (!rootDesc.equals(m.desc)) return false;
-				matchingDelegates++;
+			    && "<init>".equals(m.name)) {
+				if (newDepth > 0) {
+					newDepth--;
+				} else if (ownerInternal.equals(m.owner)) {
+					if (!rootDesc.equals(m.desc)) return false;
+					matchingDelegates++;
+				}
 			}
 		}
 		return matchingDelegates == 1;

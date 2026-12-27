@@ -328,6 +328,7 @@ public final class InitializerReplay {
 		AbstractInsnNode valueInsn = insns.get(index);
 		Object constant;
 		if (isConversion(valueInsn.getOpcode())) {
+			if (index < 2) return null;
 			AbstractInsnNode source = insns.get(index - 1);
 			Object raw = rawConstant(source);
 			if (raw == null) return null;
@@ -411,7 +412,7 @@ public final class InitializerReplay {
 		char c = desc.charAt(0);
 		if (!(raw instanceof Number number)) return null;
 		return switch (c) {
-			case 'Z' -> number.intValue() != 0;
+			case 'Z' -> number instanceof Integer ? number.intValue() != 0 : null;
 			case 'B' -> number instanceof Integer ? (byte) number.intValue() : null;
 			case 'C' -> number instanceof Integer ? (char) number.intValue() : null;
 			case 'S' -> number instanceof Integer ? (short) number.intValue() : null;

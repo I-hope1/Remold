@@ -151,13 +151,13 @@ To allow Remold core source code to seamlessly utilize modern Java 21+ language 
   4. **Dynamic Bootstrap**: Utilizes `HopeReflect` with `sun.misc.Unsafe` to dynamically open JVM internal modules (`openModule()`), removing the need for manual `--add-exports` flags in Gradle.
 
 ### 3.2 Automated Verification & Continuous Integration (CI Matrix)
-Remold enforces a multi-tiered verification pipeline hooked directly into `./gradlew check`:
+Remold enforces a multi-tiered verification pipeline (daily quick check via `./gradlew check`, standalone JVM probes via `./gradlew e2eProbe`, and the combined set via `./gradlew fullCheck` or `./gradlew check -Pfull`; see [`docs/testing-guide.md`](testing-guide.md) for the full tiering):
 
 1. **JUnit Toolchain Matrix Tests (`tests:test`)**:
-   - 187 compiler matrix tests validating alignment behavior against live fixtures compiled on javac 8/11/17/21/25;
+   - Hooked into `./gradlew check`; 187 compiler matrix tests validating alignment behavior against live fixtures compiled on javac 8/11/17/21/25;
 2. **InitFix Differential Oracle (`tests:initFixOracle`)**:
-   - 48 scenarios and 318 assertions covering Java source and real Kotlin compiler outputs;
+   - Hooked into `./gradlew e2eProbe` and `./gradlew fullCheck` (or standalone via `./gradlew :tests:initFixOracle`; excluded from default `./gradlew check`); 48 scenarios and 318 assertions covering Java source and real Kotlin compiler outputs;
 3. **Live DCEVM End-to-End Suite (`tests:liveDcevmTest`)**:
-   - 44 live assertions on JetBrains Runtime 21 verifying instance state preservation, hijacking prevention, and orphan slot avoidance;
+   - Requires JetBrains Runtime 21 (run in CI and locally on demand); 44 live assertions verifying instance state preservation, hijacking prevention, and orphan slot avoidance;
 4. **Specification Status Marker Purity Gate (`tests:verifyDocStatusMarkers`)**:
-   - Scans all design specs to ensure objective documentation remains unpolluted by status tags.
+   - Hooked into `./gradlew check`; scans all design specs to ensure objective documentation remains unpolluted by status tags.

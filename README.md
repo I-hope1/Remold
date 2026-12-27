@@ -234,8 +234,11 @@ public class PlayerService {
 构建和测试需要 JDK 21+（CI 矩阵见 `.github/workflows/ci.yml`，包含 `javac` 8/11/17/21/25 编译夹具、JBR 21 `liveDcevmTest`、JBR 17/21 `p05Probe` 以及文档标记扫描 `verifyDocStatusMarkers`）：
 
 ```bash
-./gradlew check       # 日常快检：JUnit 矩阵 + InitFix Oracle 断言 + 文档与测试数守卫
-./gradlew fullCheck   # 完整检验：check + Mixin / JDWP 端到端探针
+./gradlew check                 # 日常快检：JUnit、测试数与文档守卫等，不含 InitFix Oracle
+./gradlew :tests:initFixOracle  # 单跑 InitFix 差分 Oracle
+./gradlew e2eProbe              # 独立 JVM 探针，含 InitFix Oracle、Mixin 和 Kotlin class 模式探针
+./gradlew fullCheck             # check + e2eProbe，也可用 ./gradlew check -Pfull
+./gradlew dcevmProbeSuite       # 按需单跑 DCEVM 机制探针，需要 JBR
 ```
 
 本项目采用分模块的多许可证策略：

@@ -151,13 +151,13 @@ flowchart TD
   4. **动态穿透**：内部通过 `HopeReflect` 借助 `sun.misc.Unsafe` 在内存中自举打开模块权限（`openModule()`），开发者与 CI 构建均无需在 Gradle 中配置繁重的 `jdk.compiler` `--add-exports` 参数。
 
 ### 3.2 自动化测试与持续集成 (CI Matrix)
-Remold 建立了完备的防御性测试体系，全部挂载于 `./gradlew check` 门禁：
+Remold 建立了分层防御性测试体系（日常快检为 `./gradlew check`，独立 JVM 探针为 `./gradlew e2eProbe`，两者合集为 `./gradlew fullCheck` 或 `./gradlew check -Pfull`；完整分级见 [`docs/testing-guide.md`](testing-guide.md)）：
 
 1. **JUnit 编译器矩阵测试 (`tests:test`)**：
-   - 包含 187 项多版本编译器现编测试，覆盖 javac 8/11/17/21/25 五套工具链编译产物在对齐器下的拓扑行为；
+   - 挂载于 `./gradlew check`，包含 187 项多版本编译器现编测试，覆盖 javac 8/11/17/21/25 五套工具链编译产物在对齐器下的拓扑行为；
 2. **InitFix 差分 Oracle 测试 (`tests:initFixOracle`)**：
-   - 包含 48 个实测场景、318 项差分断言，覆盖 Java 源码以及真实 `kotlinc` 编译产物的存量状态回溯与负向安全阻断；
+   - 挂载于 `./gradlew e2eProbe` 与 `./gradlew fullCheck`（也可通过 `./gradlew :tests:initFixOracle` 单跑；默认 `./gradlew check` 不含此项），包含 48 个实测场景、318 项差分断言，覆盖 Java 源码以及真实 `kotlinc` 编译产物的存量状态回溯与负向安全阻断；
 3. **真实 DCEVM 端到端测试 (`tests:liveDcevmTest`)**：
-   - 在真实 JetBrains Runtime 21 环境下验证 44 项全链路热更新用例（覆盖字段保活、实例篡夺对比、孤儿避让与两轮位移）；
+   - 需要 JetBrains Runtime 21（在 CI 与本地按需运行），验证 44 项全链路热更新用例（覆盖字段保活、实例篡夺对比、孤儿避让与两轮位移）；
 4. **规范标记纯净度门禁 (`tests:verifyDocStatusMarkers`)**：
-   - 递归扫描全部设计规范与核心源码，严格杜绝易腐状态标记混入规范正文。
+   - 挂载于 `./gradlew check`，递归扫描全部设计规范与核心源码，严格杜绝易腐状态标记混入规范正文。

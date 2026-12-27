@@ -211,6 +211,9 @@ public final class MixinReloadPolicy {
 		if (transformer == null || dotClassName == null || classNode == null) {
 			return Plan.unusable("missing transformer / class name / class node");
 		}
+		Object info = null;
+		int oldPriority = 0;
+		boolean priorityPreAligned = false;
 		try {
 			Object processor = MixinReflection.readField(transformer, "processor");
 			if (processor == null) {
@@ -224,17 +227,16 @@ public final class MixinReloadPolicy {
 			if (config == null) {
 				return Plan.unusable("no owning MixinConfig for " + dotClassName);
 			}
-			Object info = NewMixinRegistrar.findMixinInfo(config, dotClassName);
+			info = NewMixinRegistrar.findMixinInfo(config, dotClassName);
 			if (info == null) {
 				return Plan.unusable(dotClassName + " is not registered in its MixinConfig yet");
 			}
 
-			int oldPriority = asInt(MixinReflection.invoke(info, "getPriority"), 0);
+			oldPriority = asInt(MixinReflection.invoke(info, "getPriority"), 0);
 			Integer declaredPriority = declaredPriority(classNode);
 			int newPriority = declaredPriority != null
 				? declaredPriority
 				: asInt(MixinReflection.invoke(config, "getDefaultMixinPriority"), oldPriority);
-			boolean priorityPreAligned = false;
 			if (oldPriority != newPriority) {
 				priorityPreAligned = writePriority(info, newPriority);
 				if (!priorityPreAligned) {
@@ -254,6 +256,9 @@ public final class MixinReloadPolicy {
 			return new Plan(null, oldPriority, newPriority, priorityPreAligned,
 				oldTargets, newTargets, oldInterfaces, newInterfaces, interfacePreAligned);
 		} catch (Throwable t) {
+			if (priorityPreAligned && info != null) {
+				writePriority(info, oldPriority);
+			}
 			return Plan.unusable(MixinReflection.describe(t));
 		}
 	}
@@ -382,33 +387,45 @@ public final class MixinReloadPolicy {
 		if (!(classInfoInterfaces instanceof Collection<?> known)) {
 			return false;
 		}
+		@SuppressWarnings("unchecked")
+		Collection<String> stateTarget = (Collection<String>) collection;
+		@SuppressWarnings("unchecked")
+		Collection<String> classInfoTarget = (Collection<String>) known;
+		List<String> oldState = new ArrayList<>();
+		List<String> addedToClassInfo = new ArrayList<>();
 		try {
-			@SuppressWarnings("unchecked")
-			Collection<String> stateTarget = (Collection<String>) collection;
-			@SuppressWarnings("unchecked")
-			Collection<String> classInfoTarget = (Collection<String>) known;
 			Set<String> removed = new LinkedHashSet<>();
 			for (Object item : new ArrayList<>(stateTarget)) {
 				if (item != null) {
-					removed.add(String.valueOf(item));
+					String name = String.valueOf(item);
+					oldState.add(name);
+					removed.add(name);
 				}
 			}
 			removed.removeAll(newInterfaces);
-
-			stateTarget.clear();
-			stateTarget.addAll(newInterfaces);
 
 			for (String added : newInterfaces) {
 				if (classInfoTarget.contains(added)) {
 					continue;
 				}
 				if (!invokeAddInterface(classInfo, added)) {
+					classInfoTarget.removeAll(addedToClassInfo);
 					return false;
 				}
+				addedToClassInfo.add(added);
 			}
+
+			stateTarget.clear();
+			stateTarget.addAll(newInterfaces);
 			classInfoTarget.removeAll(removed);
 			return true;
 		} catch (Throwable ignored) {
+			try {
+				classInfoTarget.removeAll(addedToClassInfo);
+				stateTarget.clear();
+				stateTarget.addAll(oldState);
+			} catch (Throwable ignored2) {
+			}
 			return false;
 		}
 	}

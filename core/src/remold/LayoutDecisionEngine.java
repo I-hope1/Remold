@@ -276,9 +276,17 @@ final class LayoutDecisionEngine {
 		// 字段类型变更（CHANGED_FIELD_TYPE）安全门控：
 		if (res.verdict() == LayoutGate.Verdict.CHANGED_FIELD_TYPE) {
 			List<String> typeChanged = LayoutGate.typeChangedFields(changedFields);
-			if (scan.scanned() && scan.hasFindings()) {
+			if (scan.hasFindings()) {
 				return new LayoutDecision(LayoutAction.REJECT, res, host, droppedOf(host, batchNames),
 					"field type changed and " + describeFindings(scan) + " still resolve to old descriptor");
+			}
+			// 若同类同时存在纯删除字段且读者扫描未完成，不能因为 CHANGED_FIELD_TYPE 优先级更高而绕过
+			// REMOVED_FIELD 的读者扫描门控（否则无存活实例或可提取初值时会误放行，触发风险 12）。
+			if (!scan.scanned() && LayoutGate.hasPureRemovedField(changedFields)) {
+				return new LayoutDecision(LayoutAction.REJECT, res, host, droppedOf(host, batchNames),
+					"field(s) removed alongside field type change, but the reader scan could not complete — the liveness check"
+					+ " answers a different question (whether an instance exists now, not whether stale"
+					+ " code will read the field later)");
 			}
 			// 情况 A：堆上无存活实例（liveInstances == 0）且非静态字段 → 直接放行
 			if (!staticChange && resolveLiveness(livenessSupplier) == Liveness.NONE) {
@@ -387,16 +395,13 @@ final class LayoutDecisionEngine {
 		}
 
 		String note = null;
-		if (d.reason() != null) {
-			// 扫描没完成本身就是拒绝理由，必须说出来：否则"只是删了个字段"看起来像能放行。
-			// 但只有"删成员"那一档的 reason 与读者扫描有关；字段改类型 / 物理漂移的 reason
-			// 讲的是存活实例或偏移漂移，在这里补"reader scan could not complete"会断言一条
-			// 与本次拒绝无关、甚至根本没执行的路径（AGENTS.md §8.1）。故按 verdict 收窄。
-			boolean removedMembers = d.layout() != null
-				&& d.layout().verdict() == LayoutGate.Verdict.REMOVED_FIELD;
-			if (removedMembers) note = "(reader scan could not complete)";
-		} else if (scan != null && scan.hasFindings()) {
+		if (scan != null && scan.hasFindings()) {
 			note = "(" + describeFindings(scan) + ")";
+		} else if (d.reason() != null && d.reason().contains("reader scan could not complete")) {
+			// 扫描没完成本身就是拒绝理由，必须说出来：否则"只是删了个成员"看起来像能放行。
+			// 仅当 reason 明确指出读者扫描未完成时才附加该说明，避免对改类型初值不可提取、
+			// 偏移漂移、枚举变更等无关拒绝误报（AGENTS.md §8.1）。
+			note = "(reader scan could not complete)";
 		}
 		if (note != null) detail = detail == null ? note : detail + " " + note;
 

@@ -239,6 +239,7 @@ final class RemoldAgentBootstrap {
 	}
 
 	static void initTransformer() {
+		if (inst == null) return;
 		if (transformer == null) {
 			transformer = new AnnotationTransformer();
 			inst.addTransformer(transformer, true);
@@ -323,6 +324,11 @@ final class RemoldAgentBootstrap {
 
 	/** CodeSource 位置 → 是否属于工程自身。按位置字符串缓存，避免每个类都解析一次 URI。 */
 	private static final Map<String, Boolean> projectLocations = new ConcurrentHashMap<>();
+
+	/** 监控路径变更时清空位置缓存，避免已加载类在增删目录/JAR 后永久命中过期判定。 */
+	static void clearProjectLocationCache() {
+		projectLocations.clear();
+	}
 
 	/**
 	 * 判定一个保护域的位置是否属于"工程自身"。
@@ -501,6 +507,24 @@ final class RemoldAgentBootstrap {
 		}
 	}
 
+	/**
+	 * 从 {@code -Dremold.plugins} 属性中提取保留原始大小写的显式全限定类名列表（用于 {@link Class#forName}）。
+	 * 通配符（{@code *} / {@code all}）或不含包名分隔符的短名不计入显式类名。
+	 */
+	static Set<String> parseExplicitPluginClasses(String pluginsProp) {
+		Set<String> explicit = new LinkedHashSet<>();
+		if (pluginsProp == null) return explicit;
+		String prop = pluginsProp.trim();
+		if (prop.isEmpty() || prop.equals("*") || prop.equalsIgnoreCase("all")) return explicit;
+		for (String name : prop.split("[,;]")) {
+			String trimmed = name.trim();
+			if (!trimmed.isEmpty() && trimmed.contains(".")) {
+				explicit.add(trimmed);
+			}
+		}
+		return explicit;
+	}
+
 	private static void loadConfiguredPlugins() {
 		if (inst == null) return;
 		if (!PLUGINS_LOADED.compareAndSet(false, true)) return;
@@ -508,6 +532,7 @@ final class RemoldAgentBootstrap {
 		// 1. 读取请求启用的插件名称/过滤集合（若未配置或为 * / all，则默认加载发现的所有插件）
 		String pluginsProp = System.getProperty("remold.plugins");
 		Set<String> requestedPlugins = null;
+		Set<String> explicitPluginClasses = parseExplicitPluginClasses(pluginsProp);
 		if (pluginsProp != null && !pluginsProp.trim().isEmpty() && !pluginsProp.trim().equals("*") && !pluginsProp.trim().equalsIgnoreCase("all")) {
 			requestedPlugins = new HashSet<>();
 			for (String name : pluginsProp.split("[,;]")) {
@@ -614,29 +639,25 @@ final class RemoldAgentBootstrap {
 			}
 		} catch (Throwable ignored) { }
 
-		// 6. 如果用户显式传入了类名（包含 package 点号且尚未被注册），尝试直接反射加载
-		if (requestedPlugins != null) {
-			for (String requested : requestedPlugins) {
-				if (requested.contains(".")) {
-					boolean alreadyRegistered = false;
-					for (HotswapPlugin p : plugins) {
-						if (p.getClass().getName().equalsIgnoreCase(requested)) {
-							alreadyRegistered = true;
-							break;
-						}
+		// 6. 如果用户显式传入了类名（包含 package 点号且尚未被注册），使用保留原始大小写的类名直接反射加载
+		for (String requested : explicitPluginClasses) {
+			boolean alreadyRegistered = false;
+			for (HotswapPlugin p : plugins) {
+				if (p.getClass().getName().equalsIgnoreCase(requested)) {
+					alreadyRegistered = true;
+					break;
+				}
+			}
+			if (!alreadyRegistered) {
+				try {
+					Class<?> cls = Class.forName(requested, true, ClassLoader.getSystemClassLoader());
+					if (HotswapPlugin.class.isAssignableFrom(cls)) {
+						HotswapPlugin p = (HotswapPlugin) cls.getDeclaredConstructor().newInstance();
+						registerPlugin(p);
+						info("[Plugin] Loaded explicit plugin class: " + p.getName() + " (" + requested + ")");
 					}
-					if (!alreadyRegistered) {
-						try {
-							Class<?> cls = Class.forName(requested, true, ClassLoader.getSystemClassLoader());
-							if (HotswapPlugin.class.isAssignableFrom(cls)) {
-								HotswapPlugin p = (HotswapPlugin) cls.getDeclaredConstructor().newInstance();
-								registerPlugin(p);
-								info("[Plugin] Loaded explicit plugin class: " + p.getName() + " (" + requested + ")");
-							}
-						} catch (Throwable t) {
-							error("[Plugin] Failed to load explicit plugin class '" + requested + "': " + t.getMessage(), t);
-						}
-					}
+				} catch (Throwable t) {
+					error("[Plugin] Failed to load explicit plugin class '" + requested + "': " + t.getMessage(), t);
 				}
 			}
 		}

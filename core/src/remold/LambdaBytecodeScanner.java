@@ -362,7 +362,7 @@ final class LambdaBytecodeScanner {
 			} else if (insn instanceof FieldInsnNode fin) {
 				owner = fin.owner;
 			} else if (insn instanceof LdcInsnNode ldc && ldc.cst instanceof Type t) {
-				if (t.getSort() == Type.OBJECT) owner = t.getInternalName();
+				if (t.getSort() == Type.OBJECT || t.getSort() == Type.ARRAY) owner = t.getInternalName();
 			}
 			if (owner != null && isAnonClassOf(owner, hostClassName)) {
 				if (set == null) set = new HashSet<>(4);
@@ -810,7 +810,8 @@ final class LambdaBytecodeScanner {
 		info.samSig = sam.getDescriptor();
 		info.instSig = inst.getDescriptor();
 		info.captureSlots = captureSlotsOf(indy, caps);
-		info.captureNames = captureNamesOf(paramNames.get(info.name + info.desc), captured,
+		String[] hostParamNames = paramNames != null ? paramNames.get(info.name + info.desc) : null;
+		info.captureNames = captureNamesOf(hostParamNames, captured,
 			info.isStatic(), owner, info.captureSlots,
 			host != null && (host.access & Opcodes.ACC_STATIC) != 0);
 		info.hostParamEndSlot = paramEndSlot(host);
@@ -818,7 +819,8 @@ final class LambdaBytecodeScanner {
 	}
 
 	/** 宿主方法形参槽的结束位置（第一个局部变量所在的槽）。 */
-	private static int paramEndSlot(MethodNode host) {
+	static int paramEndSlot(MethodNode host) {
+		if (host == null || host.desc == null) return 0;
 		int s = (host.access & Opcodes.ACC_STATIC) != 0 ? 0 : 1;
 		for (Type t : Type.getArgumentTypes(host.desc)) s += t.getSize();
 		return s;
@@ -834,13 +836,13 @@ final class LambdaBytecodeScanner {
 	 *
 	 * @return 与 {@code captured} 对齐的槽号；无法回溯时 {@code null}
 	 */
-	private static List<Integer> captureSlotsOf(InvokeDynamicInsnNode indy, Type[] captured) {
+	static List<Integer> captureSlotsOf(InvokeDynamicInsnNode indy, Type[] captured) {
 		int n = captured.length;
 		if (n == 0) return List.of();
 		int[] slots = new int[n];
 		AbstractInsnNode cur = indy.getPrevious();
 		for (int k = n - 1; k >= 0; k--) {
-			while (cur != null && cur.getOpcode() < 0) cur = cur.getPrevious();   // 跳过 Label/LineNumber
+			while (cur != null && (cur.getOpcode() < 0 || cur.getOpcode() == Opcodes.NOP)) cur = cur.getPrevious();   // 跳过 Label/LineNumber/NOP
 			if (!(cur instanceof VarInsnNode v)) return null;
 			if (!loadMatches(v.getOpcode(), captured[k])) return null;
 			slots[k] = v.var;

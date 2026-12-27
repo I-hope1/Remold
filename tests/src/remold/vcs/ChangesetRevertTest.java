@@ -307,4 +307,37 @@ class ChangesetRevertTest {
 		 "a class never modified at or before seq 32 must still revert to EFF0");
 		assertArrayEquals(freshEff0, fresh.bytes());
 	}
+
+	/**
+	 * In-window forward-revert to Eff_0 must resolve with RevertTargetKind.EFF0 (symmetric with
+	 * evictedFrontiers): if seq 1 edits Z, seq 2 introduces Foo (Eff_0 -> V1), seq 3 forward-reverts
+	 * to seq 1 (restoring Foo to Eff_0), and seq 4 edits Foo -> V2, then reverting to in-window seq 3
+	 * must classify Foo as EFF0 (not GENERATION, which would fail AlignmentMetaStore.hasGeneration).
+	 */
+	@Test
+	void inWindowForwardRevertToEff0PreservesEff0TargetKind() {
+		ChangesetLog log = ChangesetLog.INSTANCE;
+		byte[] fooEff0 = bytes("foo-eff0");
+		byte[] fooV1 = bytes("foo-v1");
+		byte[] fooV2 = bytes("foo-v2");
+
+		commit(log, "r1", "p/Z", bytes("z-eff0"), bytes("z-v1"));
+		commit(log, "r2", "p/Foo", fooEff0, fooV1);
+
+		ChangesetLog.RevertPlan toOne = log.revertPlan(SCOPE, 1L);
+		assertEquals(ChangesetLog.RevertTargetKind.EFF0, toOne.targets().get("p/Foo").kind());
+		Changeset forward = log.appendForwardRevert(SCOPE, toOne, "revert-to-1",
+		 Changeset.currentAlgoVersion(), "", Changeset.PatchTiming.AFTER_COMMIT);
+		assertEquals(3L, forward.seq());
+
+		commit(log, "r4", "p/Foo", fooV2);
+		assertTrue(log.bySeq(SCOPE, 3L).isPresent(), "precondition: forward-revert seq 3 is still in window");
+
+		ChangesetLog.RevertPlan toForward = log.revertPlan(SCOPE, 3L);
+		ChangesetLog.RevertTarget foo = toForward.targets().get("p/Foo");
+		assertEquals(ChangesetLog.RevertTargetKind.EFF0, foo.kind(),
+		 "in-window forward-revert entry at Eff_0 must resolve as EFF0, not GENERATION");
+		assertArrayEquals(fooEff0, foo.bytes());
+		assertEquals(ChangesetLog.effSha256(fooEff0), foo.effHash());
+	}
 }

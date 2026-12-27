@@ -138,11 +138,16 @@ public final class ChangesetLog {
 		for (Map.Entry<String, Changeset.Entry> e : evicted.entries().entrySet()) {
 			String className = e.getKey();
 			Changeset.Entry entry = e.getValue();
-			boolean eff0State = evicted.revertedToSeq() > 0L
-			 && entry.metaHash().isEmpty()
-			 && entry.effHash().equals(evicted.eff0().get(className));
-			frontier.put(className, new EvictedEntry(evicted.seq(), entry, eff0State));
+			frontier.put(className, new EvictedEntry(evicted.seq(), entry, isEff0State(evicted, className, entry)));
 		}
+	}
+
+	/** 判断某条前向回退记录是否将该类恢复到了 {@code Eff_0}（未进过 {@code AlignmentMetaStore}）。 */
+	private static boolean isEff0State(Changeset cs, String className, Changeset.Entry entry) {
+		return cs != null
+		 && cs.revertedToSeq() > 0L
+		 && entry.metaHash().isEmpty()
+		 && entry.effHash().equals(cs.eff0().get(className));
 	}
 
 	/**
@@ -331,17 +336,22 @@ public final class ChangesetLog {
 		Map<String, RevertTarget> targets = new LinkedHashMap<>();
 		List<String> missing = new ArrayList<>();
 		for (String className : new TreeMap<>(toMap(touched)).keySet()) {
+			Changeset latestCs = null;
 			Changeset.Entry latest = null;
 			for (Changeset cs : chain) {
 				if (cs.seq() > targetSeq) continue;
 				Changeset.Entry candidate = cs.entries().get(className);
-				if (candidate != null) latest = candidate;
+				if (candidate != null) {
+					latestCs = cs;
+					latest = candidate;
+				}
 			}
 			String effHash;
 			RevertTargetKind kind;
 			if (latest != null) {
 				effHash = latest.effHash();
-				kind = RevertTargetKind.GENERATION;
+				kind = isEff0State(latestCs, className, latest)
+				 ? RevertTargetKind.EFF0 : RevertTargetKind.GENERATION;
 			} else {
 				EvictedEntry evicted = frontier == null ? null : frontier.get(className);
 				if (evicted != null) {

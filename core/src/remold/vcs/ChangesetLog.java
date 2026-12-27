@@ -44,8 +44,20 @@ public final class ChangesetLog {
 	private final Map<Long, Long> abortedCounts = new LinkedHashMap<>();
 	/** 内容寻址的 Eff 字节（Eff_0 与逐代 Eff 共用，按 sha256 去重）：回退的唯一字节来源。 */
 	private final Map<String, byte[]> effBlobs = new LinkedHashMap<>();
+	/**
+	 * 滑窗淘汰前沿快照（按 scope、按类名）：记录被滑窗淘汰的旧代里每个被修改过的类的最新条目。
+	 *
+	 * <p>用于区分"该类从未在 {@code targetSeq} 及之前修改过（应回退到 {@code Eff_0}）"与
+	 * "该类在滑窗下界之前被修改过、只是旧代已被窗口淘汰（绝不可静默回退到 {@code Eff_0}）"。
+	 * 仅保存 {@code long}/字符串/哈希，不持 {@code Class}、{@code ClassLoader} 或字节数组（不变量 C8）。</p>
+	 */
+	private final Map<Long, Map<String, EvictedEntry>> evictedFrontiers = new LinkedHashMap<>();
+	/** 每个 scope 已被滑窗淘汰的最大 {@code seq}（淘汰前沿水位）。 */
+	private final Map<Long, Long> evictedFloorSeq = new LinkedHashMap<>();
 	private long effBytesHeld;
 	private int effDroppedCount;
+
+	private record EvictedEntry(long seq, Changeset.Entry entry, boolean eff0State) { }
 
 	private ChangesetLog() {
 	}
@@ -106,9 +118,31 @@ public final class ChangesetLog {
 		 sorted, withBirths(loaderScope, manifest), replayFacts, algoVersion, buildId, patchTiming,
 		 eff0, 0L);
 		chain.addLast(next);
-		int window = window();
-		while (chain.size() > window) chain.removeFirst();
+		evictOverflow(loaderScope, chain);
 		return next;
+	}
+
+	/** 滑窗淘汰：把超出窗口的旧代从队头摘除，并将其每类最新条目并入该 scope 的淘汰前沿快照。 */
+	private void evictOverflow(long loaderScope, ArrayDeque<Changeset> chain) {
+		int window = window();
+		while (chain.size() > window) {
+			Changeset evicted = chain.removeFirst();
+			recordEvicted(loaderScope, evicted);
+		}
+	}
+
+	private void recordEvicted(long loaderScope, Changeset evicted) {
+		evictedFloorSeq.merge(loaderScope, evicted.seq(), Math::max);
+		Map<String, EvictedEntry> frontier =
+		 evictedFrontiers.computeIfAbsent(loaderScope, ignored -> new LinkedHashMap<>());
+		for (Map.Entry<String, Changeset.Entry> e : evicted.entries().entrySet()) {
+			String className = e.getKey();
+			Changeset.Entry entry = e.getValue();
+			boolean eff0State = evicted.revertedToSeq() > 0L
+			 && entry.metaHash().isEmpty()
+			 && entry.effHash().equals(evicted.eff0().get(className));
+			frontier.put(className, new EvictedEntry(evicted.seq(), entry, eff0State));
+		}
 	}
 
 	/**
@@ -238,11 +272,38 @@ public final class ChangesetLog {
 	}
 
 	/**
+	 * 返回指定 scope 中某类的最新已提交条目（优先查当前窗口，其次查滑窗淘汰前沿）；未提交过则返回空。
+	 */
+	public synchronized Optional<Changeset.Entry> latestEntry(long loaderScope, String className) {
+		if (className == null) return Optional.empty();
+		ArrayDeque<Changeset> chain = chains.get(loaderScope);
+		Changeset.Entry latest = null;
+		if (chain != null) {
+			for (Changeset cs : chain) {
+				Changeset.Entry candidate = cs.entries().get(className);
+				if (candidate != null) latest = candidate;
+			}
+		}
+		if (latest != null) return Optional.of(latest);
+		Map<String, EvictedEntry> frontier = evictedFrontiers.get(loaderScope);
+		EvictedEntry evicted = frontier == null ? null : frontier.get(className);
+		return evicted == null ? Optional.empty() : Optional.of(evicted.entry());
+	}
+
+	/** 按内容哈希取回保留的 Eff 字节防御拷贝；未保留或已按预算淘汰时返回 {@code null}。 */
+	public synchronized byte[] effBlob(String effHash) {
+		if (effHash == null || effHash.isEmpty()) return null;
+		byte[] bytes = effBlobs.get(effHash);
+		return bytes == null ? null : bytes.clone();
+	}
+
+	/**
 	 * 计算回退到 {@code targetSeq} 需要的目标字节集合（§2.1.1 区间回退约束）。
 	 *
 	 * <p>取 {@code (targetSeq, HEAD]} 内所有被改过类的并集：每类取其 {@code seq <= targetSeq} 的最新
-	 * Eff；若该类的首次修改就落在被回退区间内，则取它的 {@code Eff_0}。任一类拿不到字节即整体拒绝，
-	 * 不做部分回退。</p>
+	 * Eff（先查当前窗口，再查滑窗淘汰前沿快照）；仅当该类在 {@code <= targetSeq} 从未被修改过（窗口与
+	 * 淘汰前沿均无记录）时才取 {@code Eff_0}。任一类拿不到字节或历史已被淘汰越过目标即整体 fail-closed 拒绝，
+	 * 不做部分回退，也绝不把滑窗前的修改误降级为 {@code Eff_0}。</p>
 	 */
 	public synchronized RevertPlan revertPlan(long loaderScope, long targetSeq) {
 		ArrayDeque<Changeset> chain = chains.get(loaderScope);
@@ -252,13 +313,21 @@ public final class ChangesetLog {
 		for (Changeset cs : chain) {
 			if (cs.seq() == targetSeq) target = cs;
 		}
-		if (target == null) throw new NotRevertableException(null, Changeset.Availability.ADDRESSABLE);
+		if (target == null) {
+			Long floor = evictedFloorSeq.get(loaderScope);
+			String reason = floor != null && targetSeq <= floor
+			 ? "history evicted past targetSeq " + targetSeq + " (evictedFloor=" + floor + ")"
+			 : "";
+			throw new NotRevertableException(null, targetSeq, Changeset.Availability.ADDRESSABLE,
+			 List.of(), reason);
+		}
 		if (targetSeq >= head.seq()) return new RevertPlan(targetSeq, head.seq(), Map.of());
 
 		Set<String> touched = new LinkedHashSet<>();
 		for (Changeset cs : chain) {
 			if (cs.seq() > targetSeq) touched.addAll(cs.entries().keySet());
 		}
+		Map<String, EvictedEntry> frontier = evictedFrontiers.get(loaderScope);
 		Map<String, RevertTarget> targets = new LinkedHashMap<>();
 		List<String> missing = new ArrayList<>();
 		for (String className : new TreeMap<>(toMap(touched)).keySet()) {
@@ -268,19 +337,36 @@ public final class ChangesetLog {
 				Changeset.Entry candidate = cs.entries().get(className);
 				if (candidate != null) latest = candidate;
 			}
-			// Eff_0 只在引入该类的后代上记录，并被后续各代原样携带；新区间回退必须从最新一代取它。
-			String effHash = latest == null ? head.eff0().get(className) : latest.effHash();
-			byte[] bytes = effHash == null ? null : effBlobs.get(effHash);
+			String effHash;
+			RevertTargetKind kind;
+			if (latest != null) {
+				effHash = latest.effHash();
+				kind = RevertTargetKind.GENERATION;
+			} else {
+				EvictedEntry evicted = frontier == null ? null : frontier.get(className);
+				if (evicted != null) {
+					if (evicted.seq() > targetSeq) {
+						missing.add(className);
+						continue;
+					}
+					effHash = evicted.entry().effHash();
+					kind = evicted.eff0State() ? RevertTargetKind.EFF0 : RevertTargetKind.GENERATION;
+				} else {
+					// Eff_0 只在引入该类的后代上记录，并被后续各代原样携带；仅当类在 <= targetSeq 从未被修改时才使用。
+					effHash = head.eff0().get(className);
+					kind = RevertTargetKind.EFF0;
+				}
+			}
+			byte[] bytes = effHash == null || effHash.isEmpty() ? null : effBlobs.get(effHash);
 			if (bytes == null) {
 				missing.add(className);
 				continue;
 			}
-			targets.put(className, new RevertTarget(className, effHash, bytes.clone(),
-			 latest == null ? RevertTargetKind.EFF0 : RevertTargetKind.GENERATION));
+			targets.put(className, new RevertTarget(className, effHash, bytes.clone(), kind));
 		}
 		if (!missing.isEmpty()) {
 			// 点名缺字节的类：否则只能在"回退被拒"与"回退错代"之间靠猜。
-			throw new NotRevertableException(target, Changeset.Availability.REPLAYABLE, missing);
+			throw new NotRevertableException(target, targetSeq, Changeset.Availability.REPLAYABLE, missing, "");
 		}
 		return new RevertPlan(targetSeq, head.seq(), targets);
 	}
@@ -304,11 +390,19 @@ public final class ChangesetLog {
 		if (chain == null || chain.isEmpty()) throw new IllegalStateException("no chain for scope " + loaderScope);
 		Changeset head = chain.peekLast();
 		Map<String, Changeset.Entry> entries = new TreeMap<>();
+		Map<String, EvictedEntry> frontier = evictedFrontiers.get(loaderScope);
 		for (RevertTarget t : new TreeMap<>(plan.targets()).values()) {
 			Changeset.Entry source = null;
 			for (Changeset cs : chain) {
+				if (cs.seq() > plan.targetSeq()) continue;
 				Changeset.Entry candidate = cs.entries().get(t.className());
 				if (candidate != null) source = candidate;
+			}
+			if (source == null && t.fromGeneration() && frontier != null) {
+				EvictedEntry evicted = frontier.get(t.className());
+				if (evicted != null && evicted.seq() <= plan.targetSeq()) {
+					source = evicted.entry();
+				}
 			}
 			String rawHash = source == null ? t.effHash() : source.rawHash();
 			String metaHash = source == null ? "" : source.metaHash();
@@ -319,8 +413,7 @@ public final class ChangesetLog {
 		 withBirths(loaderScope, Changeset.Manifest.EMPTY), List.of(), algoVersion, buildId, patchTiming,
 		 head.eff0(), plan.targetSeq());
 		chain.addLast(next);
-		int window = window();
-		while (chain.size() > window) chain.removeFirst();
+		evictOverflow(loaderScope, chain);
 		return next;
 	}
 
@@ -390,6 +483,8 @@ public final class ChangesetLog {
 		lastDroppedBirths.clear();
 		lastUnresolvedBirths.clear();
 		chains.clear();
+		evictedFrontiers.clear();
+		evictedFloorSeq.clear();
 		abortedCounts.clear();
 		effBlobs.clear();
 		effBytesHeld = 0L;
@@ -433,13 +528,19 @@ public final class ChangesetLog {
 		private final transient List<String> missingClasses;
 
 		NotRevertableException(Changeset target, Changeset.Availability level) {
-			this(target, level, List.of());
+			this(target, target == null ? -1L : target.seq(), level, List.of(), "");
 		}
 
 		NotRevertableException(Changeset target, Changeset.Availability level, List<String> missingClasses) {
-			super("NOT_REVERTABLE: seq=" + (target == null ? -1 : target.seq())
+			this(target, target == null ? -1L : target.seq(), level, missingClasses, "");
+		}
+
+		NotRevertableException(Changeset target, long requestedSeq, Changeset.Availability level,
+		                       List<String> missingClasses, String reason) {
+			super("NOT_REVERTABLE: seq=" + (target == null ? requestedSeq : target.seq())
 			 + " level=" + level
-			 + (missingClasses == null || missingClasses.isEmpty() ? "" : " missing=" + missingClasses));
+			 + (missingClasses == null || missingClasses.isEmpty() ? "" : " missing=" + missingClasses)
+			 + (reason == null || reason.isEmpty() ? "" : " reason=" + reason));
 			this.target = target;
 			this.level = level;
 			this.missingClasses = missingClasses == null ? List.of() : List.copyOf(missingClasses);

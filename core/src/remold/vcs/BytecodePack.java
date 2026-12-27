@@ -264,8 +264,8 @@ public final class BytecodePack {
 			// births=bad 这类损坏文本不能靠 Births.parse 静默退回 0..0 蒙混过关；
 			// 两个计数字段同理，损坏时 parseInt 会静默钳成 0，必须在这里封死。
 			if (!isWellFormedBirths(fields.get("births"))) return Compat.REFUSED_MALFORMED;
-			if (!isNonNegativeDecimal(fields.get("droppedBirths"))) return Compat.REFUSED_MALFORMED;
-			if (!isNonNegativeDecimal(fields.get("unresolvedBirths"))) return Compat.REFUSED_MALFORMED;
+			if (!isNonNegativeInt(fields.get("droppedBirths"))) return Compat.REFUSED_MALFORMED;
+			if (!isNonNegativeInt(fields.get("unresolvedBirths"))) return Compat.REFUSED_MALFORMED;
 			return Compat.OK;
 		} catch (Throwable t) {
 			return Compat.REFUSED_MALFORMED;
@@ -402,9 +402,11 @@ public final class BytecodePack {
 		byte[] alignOut = readBytes(in);
 		byte[] jvmEff = readBytes(in);
 		int invN = in.readInt();
+		if (invN < 0 || invN > 1_000_000) throw new IOException("corrupt pack: inventedNames count " + invN);
 		Set<String> invented = new LinkedHashSet<>();
 		for (int i = 0; i < invN; i++) invented.add(in.readUTF());
 		int mapN = in.readInt();
+		if (mapN < 0 || mapN > 1_000_000) throw new IOException("corrupt pack: methodMapping count " + mapN);
 		Map<String, String> mapping = new LinkedHashMap<>();
 		for (int i = 0; i < mapN; i++) mapping.put(in.readUTF(), in.readUTF());
 		return new Entry(className, oldEff, preAlign, alignOut, jvmEff, invented, mapping, bridges);
@@ -447,13 +449,32 @@ public final class BytecodePack {
 		Files.move(tmp, dst, StandardCopyOption.REPLACE_EXISTING);
 	}
 
-	/** {@code births=prev..curr} 的严格形态校验（两个非负十进制 + 恰好一个 {@code ..}）。 */
+	/** {@code births=prev..curr} 的严格形态校验（两个非负 long 十进制、无溢出、{@code prev <= curr} 且恰好一个 {@code ..}）。 */
 	private static boolean isWellFormedBirths(String text) {
 		if (text == null) return false;
 		String t = text.trim();
 		int sep = t.indexOf("..");
 		if (sep <= 0 || sep != t.lastIndexOf("..")) return false;
-		return isNonNegativeDecimal(t.substring(0, sep)) && isNonNegativeDecimal(t.substring(sep + 2));
+		String left = t.substring(0, sep);
+		String right = t.substring(sep + 2);
+		if (!isNonNegativeDecimal(left) || !isNonNegativeDecimal(right)) return false;
+		try {
+			long prev = Long.parseLong(left.trim());
+			long curr = Long.parseLong(right.trim());
+			return prev <= curr;
+		} catch (NumberFormatException e) {
+			return false;
+		}
+	}
+
+	private static boolean isNonNegativeInt(String s) {
+		if (!isNonNegativeDecimal(s)) return false;
+		try {
+			Integer.parseInt(s.trim());
+			return true;
+		} catch (NumberFormatException e) {
+			return false;
+		}
 	}
 
 	private static boolean isNonNegativeDecimal(String s) {

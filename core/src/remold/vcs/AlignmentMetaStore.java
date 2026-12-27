@@ -286,6 +286,11 @@ public final class AlignmentMetaStore {
 			slot.blobBytesHeld += found.blobBytes();
 			if (found.blobBytes() > 0) slot.blobHolders.put(found.seq, found);
 		}
+		if (prev != null && prev != found && !containsIdentity(d, prev)) {
+			slot.blobBytesHeld -= prev.blobBytes();
+			slot.blobHolders.remove(prev.seq);
+			if (slot.blobBytesHeld < 0L) slot.blobBytesHeld = 0L;
+		}
 		slot.head.put(className, found);
 		if (d.size() > HISTORY_PER_CLASS) {
 			Entry evicted = d.removeLast();
@@ -532,6 +537,9 @@ public final class AlignmentMetaStore {
 		long n = 0;
 		Set<Entry> seen = Collections.newSetFromMap(new IdentityHashMap<>());
 		for (Entry e : bootstrapSlot.head.values()) if (seen.add(e)) n += e.blobBytes();
+		for (Deque<Entry> d : bootstrapSlot.history.values()) {
+			for (Entry e : d) if (seen.add(e)) n += e.blobBytes();
+		}
 		for (LoaderSlot s : slots.values()) {
 			for (Entry e : s.head.values()) if (seen.add(e)) n += e.blobBytes();
 			for (Deque<Entry> d : s.history.values()) {
@@ -706,7 +714,7 @@ public final class AlignmentMetaStore {
 
 	private void noteBlobDrop(String className, String why) {
 		droppedBlobCount++;
-		if (LOGGED_BLOB_DROPS.add(className)) {
+		if (className != null && LOGGED_BLOB_DROPS.add(className)) {
 			RemoldAgent.warn("[VCS] Raw_prev blob not recorded for " + className + ": " + why
 				+ ". Next round falls back to the effective-bytes baseline for this class"
 				+ " (-Dremold.vcs.meta_blob_bytes / -Dremold.vcs.meta_blob_per_class_bytes).");

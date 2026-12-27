@@ -97,10 +97,10 @@ public final class AnonHostResolver {
 		String nameParent = textHost(Names.internal(className));
 		if (knownNames != null && !knownNames.isEmpty() && nameParent != null
 		    && !nameParent.equals(id.className())) {
-			String raw = Names.internal(className);
-			String parentOnly = raw.substring(0, raw.length() - (raw.length() - nameParent.length()));
-			if (knownNames.contains(parentOnly) && parentOnly.length() > id.host().length()) {
-				return adopt(parentOnly, className.indexOf('.') >= 0);
+			boolean parentKnown = knownNames.contains(nameParent)
+				|| knownNames.contains(Names.external(nameParent));
+			if (parentKnown && nameParent.length() > id.host().length()) {
+				return adopt(nameParent, className.indexOf('.') >= 0);
 			}
 		}
 		return id.host();

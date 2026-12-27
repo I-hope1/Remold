@@ -954,6 +954,17 @@ public class RemoldAgent {
 	}
 
 	/**
+	 * 返回由 {@link JarExtractor} 从监控 JAR/ZIP 解压出来的临时文件所对应的原始 JAR 路径；
+	 * 若该路径并非由 JAR 解压而来，返回 {@code null}。
+	 */
+	public static Path sourceJarOf(Path extractedPath) {
+		if (extractedPath == null) return null;
+		Path jar = JarExtractor.tmpToJar().get(extractedPath);
+		if (jar != null) return jar;
+		return JarExtractor.tmpToJar().get(extractedPath.toAbsolutePath().normalize());
+	}
+
+	/**
 	 * 该路径是否被任一插件声明为"不监听"。
 	 *
 	 * <p>引擎自身不认识任何具体加载器的目录约定；"哪些目录在开发期不能监听"由插件投票。

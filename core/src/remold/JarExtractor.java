@@ -95,6 +95,7 @@ final class JarExtractor {
 									Path outPath = tmpDir.resolve(entryName.replace('/', File.separatorChar));
 									Files.createDirectories(outPath.getParent());
 									Files.write(outPath, zis.readAllBytes());
+									tmpToJar.put(outPath, jarPath);
 									extractedAssets.add(outPath);
 								}
 							}

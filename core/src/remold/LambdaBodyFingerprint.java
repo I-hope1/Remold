@@ -113,8 +113,12 @@ final class LambdaBodyFingerprint {
 					continue;
 				}
 			}
-			if (insn instanceof IntInsnNode ii && (op == Opcodes.BIPUSH || op == Opcodes.SIPUSH)) {
-				toks.add(BodyTok.constant(BodyTok.K_INT, ii.operand));
+			if (insn instanceof IntInsnNode ii) {
+				if (op == Opcodes.BIPUSH || op == Opcodes.SIPUSH) {
+					toks.add(BodyTok.constant(BodyTok.K_INT, ii.operand));
+				} else {
+					toks.add(BodyTok.other(op, ii.operand));
+				}
 				continue;
 			}
 			if (insn instanceof LdcInsnNode ldc) {
@@ -157,7 +161,7 @@ final class LambdaBodyFingerprint {
 				continue;
 			}
 			if (insn instanceof TypeInsnNode t) {
-				toks.add(BodyTok.other(op, hashName(maskDesc(t.desc, owner, anonIds))));
+				toks.add(BodyTok.other(op, hashName(maskName(t.desc, owner, anonIds))));
 				continue;
 			}
 			if (insn instanceof InvokeDynamicInsnNode indy) {

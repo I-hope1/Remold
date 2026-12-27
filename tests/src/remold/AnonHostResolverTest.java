@@ -250,4 +250,29 @@ class AnonHostResolverTest {
 			"named local class must never be renamed by AnonClassAligner: " + res.renameMap);
 		assertEquals(realAnon, res.renameMap.get(realAnon));
 	}
+
+	@Test
+	void groupHostSupportsBothInternalAndDottedKnownNames() {
+		String outer = HOST + "$1Local";
+		String inner = outer + "$1";
+		// An anonymous class inside a javac named local class can carry EnclosingMethod pointing to the TLC,
+		// while its textHost points to the enclosing local class (Host$1Local).
+		byte[] innerBytes = kotlinAnon(inner, HOST);
+
+		java.util.Set<String> internalKnown = java.util.Set.of(HOST, outer, inner);
+		java.util.Set<String> dottedKnown = java.util.Set.of(
+			"example.KtAnonTarget",
+			"example.KtAnonTarget$1Local",
+			"example.KtAnonTarget$1Local$1"
+		);
+
+		assertEquals(outer, AnonHostResolver.groupHost(inner, innerBytes, internalKnown));
+		assertEquals(outer, AnonHostResolver.groupHost(inner, innerBytes, dottedKnown),
+			"dotted knownNames must still resolve nested anonymous class to its real parent");
+		assertEquals("example.KtAnonTarget$1Local",
+			AnonHostResolver.groupHost("example.KtAnonTarget$1Local$1", innerBytes, dottedKnown),
+			"dotted input style must be preserved when resolved via dotted knownNames");
+		assertEquals(HOST, AnonHostResolver.groupHost(inner, innerBytes, java.util.Set.of("example.KtAnonTarget")),
+			"when the enclosing parent class is absent, fall back to attribute host");
+	}
 }

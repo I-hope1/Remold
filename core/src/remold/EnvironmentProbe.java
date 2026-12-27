@@ -40,11 +40,15 @@ final class EnvironmentProbe {
 	 * fail-closed，把「不知道」当成「没有」。</p>
 	 */
 	private static boolean probeEnhancedHotswap() {
-		String runtime = System.getProperty("java.vm.vendor", "")
-		 + ' ' + System.getProperty("java.vm.name", "")
-		 + ' ' + System.getProperty("java.runtime.version", "");
-		if (!looksLikeEnhancedRuntime(runtime)) return false;
-		return isFlagEnabled(ManagementFactory.getRuntimeMXBean().getInputArguments(), "AllowEnhancedClassRedefinition");
+		try {
+			String runtime = System.getProperty("java.vm.vendor", "")
+			 + ' ' + System.getProperty("java.vm.name", "")
+			 + ' ' + System.getProperty("java.runtime.version", "");
+			if (!looksLikeEnhancedRuntime(runtime)) return false;
+			return isFlagEnabled(ManagementFactory.getRuntimeMXBean().getInputArguments(), "AllowEnhancedClassRedefinition");
+		} catch (Throwable ignored) {
+			return false;
+		}
 	}
 
 	/**

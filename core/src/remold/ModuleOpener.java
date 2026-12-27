@@ -91,12 +91,16 @@ public final class ModuleOpener {
 			if (module == null) {
 				continue;
 			}
+			Set<Object> unnamed = unnamedModules();
+			if (unnamed.isEmpty()) {
+				continue;
+			}
 			Map<String, Set<Object>> targets = new LinkedHashMap<>();
 			// 注意：{@code redefineModule} 对"空目标集合"直接抛 {@code IllegalArgumentException:
 			// set of targets is empty}，所以必须显式列出要打开给谁——这里就是"所有我们能拿到的 unnamed
 			// module"（agent 自己、系统加载器、线程上下文加载器），等价于用户传 {@code =ALL-UNNAMED}。
 			for (String pkg : entry.getValue()) {
-				targets.put(pkg, unnamedModules());
+				targets.put(pkg, unnamed);
 			}
 			try {
 				redefineModule.invoke(inst, module, Collections.emptySet(), targets, targets,
@@ -176,7 +180,11 @@ public final class ModuleOpener {
 	 */
 	private static Set<Object> unnamedModules() {
 		Set<Object> modules = new java.util.LinkedHashSet<>();
-		addUnnamed(modules, ModuleOpener.class.getModule());
+		try {
+			addUnnamed(modules, Class.class.getMethod("getModule").invoke(ModuleOpener.class));
+		} catch (Throwable ignored) {
+			// Java 8 或受限环境下忽略
+		}
 		addUnnamed(modules, unnamedOf(ClassLoader.getSystemClassLoader()));
 		ClassLoader context = null;
 		try {

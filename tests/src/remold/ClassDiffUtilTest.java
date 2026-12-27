@@ -138,6 +138,23 @@ class ClassDiffUtilTest {
 	}
 
 	@Test
+	void nestedAnnotationAttributeOrderDoesNotMatter() {
+		String first = "package probe.dflt;\nimport java.lang.annotation.*;\n"
+			+ "@Retention(RetentionPolicy.RUNTIME)\n"
+			+ "public @interface Mark { Inner inner() default @Inner(x = 3, y = \"a\");\n"
+			+ "  @Retention(RetentionPolicy.RUNTIME) @interface Inner { int x(); String y(); } }\n";
+		String second = first.replace("x = 3, y = \"a\"", "y = \"a\", x = 3");
+
+		byte[] firstBytes = Fixtures.compile(Map.of(MARK, first)).get(MARK);
+		byte[] secondBytes = Fixtures.compile(Map.of(MARK, second)).get(MARK);
+
+		assertNull(ClassDiffUtil.describeAnnotationDefaultChange(firstBytes, secondBytes),
+			"reordering attributes on a nested annotation default must not be reported as a change");
+		assertNull(ClassDiffUtil.describeAnnotationDefaultChange(secondBytes, firstBytes),
+			"nested annotation comparison must be symmetric");
+	}
+
+	@Test
 	void nonAnnotationClassesAreNotJudged() {
 		Map<String, String> one = new LinkedHashMap<>();
 		one.put("probe.fix.Plain", "package probe.fix;\npublic class Plain { public String who() { return \"v1\"; } }\n");

@@ -46,6 +46,8 @@ final class WatchPathRegistry {
 	private static final Map<String, Set<Path>> watchDirSources = new ConcurrentHashMap<>();
 	/** 来源分槽映射表：sourceId -> 该来源下的待监控 Jar 集合 */
 	private static final Map<String, Set<Path>> watchJarSources = new ConcurrentHashMap<>();
+	/** 串行化分槽变更与 activeWatch* 聚合更新，避免并发交错覆盖或暴露空窗 */
+	private static final Object                 SYNC_LOCK       = new Object();
 
 	/** 只读视图：供 {@link RemoldAgentBootstrap#isProjectLocation} 判定"这个 CodeSource 是否属于工程自身"。 */
 	static Map<String, Set<Path>> dirSources() {
@@ -94,6 +96,7 @@ final class WatchPathRegistry {
 	 * 两个构建系统的输出目录不同，用户通常只给一个，另一个靠探测。</p>
 	 */
 	static void parse(String agentArgs, Set<Path> outDirs, Set<Path> outJars) {
+		if (agentArgs == null || agentArgs.isEmpty()) return;
 		for (String s : agentArgs.split(File.pathSeparator)) {
 			if (s.trim().isEmpty()) continue;
 			String trimmed = s.trim();
@@ -117,7 +120,7 @@ final class WatchPathRegistry {
 				}
 				continue;
 			}
-			Path   p  = Paths.get(trimmed).toAbsolutePath();
+			Path   p  = Paths.get(trimmed).toAbsolutePath().normalize();
 			String ps = p.toString();
 			if (Files.isDirectory(p)) {
 				outDirs.add(p);
@@ -163,33 +166,39 @@ final class WatchPathRegistry {
 
 	/** 整体替换某个来源的目录与 jar 集合（空集合等价于移除该来源），随后重新聚合。 */
 	static void set(String source, Set<Path> dirs, Set<Path> jars) {
-		if (dirs == null || dirs.isEmpty()) {
-			watchDirSources.remove(source);
-		} else {
-			watchDirSources.put(source, new CopyOnWriteArraySet<>(dirs));
+		boolean changed;
+		synchronized (SYNC_LOCK) {
+			if (dirs == null || dirs.isEmpty()) {
+				watchDirSources.remove(source);
+			} else {
+				watchDirSources.put(source, new CopyOnWriteArraySet<>(dirs));
+			}
+			if (jars == null || jars.isEmpty()) {
+				watchJarSources.remove(source);
+			} else {
+				watchJarSources.put(source, new CopyOnWriteArraySet<>(jars));
+			}
+			changed = syncAggregatedLocked();
 		}
-		if (jars == null || jars.isEmpty()) {
-			watchJarSources.remove(source);
-		} else {
-			watchJarSources.put(source, new CopyOnWriteArraySet<>(jars));
-		}
-		syncAggregated();
+		dispatchAfterSync(changed);
 	}
 
 	/** 移除某个来源的全部监控路径，随后重新聚合。 */
 	static void remove(String source) {
-		watchDirSources.remove(source);
-		watchJarSources.remove(source);
-		syncAggregated();
+		boolean changed;
+		synchronized (SYNC_LOCK) {
+			watchDirSources.remove(source);
+			watchJarSources.remove(source);
+			changed = syncAggregatedLocked();
+		}
+		dispatchAfterSync(changed);
 	}
 
 	/**
-	 * 把分槽集合聚合成"当前真正在监听"的目录/jar 集合。
-	 *
-	 * <p>集合发生变化 → 重建监听器（并重新扫一遍已加载类，因为新目录里可能已有旧字节）；
-	 * 集合未变 → 只触发一轮热更（路径没变，但内容可能变了）。</p>
+	 * 把分槽集合聚合成"当前真正在监听"的目录/jar 集合（需在 {@link #SYNC_LOCK} 内调用）。
+	 * 先 {@code addAll} 再 {@code retainAll}，避免并发读线程观察到短暂的空集合。
 	 */
-	private static void syncAggregated() {
+	private static boolean syncAggregatedLocked() {
 		Set<Path> aggregatedDirs = new HashSet<>();
 		for (Set<Path> s : watchDirSources.values()) {
 			aggregatedDirs.addAll(s);
@@ -201,19 +210,30 @@ final class WatchPathRegistry {
 
 		if (!activeWatchDirs.equals(aggregatedDirs) || !activeWatchJars.equals(aggregatedJars)) {
 			info("Watch paths updated across sources:" + formatLog());
-			activeWatchDirs.clear();
 			activeWatchDirs.addAll(aggregatedDirs);
-			activeWatchJars.clear();
+			activeWatchDirs.retainAll(aggregatedDirs);
 			activeWatchJars.addAll(aggregatedJars);
+			activeWatchJars.retainAll(aggregatedJars);
+			return true;
+		}
+		return false;
+	}
+
+	/**
+	 * 在释放 {@link #SYNC_LOCK} 后派发监听重启或热更通知，避免持锁回调外部组件导致死锁。
+	 *
+	 * <p>集合发生变化 → 重建监听器（并重新扫一遍已加载类，因为新目录里可能已有旧字节）；
+	 * 集合未变 → 只触发一轮热更（路径没变，但内容可能变了）。</p>
+	 */
+	private static void dispatchAfterSync(boolean changed) {
+		if (changed) {
 			RemoldAgent.notifyWatchPathsChanged();
 			if (RemoldAgent.inst != null) {
 				RemoldAgent.initializeAgentState(RemoldAgent.inst.getAllLoadedClasses());
 				FileWatcherService.restart();
 			}
-		} else {
-			if (RemoldAgent.inst != null) {
-				RemoldAgent.triggerHotswap();
-			}
+		} else if (RemoldAgent.inst != null) {
+			RemoldAgent.triggerHotswap();
 		}
 	}
 

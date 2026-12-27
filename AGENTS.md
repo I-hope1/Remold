@@ -83,7 +83,8 @@ HotSwap / InitFix 核心开发规范。所有规则与不变量在本文件定�
 - **换无关输入**：换成无关同类操作，断言必不成立。
 
 **核心门禁与通用纪律**：
-- `./gradlew :tests:initFixOracle`（挂 `check`，纯 JVM）：Kotlin 夹具目录由 `-Dremold.ktfix.v1/v2` 传入，**绝不能**进入任何 classpath。迭代先跑它，收尾跑 `./gradlew check`。
+- 迭代时先单跑 `./gradlew :tests:initFixOracle`（纯 JVM），收尾跑 `./gradlew check`。默认 `check` 不含 Oracle。Kotlin 夹具目录由 `-Dremold.ktfix.v1/v2` 传入，**绝不能**进入任何 classpath。
+- `./gradlew e2eProbe` 包含 `:tests:initFixOracle` 等独立 JVM 探针。`./gradlew fullCheck`（或 `./gradlew check -Pfull`）合跑 `check` 和 `e2eProbe`。需要 JBR 的 `./gradlew dcevmProbeSuite` 按需单跑。
 - `./gradlew :tests:test`（挂 `check`）：测试数下限由 `tests/build.gradle` 的 `hstestMinTests` + `verifyTestCount` 守卫（总数 ≥ 基线且 `skipped == 0`）。
 - 新增或放宽安全门必须有负向阻断断言；修缺陷必须有先红后绿回归断言；新增/放宽安全门例外或关键修复必须做**变异检查**（故意改坏实现确认对应断言变红再恢复）。
 - 新增测试注释/断言建议用英文；涉中文输出任务须带 UTF-8 JVM 参数；改 `float`/`double` CAS 后须在真实 JDK 8 补测（`initFixOracle` 跑在 JDK 25，区分不出两种实现）。

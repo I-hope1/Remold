@@ -6,9 +6,11 @@
 
 ## 1. 常驻门禁与核心套件
 
-| 任务 | 挂载 `check` | 用途与注意点 |
+日常快检用 `./gradlew check`。第二档 `./gradlew e2eProbe` 包含 InitFix 差分 Oracle、Mixin 和 Kotlin class 模式等独立 JVM 探针。`./gradlew fullCheck`（或 `./gradlew check -Pfull`）合跑前两档。第三档 `./gradlew dcevmProbeSuite` 需要 JBR，按需单跑。
+
+| 任务 | 默认 `check` 包含 | 用途与注意点 |
 |:--|:--:|:--|
-| `./gradlew :tests:initFixOracle` | 是 | InitFix 差分 Oracle（纯 JVM 0 框架依赖）。Kotlin `ktfixV1`/`ktfixV2` 目录通过 `-Dremold.ktfix.v1/v2` 传入，**绝不能**进入任何 classpath；迭代期先跑它，收尾跑 `./gradlew check` |
+| `./gradlew :tests:initFixOracle` | 否（由 `e2eProbe` 引入） | InitFix 差分 Oracle（纯 JVM，零框架依赖）。Kotlin `ktfixV1`/`ktfixV2` 目录通过 `-Dremold.ktfix.v1/v2` 传入，**绝不能**进入任何 classpath。迭代期先单跑它，收尾跑 `./gradlew check` |
 | `./gradlew :tests:test` | 是 | 标准 JUnit 套件（含多版本 javac 现编夹具，入口用 `-Dhstest.javac8/11/17/21/25`）。测试数下限由 `tests/build.gradle` 的 `hstestMinTests` + `verifyTestCount` 守卫（总数 ≥ 基线且 `skipped == 0`） |
 | `./gradlew :tests:verifyDocStatusMarkers` | 是 | 检查 `docs/{initfix,topology,offset,ecosystem}` 与各模块 `*/src` 无违规状态标记 |
 | `./gradlew :tests:verifyStatusSingleSource` | 是 | 检查 `docs/**` 文档类型横幅与单一真相源边界（主源码不得出现交付状态散文） |

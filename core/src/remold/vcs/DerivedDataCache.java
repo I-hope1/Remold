@@ -45,7 +45,8 @@ public final class DerivedDataCache {
 	 * {@code -Dremold.vcs.derived_cache_bytes} 调小即可。</p>
 	 */
 	public static int maxEntries() {
-		return (int) Math.max(1L, Long.getLong("remold.vcs.derived_cache_entries", MAX_ENTRIES));
+		long configured = Long.getLong("remold.vcs.derived_cache_entries", MAX_ENTRIES);
+		return (int) Math.min(Integer.MAX_VALUE, Math.max(1L, configured));
 	}
 
 	/** 生效的估算字节上限。 */

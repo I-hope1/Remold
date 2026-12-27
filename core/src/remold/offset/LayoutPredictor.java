@@ -139,7 +139,12 @@ public final class LayoutPredictor {
 		ClassLoader parentLoader
 	) {
 		Map<String, byte[]> batch = new HashMap<>();
-		if (newBytecodes != null) batch.putAll(newBytecodes);
+		if (newBytecodes != null) {
+			for (Map.Entry<String, byte[]> e : newBytecodes.entrySet()) {
+				String key = e.getKey() == null ? null : e.getKey().replace('.', '/');
+				if (key != null) batch.put(key, e.getValue());
+			}
+		}
 		if (parentLoader != null && fallbackProvider != null) {
 			try {
 				Class<?> liveClass = Class.forName(targetClassDotName, false, parentLoader);
@@ -268,7 +273,7 @@ public final class LayoutPredictor {
 							String fn = liveField.getName();
 							if (!seen.add(c.getName() + "#" + fn)) continue;
 							long oldOff = UNSAFE.objectFieldOffset(liveField);
-							Field predField = findField(predDescClass, fn);
+							Field predField = findDeclaredFieldInHierarchy(predDescClass, c.getName(), fn);
 							if (predField == null) {
 								deleted.add(new DeletedField(descInternal, fn, oldOff));
 								continue;
@@ -327,11 +332,12 @@ public final class LayoutPredictor {
 		}
 	}
 
-	/** 沿父类链查找声明字段。 */
-	private static Field findField(Class<?> type, String name) {
+	/** 在父类链中按声明类名精确匹配字段，避免子类同名遮蔽字段把父类字段误对到子类偏移。 */
+	private static Field findDeclaredFieldInHierarchy(Class<?> type, String declaringClassName, String name) {
 		for (Class<?> c = type; c != null && c != Object.class; c = c.getSuperclass()) {
+			if (!c.getName().equals(declaringClassName)) continue;
 			try { return c.getDeclaredField(name); }
-			catch (NoSuchFieldException ignored) { }
+			catch (NoSuchFieldException ignored) { return null; }
 		}
 		return null;
 	}

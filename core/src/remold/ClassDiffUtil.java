@@ -284,9 +284,16 @@ public final class ClassDiffUtil {
 		List<Object> av = a.values == null ? Collections.emptyList() : a.values;
 		List<Object> bv = b.values == null ? Collections.emptyList() : b.values;
 		if (av.size() != bv.size()) return false;
+		if (av.isEmpty()) return true;
+		Map<Object, Object> bMap = new HashMap<>(bv.size());
+		for (int i = 0; i + 1 < bv.size(); i += 2) {
+			bMap.put(bv.get(i), bv.get(i + 1));
+		}
+		if (bMap.size() * 2 != av.size()) return false;
 		for (int i = 0; i + 1 < av.size(); i += 2) {
-			if (!Objects.equals(av.get(i), bv.get(i))) return false;
-			if (!sameAnnotationDefault(av.get(i + 1), bv.get(i + 1))) return false;
+			Object key = av.get(i);
+			if (!bMap.containsKey(key)) return false;
+			if (!sameAnnotationDefault(av.get(i + 1), bMap.get(key))) return false;
 		}
 		return true;
 	}

@@ -1,5 +1,8 @@
 package remold;
 
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.util.*;
 
 /**
@@ -23,24 +26,64 @@ import java.util.*;
  * @see remold.annotation.OnReload
  */
 public class InstanceTracker {
-	// 线程安全的弱引用集合
-	private static final Set<Object> watchedInstances =
-	 Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+	// 按对象身份（== / identityHashCode）维护弱引用集合：
+	// WeakHashMap 依赖 equals/hashCode，会导致值相等的不同实例被去重漏追、字段变更后哈希桶失效，
+	// 甚至在父类 <init> 末尾插桩调用时因子类字段未初始化而触发 equals/hashCode NPE。
+	private static final Set<WeakIdentityRef> watchedInstances = new HashSet<>();
+	private static final ReferenceQueue<Object> refQueue = new ReferenceQueue<>();
+
+	private static final class WeakIdentityRef extends WeakReference<Object> {
+		final int identityHash;
+
+		WeakIdentityRef(Object referent, ReferenceQueue<Object> queue) {
+			super(referent, queue);
+			this.identityHash = System.identityHashCode(referent);
+		}
+
+		@Override
+		public int hashCode() {
+			return identityHash;
+		}
+
+		@Override
+		public boolean equals(Object other) {
+			if (this == other) return true;
+			if (!(other instanceof WeakIdentityRef)) return false;
+			Object mine = get();
+			return mine != null && mine == ((WeakIdentityRef) other).get();
+		}
+	}
+
+	private static void drainQueueLocked() {
+		Reference<?> ref;
+		while ((ref = refQueue.poll()) != null) {
+			watchedInstances.remove(ref);
+		}
+	}
 
 	// 被注入的代码会调用这个
 	public static void register(Object obj) {
 		/* // 已经有更好的方法
 		if (LibTool.initialized()) return; */
 		if (obj == null) return;
-		watchedInstances.add(obj);
+		synchronized (watchedInstances) {
+			drainQueueLocked();
+			watchedInstances.add(new WeakIdentityRef(obj, refQueue));
+		}
 	}
 
 	// 获取某个类的所有存活实例
 	public static <T> List<T> getInstances(Class<T> clazz) {
 		List<T> list = new ArrayList<>();
+		if (clazz == null) return list;
 		synchronized (watchedInstances) {
-			for (Object obj : watchedInstances) {
-				if (clazz.isInstance(obj)) {
+			drainQueueLocked();
+			Iterator<WeakIdentityRef> it = watchedInstances.iterator();
+			while (it.hasNext()) {
+				Object obj = it.next().get();
+				if (obj == null) {
+					it.remove();
+				} else if (clazz.isInstance(obj)) {
 					list.add(clazz.cast(obj));
 				}
 			}

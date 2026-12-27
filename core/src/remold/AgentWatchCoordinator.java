@@ -62,6 +62,26 @@ final class AgentWatchCoordinator {
 
 	private AgentWatchCoordinator() {}
 
+	/**
+	 * 将 ZIP/JAR 条目名解析到 {@code tmpDir} 下并校验不越界（防 Zip Slip 路径穿越）。
+	 * 合法条目返回规范化后的目标路径；绝对路径或穿越出 {@code tmpDir} 的条目返回 {@code null}。
+	 */
+	static Path resolveSafeJarEntry(Path tmpDir, String entryName) {
+		if (tmpDir == null || entryName == null || entryName.isEmpty()) return null;
+		String normalizedEntry = entryName.replace('\\', '/');
+		if (normalizedEntry.startsWith("/")) return null;
+		try {
+			Path base = tmpDir.toAbsolutePath().normalize();
+			Path resolved = base.resolve(normalizedEntry.replace('/', File.separatorChar)).normalize();
+			if (!resolved.startsWith(base) || resolved.equals(base)) {
+				return null;
+			}
+			return resolved;
+		} catch (Throwable t) {
+			return null;
+		}
+	}
+
 	static void initializeAgentState(Class<?>[] classes) {
 		info("Scanning files...");
 		// 直接传入的 jar/zip 文件：立即解压扫描
@@ -83,7 +103,12 @@ final class AgentWatchCoordinator {
 								if (cName == null) continue;   // already reported (warn + reason) by the scan layer
 								if (isBlacklisted(cName)) continue;
 								long diskHash = calculateHash(diskBytes);
-								Path outPath  = tmpDir.resolve(entry.getName().replace('/', File.separatorChar));
+								Path outPath  = resolveSafeJarEntry(tmpDir, entry.getName());
+								if (outPath == null) {
+									ClassFileScan.warnOnly(jar + "!/" + entry.getName(), ClassFileScan.UNREADABLE,
+										"rejected unsafe zip entry path (path traversal)", RemoldAgent::warn);
+									continue;
+								}
 								Files.createDirectories(outPath.getParent());
 								Files.write(outPath, diskBytes);
 								JarExtractor.tmpToJar().put(outPath, jar);
@@ -105,7 +130,11 @@ final class AgentWatchCoordinator {
 						}
 					}
 				}
-				if (!outOfSync.isEmpty()) pendingChanges.addAll(outOfSync);
+				if (!outOfSync.isEmpty()) {
+					synchronized (pendingChanges) {
+						pendingChanges.addAll(outOfSync);
+					}
+				}
 			} catch (IOException e) {
 				error("Failed to scan direct jar: " + jar, e);
 			}
@@ -118,7 +147,7 @@ final class AgentWatchCoordinator {
 					String s = p.toString().replace('\\', '/');
 					if (isWatchPathIgnored(p)) return false;
 					// jar/zip 只取 root 直属子文件（depth == 1），.class 全量递归
-					if (s.endsWith(".jar") || s.endsWith(".zip")) return p.getParent().equals(root);
+					if (s.endsWith(".jar") || s.endsWith(".zip")) return Objects.equals(p.getParent(), root);
 					return s.endsWith(".class");
 				}).forEach(path -> {
 					String ps = path.toString();
@@ -145,7 +174,12 @@ final class AgentWatchCoordinator {
 											byte[] memBytes = getRuntimeBytecode(cName);
 											if (memBytes != null && calculateHash(memBytes) != diskHash) {
 												if (DEBUG) log("[INIT-SYNC] " + cName + " (in jar) is out of sync. Reloading...");
-												Path outPath = tmpDir.resolve(entry.getName().replace('/', File.separatorChar));
+												Path outPath = resolveSafeJarEntry(tmpDir, entry.getName());
+												if (outPath == null) {
+													ClassFileScan.warnOnly(absJar + "!/" + entry.getName(), ClassFileScan.UNREADABLE,
+														"rejected unsafe zip entry path (path traversal)", RemoldAgent::warn);
+													continue;
+												}
 												Files.createDirectories(outPath.getParent());
 												Files.write(outPath, diskBytes);
 												JarExtractor.tmpToJar().put(outPath, absJar);
@@ -164,7 +198,11 @@ final class AgentWatchCoordinator {
 								}
 							}
 							// 批量加入，只锁一次
-							if (!outOfSync.isEmpty()) pendingChanges.addAll(outOfSync);
+							if (!outOfSync.isEmpty()) {
+								synchronized (pendingChanges) {
+									pendingChanges.addAll(outOfSync);
+								}
+							}
 						} catch (IOException e) {
 							ClassFileScan.warnOnly(String.valueOf(absJar), ClassFileScan.UNREADABLE,
 								"could not scan jar: " + ClassFileScan.describe(e), RemoldAgent::warn);
@@ -215,7 +253,9 @@ final class AgentWatchCoordinator {
 				byte[] memBytes = getRuntimeBytecode(cName);
 				if (memBytes != null && calculateHash(memBytes) != diskHash) {
 					if (DEBUG) log("[INIT-SYNC] " + cName + " is out of sync. Reloading...");
-					pendingChanges.add(path);
+					synchronized (pendingChanges) {
+						pendingChanges.add(path);
+					}
 					clearStaleDiskHash(cName, diskHash);
 				} else {
 					recordInitialDiskHash(cName, diskHash);
@@ -229,7 +269,11 @@ final class AgentWatchCoordinator {
 		// 入参 classes 是调用方在 FileWatcherService.restart 之前取的快照，此刻可能已过期
 		// （旧 watcher 排进 scheduler 的任务期间可能又有类被加载）。改走 triggerHotswap()，
 		// 由它在锁内重新取一份新鲜快照。
-		if (!pendingChanges.isEmpty() || !pendingAssetChanges.isEmpty()) triggerHotswap();
+		boolean hasPending;
+		synchronized (pendingChanges) {
+			hasPending = !pendingChanges.isEmpty() || !pendingAssetChanges.isEmpty();
+		}
+		if (hasPending) triggerHotswap();
 	}
 
 	private static void recordInitialDiskHash(String className, long diskHash) {
@@ -605,10 +649,12 @@ final class AgentWatchCoordinator {
 			}
 			if (classDue) {
 				if (jars != null) {
-					try {
-						jars.forEach(JarExtractor::extract);
-					} catch (Throwable t) {
-						error("[HOTSWAP] Jar extraction failed; the current class batch will still be processed: " + t);
+					for (Path jar : jars) {
+						try {
+							JarExtractor.extract(jar);
+						} catch (Throwable t) {
+							error("[HOTSWAP] Jar extraction failed for " + jar + "; remaining jars and class batch will still be processed: " + t);
+						}
 					}
 				}
 				Set<Path> changes;
@@ -717,7 +763,13 @@ final class AgentWatchCoordinator {
 			jars = new HashSet<>(pendingJars);
 			pendingJars.clear();
 		}
-		jars.forEach(JarExtractor::extract);
+		for (Path jar : jars) {
+			try {
+				JarExtractor.extract(jar);
+			} catch (Throwable t) {
+				error("[HOTSWAP] Jar extraction failed for " + jar + "; remaining jars and class batch will still be processed: " + t);
+			}
+		}
 
 		Set<Path> changes;
 		Set<Path> assetChanges;

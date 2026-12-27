@@ -214,6 +214,7 @@ final class WatchPathRegistry {
 			activeWatchDirs.retainAll(aggregatedDirs);
 			activeWatchJars.addAll(aggregatedJars);
 			activeWatchJars.retainAll(aggregatedJars);
+			RemoldAgentBootstrap.clearProjectLocationCache();
 			return true;
 		}
 		return false;

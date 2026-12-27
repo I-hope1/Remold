@@ -4,6 +4,7 @@ import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -26,6 +27,7 @@ import static remold.RemoldAgent.isAssetFile;
 import static remold.RemoldAgent.log;
 import static remold.RemoldAgent.pendingAssetChanges;
 import static remold.RemoldAgent.pendingChanges;
+import static remold.RemoldAgent.warn;
 
 /**
  * jar / zip 热更新的落盘侧：解压到固定临时目录，并维护"临时 .class 路径 → 来源 jar"的映射。
@@ -75,6 +77,7 @@ final class JarExtractor {
 			// 清理该 jar 上一次留下的 tmpToJar 条目，防止 map 无限增长
 			tmpToJar.entrySet().removeIf(e -> e.getValue().equals(jarPath));
 
+			Path tmpDirNormalized = tmpDir.normalize();
 			List<Path> extracted = new ArrayList<>();
 			List<Path> extractedAssets = new ArrayList<>();
 			try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(Files.newInputStream(jarPath)))) {
@@ -83,21 +86,23 @@ final class JarExtractor {
 					try {
 						if (!entry.isDirectory()) {
 							String entryName = entry.getName();
+							Path outPath = resolveSafeEntryPath(tmpDirNormalized, entryName);
+							if (outPath == null) {
+								warn("[JAR] Skipping unsafe or invalid archive entry '" + entryName + "' in " + jarPath.getFileName());
+								continue;
+							}
 							if (entryName.endsWith(".class")) {
-								Path outPath = tmpDir.resolve(entryName.replace('/', File.separatorChar));
-								Files.createDirectories(outPath.getParent());
+								Path parent = outPath.getParent();
+								if (parent != null) Files.createDirectories(parent);
 								Files.write(outPath, zis.readAllBytes());
 								tmpToJar.put(outPath, jarPath);
 								extracted.add(outPath);
-							} else {
-								Path entryPath = Paths.get(entryName.replace('/', File.separatorChar));
-								if (isAssetFile(entryPath)) {
-									Path outPath = tmpDir.resolve(entryName.replace('/', File.separatorChar));
-									Files.createDirectories(outPath.getParent());
-									Files.write(outPath, zis.readAllBytes());
-									tmpToJar.put(outPath, jarPath);
-									extractedAssets.add(outPath);
-								}
+							} else if (isAssetFile(outPath)) {
+								Path parent = outPath.getParent();
+								if (parent != null) Files.createDirectories(parent);
+								Files.write(outPath, zis.readAllBytes());
+								tmpToJar.put(outPath, jarPath);
+								extractedAssets.add(outPath);
 							}
 						}
 					} finally {
@@ -123,6 +128,28 @@ final class JarExtractor {
 			}
 		} catch (IOException e) {
 			error("Failed to extract jar/zip: " + jarPath, e);
+		}
+	}
+
+	/**
+	 * 校验并解析归档条目路径，防止 Zip Slip 目录穿越或非法路径写到 {@code baseDir} 之外。
+	 *
+	 * @return 规范化后的安全目标路径；条目非法或试图越出 {@code baseDir} 时返回 {@code null}
+	 */
+	static Path resolveSafeEntryPath(Path baseDir, String entryName) {
+		if (baseDir == null || entryName == null || entryName.isEmpty()) return null;
+		String normalizedName = entryName.replace('\\', '/');
+		if (normalizedName.startsWith("/")) return null;
+		if (normalizedName.length() >= 2 && normalizedName.charAt(1) == ':') return null;
+		Path normalizedBase = baseDir.normalize();
+		try {
+			Path resolved = normalizedBase.resolve(normalizedName).normalize();
+			if (!resolved.startsWith(normalizedBase) || resolved.equals(normalizedBase)) {
+				return null;
+			}
+			return resolved;
+		} catch (InvalidPathException e) {
+			return null;
 		}
 	}
 

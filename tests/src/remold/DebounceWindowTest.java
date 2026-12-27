@@ -101,4 +101,36 @@ class DebounceWindowTest {
 		assertFalse(window.hasPendingAsset());
 		assertEquals(-1L, window.nextDelayNanos(0));
 	}
+
+	@Test
+	void nanoTimeWrapAroundPreservesDueAndLatchedOrdering() {
+		DebounceWindow window = new DebounceWindow(800, 250);
+		long nearMax = Long.MAX_VALUE - 100 * MS;
+
+		// Deadline wraps past Long.MAX_VALUE into negative signed longs.
+		window.onClass(nearMax);
+		window.onAsset(nearMax);
+		assertFalse(window.isClassDue(Long.MAX_VALUE));
+		assertFalse(window.isAssetDue(Long.MAX_VALUE));
+		// At nearMax + 100ms, asset deadline (250ms) is 150ms away while class (800ms) is 700ms away.
+		assertEquals(150 * MS, window.nextDelayNanos(nearMax + 100 * MS));
+
+		long wrappedAssetDue = nearMax + 250 * MS;
+		assertTrue(window.isAssetDue(wrappedAssetDue));
+		assertFalse(window.isClassDue(wrappedAssetDue));
+
+		long wrappedClassDue = nearMax + 800 * MS;
+		assertTrue(window.isClassDue(wrappedClassDue));
+		assertEquals(0L, window.nextDelayNanos(wrappedClassDue));
+
+		// Sticky latched due must not move deadline forward across wrap-around.
+		window.clearAll();
+		long latchAt = Long.MAX_VALUE - 10 * MS;
+		window.markClassDueNow(latchAt);
+		long lateEventAfterWrap = latchAt + 50 * MS;
+		window.onClass(lateEventAfterWrap);
+		assertTrue(window.isClassDue(lateEventAfterWrap));
+		assertTrue(window.isClassDue(latchAt));
+		assertEquals(0L, window.nextDelayNanos(lateEventAfterWrap));
+	}
 }

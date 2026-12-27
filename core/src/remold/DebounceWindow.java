@@ -57,7 +57,9 @@ public final class DebounceWindow {
 	public synchronized void onClass(long nowNanos) {
 		classPending = true;
 		if (classDueLatched) {
-			classDeadlineNanos = Math.min(classDeadlineNanos, nowNanos);
+			if (nowNanos - classDeadlineNanos < 0L) {
+				classDeadlineNanos = nowNanos;
+			}
 			return;
 		}
 		classDeadlineNanos = nowNanos + classWindowNanos;
@@ -113,12 +115,12 @@ public final class DebounceWindow {
 
 	/** Class 流是否已静默到期（只代表“时间到”，调用方还要确认队列非空）。 */
 	public synchronized boolean isClassDue(long nowNanos) {
-		return classPending && classDeadlineNanos <= nowNanos;
+		return classPending && (classDeadlineNanos - nowNanos) <= 0L;
 	}
 
 	/** 资源流是否已静默到期。 */
 	public synchronized boolean isAssetDue(long nowNanos) {
-		return assetPending && assetDeadlineNanos <= nowNanos;
+		return assetPending && (assetDeadlineNanos - nowNanos) <= 0L;
 	}
 
 	/** Class 批次已处理完：清除 Class 流状态（同时清除 {@link #markClassDueNow(long)} 的 sticky latch）。 */

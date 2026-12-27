@@ -473,9 +473,9 @@ public class AnnotationTransformer implements ClassFileTransformer {
 
 		// ================== 内部重定义 或 首次加载 通道 ==================
 		if (FORCE_STATIC_LAMBDA) {
-			classfileBuffer = forceStaticLambdas(classfileBuffer, className, loader);
-			if (classfileBuffer != bytes) {
-				bytes = classfileBuffer;
+			byte[] forced = forceStaticLambdas(bytes, className, loader);
+			if (forced != bytes) {
+				bytes = forced;
 				modified = true;
 			}
 		}
@@ -496,7 +496,6 @@ public class AnnotationTransformer implements ClassFileTransformer {
 			}
 		} catch (Throwable t) {
 			error("Transformer crashed for class: " + dotClassName, t);
-			return null;
 		}
 
 		if (DEBUG && modified) writeTo(className, bytes);
@@ -700,7 +699,18 @@ public class AnnotationTransformer implements ClassFileTransformer {
 		return dst;
 	}
 
-	private static void shiftLocals(MethodNode mn) {
+	private static void shiftLocalVariableAnnotations(List<LocalVariableAnnotationNode> anns) {
+		if (anns == null) return;
+		for (LocalVariableAnnotationNode lvan : anns) {
+			if (lvan == null || lvan.index == null) continue;
+			for (int i = 0; i < lvan.index.size(); i++) {
+				Integer slot = lvan.index.get(i);
+				if (slot != null) lvan.index.set(i, slot + 1);
+			}
+		}
+	}
+
+	static void shiftLocals(MethodNode mn) {
 		for (AbstractInsnNode insn = mn.instructions.getFirst(); insn != null; insn = insn.getNext()) {
 			if (insn instanceof VarInsnNode v) v.var++;
 			else if (insn instanceof IincInsnNode i) i.var++;
@@ -708,6 +718,8 @@ public class AnnotationTransformer implements ClassFileTransformer {
 		if (mn.localVariables != null) {
 			for (LocalVariableNode lvn : mn.localVariables) lvn.index++;
 		}
+		shiftLocalVariableAnnotations(mn.visibleLocalVariableAnnotations);
+		shiftLocalVariableAnnotations(mn.invisibleLocalVariableAnnotations);
 		if (mn.parameters != null) {
 			mn.parameters.add(0, new ParameterNode("this$0", ACC_SYNTHETIC | ACC_FINAL));
 		}
@@ -1062,6 +1074,7 @@ public class AnnotationTransformer implements ClassFileTransformer {
 		}
 
 		public static remold.ref.ClassHierarchyOracle.HierarchyCheck checkAssignableFrom(String superType, String subType, ClassLoader loader) {
+			if (superType == null) return remold.ref.ClassHierarchyOracle.HierarchyCheck.UNKNOWN;
 			if (superType.equals(subType) || "java/lang/Object".equals(superType)) {
 				return remold.ref.ClassHierarchyOracle.HierarchyCheck.YES;
 			}
@@ -1183,6 +1196,9 @@ public class AnnotationTransformer implements ClassFileTransformer {
 		}
 		@Override
 		protected String getCommonSuperClass(String type1, String type2) {
+			if (type1 == null || type2 == null) {
+				return "java/lang/Object";
+			}
 			if (type1.equals(type2)) {
 				return type1;
 			}
@@ -1210,7 +1226,9 @@ public class AnnotationTransformer implements ClassFileTransformer {
 
 			String current = type1;
 			while (current != null) {
-				ancestors.add(current);
+				if (!ancestors.add(current)) {
+					break;   // 防止异常字节码导致父类环死循环
+				}
 
 				if ("java/lang/Object".equals(current)) {
 					break;   // Object 是根，再往上没有 superName
@@ -1226,13 +1244,14 @@ public class AnnotationTransformer implements ClassFileTransformer {
 				current = node.superName;
 			}
 
+			Set<String> visited2 = new HashSet<>();
 			current = type2;
 			while (current != null) {
 				if (ancestors.contains(current)) {
 					return current;   // 自底向上第一个命中即最近公共祖先
 				}
 
-				if ("java/lang/Object".equals(current)) {
+				if (!visited2.add(current) || "java/lang/Object".equals(current)) {
 					return "java/lang/Object";
 				}
 

@@ -478,6 +478,9 @@ public final class ReflectionCacheManager {
 		if (v instanceof long[]) return Arrays.toString((long[]) v);
 		if (v instanceof float[]) return Arrays.toString((float[]) v);
 		if (v instanceof double[]) return Arrays.toString((double[]) v);
+		// ASM AnnotationNode stores enum values as String[]{ descriptor, enumName }.
+		if (v instanceof String[]) return Arrays.toString((String[]) v);
+		if (v instanceof Object[]) return Arrays.deepToString((Object[]) v);
 		return String.valueOf(v);
 	}
 	//endregion

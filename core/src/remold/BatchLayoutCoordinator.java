@@ -640,6 +640,32 @@ final class BatchLayoutCoordinator {
 		applyRedefineLayoutGate(newBatchBytes, classToPath, transactions, skips, null, null);
 	}
 
+	/**
+	 * 非拒绝（放行 / 豁免 / 跳过）判决的延迟落盘记录：不动点收敛前，本批仍有类可能被后续轮次
+	 * 级联拒绝，因此非拒绝副作用（{@code LAYOUT_GATE_WAIVED}、{@code clearRejected}、告警日志）
+	 * 延后到不动点收束后、仅对最终留在 {@code newBatchBytes} 中的类各执行一次。
+	 */
+	private static final class DeferredPassOutcome {
+		final String className;
+		final LayoutDecision decision;
+		final RemovedMemberScan memberScan;
+		final String skipMessage;
+
+		DeferredPassOutcome(String className, LayoutDecision decision, RemovedMemberScan memberScan) {
+			this.className = className;
+			this.decision = decision;
+			this.memberScan = memberScan;
+			this.skipMessage = null;
+		}
+
+		DeferredPassOutcome(String className, String skipMessage) {
+			this.className = className;
+			this.decision = null;
+			this.memberScan = null;
+			this.skipMessage = skipMessage;
+		}
+	}
+
 	static void applyRedefineLayoutGate(Map<String, byte[]> newBatchBytes,
 	                                    Map<String, Path> classToPath,
 	                                    Map<String, AlignmentTransaction> transactions,
@@ -653,228 +679,267 @@ final class BatchLayoutCoordinator {
 			if (newBytes != null) scanLoadedClassForOffsets(newBytes);
 		}
 
-		// 本轮有"删实例字段"时才做读者扫描（内部先复用 diff 判断，没有删除就直接返回空表，零成本）。
-		long readersStartNanos = System.nanoTime();
-		Map<String, RemovedMemberScan> readersByClass =
-			RemovedMemberScanner.scan(newBatchBytes, classToPath, diffCache);
-		if (readersMsOut != null && readersMsOut.length > 0) {
-			readersMsOut[0] = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - readersStartNanos);
-		}
+		// 保留原始 classToPath 快照给读者扫描器：某轮拒绝把 B 移出 classToPath 后，
+		// 多模块场景下 B 所在的构建输出根仍须留在扫描根集中，才能在下一轮看到旧 B 对 A 的读取。
+		Map<String, Path> scanClassToPath = classToPath == null ? null : new LinkedHashMap<>(classToPath);
+		Map<String, GateCachedDiff> effectiveDiffCache = diffCache != null ? diffCache : new HashMap<>();
 
 		Set<String> rejectedHosts = new LinkedHashSet<>();
 		// 批次级存活探测上下文：本批 K 个类各问一次 liveness 就是 K 次全堆遍历，
 		// 第一次未命中缓存时改为整批一次遍历（docs/initfix/05-jvmti-heap.md §「批次存在性探测」）。
 		setLivenessBatch(newBatchBytes.keySet());
-		for (String className : new ArrayList<>(newBatchBytes.keySet())) {
-			if (isBlacklisted(className)) continue;
-			if (rejectedHosts.contains(LayoutDecisionEngine.hostNameOf(className))) continue;
 
-			byte[] newBytes = newBatchBytes.get(className);
-			if (newBytes == null) continue;
+		long totalReadersNanos = 0L;
+		Map<String, DeferredPassOutcome> deferredOutcomes = new LinkedHashMap<>();
 
-			// 若该类在磁盘上的文件哈希未发生变化，说明本批未修改该类，跳过布局门检查
-			long newHash = calculateHash(newBytes);
-			long classNameKey = CRC64.hashString(className);
-			synchronized (fileDiskHashes) {
-				long oldDiskHash = fileDiskHashes.get(classNameKey);
-				if (oldDiskHash != -1 && oldDiskHash != LongLongMap.NOT_FOUND && oldDiskHash == newHash) {
+		// 不动点循环：只要本轮有类被布局门拒绝或级联移出，旧字节码继续在 JVM 运行，
+		// 等价于批次外读者集合扩张；必须重扫被删成员读者并复评剩余类，直到零新增拒绝或批次清空。
+		// 常见路径（首轮零拒绝）只扫一次、只跑一轮，零额外开销。
+		while (!newBatchBytes.isEmpty()) {
+			int batchSizeBefore = newBatchBytes.size();
+			deferredOutcomes.clear();
+
+			// 本轮有"删实例/静态字段或方法"时才做读者扫描（内部先复用 diff 判断，没有删除就直接返回空表，零成本）。
+			long readersStartNanos = System.nanoTime();
+			Map<String, RemovedMemberScan> readersByClass =
+				RemovedMemberScanner.scan(newBatchBytes, scanClassToPath, effectiveDiffCache);
+			totalReadersNanos += System.nanoTime() - readersStartNanos;
+
+			for (String className : new ArrayList<>(newBatchBytes.keySet())) {
+				if (isBlacklisted(className)) continue;
+				if (rejectedHosts.contains(LayoutDecisionEngine.hostNameOf(className))) continue;
+
+				byte[] newBytes = newBatchBytes.get(className);
+				if (newBytes == null) continue;
+
+				// 若该类在磁盘上的文件哈希未发生变化，说明本批未修改该类，跳过布局门检查
+				long newHash = calculateHash(newBytes);
+				long classNameKey = CRC64.hashString(className);
+				synchronized (fileDiskHashes) {
+					long oldDiskHash = fileDiskHashes.get(classNameKey);
+					if (oldDiskHash != -1 && oldDiskHash != LongLongMap.NOT_FOUND && oldDiskHash == newHash) {
+						continue;
+					}
+				}
+
+				Class<?> targetClass = loadedClassesMap.get(className);
+				if (targetClass == null) continue; // 未加载：无旧状态需要保护
+
+				byte[] oldBytes = getRuntimeBytecode(className);
+				if (oldBytes == null) {
+					oldBytes = fetchOriginalBytecode(targetClass);
+					if (oldBytes != null) recordRuntimeBytecode(className, oldBytes);
+				}
+				if (oldBytes == null) {
+					deferredOutcomes.put(className, new DeferredPassOutcome(
+						className,
+						"[LAYOUT-SKIP] " + className + ": layout gate skipped — no baseline bytecode"
+						+ " to diff. Redefining without a field-layout check."));
 					continue;
 				}
-			}
 
-			Class<?> targetClass = loadedClassesMap.get(className);
-			if (targetClass == null) continue; // 未加载：无旧状态需要保护
-
-			byte[] oldBytes = getRuntimeBytecode(className);
-			if (oldBytes == null) {
-				oldBytes = fetchOriginalBytecode(targetClass);
-				if (oldBytes != null) recordRuntimeBytecode(className, oldBytes);
-			}
-			if (oldBytes == null) {
-				warn("[LAYOUT-SKIP] " + className + ": layout gate skipped — no baseline bytecode"
-				     + " to diff. Redefining without a field-layout check.");
-				continue;
-			}
-
-			List<String> changed;
-			Set<String> reinitFields = Set.of();
-			Map<String, String> unextractableReinit = Map.of();
-			Map<String, String> unsafeReinitScope = Map.of();
-			try {
-				GateCachedDiff cached = diffCache != null ? diffCache.get(className) : null;
-				ClassDiffUtil.ClassDiff diff;
-				boolean bodyDiffComputed;
-				boolean fullNodesLoaded;
-				if (cached != null && cached.oldBytes() == oldBytes && cached.newBytes() == newBytes) {
-					diff = cached.diff();
-					bodyDiffComputed = cached.bodyDiffComputed();
-					fullNodesLoaded = cached.fullNodesLoaded();
-				} else {
-					boolean fullDiff = DIFF_LOG || DEBUG;
-					diff = fullDiff
-						? ClassDiffUtil.diff(oldBytes, newBytes)
-						: ClassDiffUtil.diffStructural(oldBytes, newBytes);
-					bodyDiffComputed = fullDiff;
-					fullNodesLoaded = fullDiff;
-					if (diffCache != null) {
-						diffCache.put(className,
+				List<String> changed;
+				Set<String> reinitFields = Set.of();
+				Map<String, String> unextractableReinit = Map.of();
+				Map<String, String> unsafeReinitScope = Map.of();
+				try {
+					GateCachedDiff cached = effectiveDiffCache.get(className);
+					ClassDiffUtil.ClassDiff diff;
+					boolean bodyDiffComputed;
+					boolean fullNodesLoaded;
+					if (cached != null && cached.oldBytes() == oldBytes && cached.newBytes() == newBytes) {
+						diff = cached.diff();
+						bodyDiffComputed = cached.bodyDiffComputed();
+						fullNodesLoaded = cached.fullNodesLoaded();
+					} else {
+						boolean fullDiff = DIFF_LOG || DEBUG;
+						diff = fullDiff
+							? ClassDiffUtil.diff(oldBytes, newBytes)
+							: ClassDiffUtil.diffStructural(oldBytes, newBytes);
+						bodyDiffComputed = fullDiff;
+						fullNodesLoaded = fullDiff;
+						effectiveDiffCache.put(className,
 							new GateCachedDiff(oldBytes, newBytes, diff, bodyDiffComputed, fullNodesLoaded));
 					}
-				}
-				changed = diff.changedFields;
-				reinitFields = diff.reinitFields;
-				Set<String> fieldsToCheckExtractable = new LinkedHashSet<>(reinitFields);
-				if (diff.typeChangedFields != null) fieldsToCheckExtractable.addAll(diff.typeChangedFields);
-				if (!fieldsToCheckExtractable.isEmpty() && diff.newClass != null) {
-					if (!fullNodesLoaded) {
-						ClassDiffUtil.ensureFullClassNodes(diff, oldBytes, newBytes);
-						if (diffCache != null) {
-							diffCache.put(className,
+					changed = diff.changedFields;
+					reinitFields = diff.reinitFields;
+					Set<String> fieldsToCheckExtractable = new LinkedHashSet<>(reinitFields);
+					if (diff.typeChangedFields != null) fieldsToCheckExtractable.addAll(diff.typeChangedFields);
+					if (!fieldsToCheckExtractable.isEmpty() && diff.newClass != null) {
+						if (!fullNodesLoaded) {
+							ClassDiffUtil.ensureFullClassNodes(diff, oldBytes, newBytes);
+							effectiveDiffCache.put(className,
 								new GateCachedDiff(oldBytes, newBytes, diff, bodyDiffComputed, true));
 						}
+						unextractableReinit = InitFix.unextractableReinitFields(
+							targetClass, diff.newClass, fieldsToCheckExtractable);
+						if (!reinitFields.isEmpty()) {
+							// 继承字段 + 子类初始化器写同字段：INCLUDE_SUBCLASSES 会把声明类初值写进子类实例，
+							// 覆盖子类自己的初值且不重放子类赋值（docs/initfix/03-runtime-driver.md §4）。
+							unsafeReinitScope = InitFix.unsafeInheritedReinitFields(targetClass, diff.newClass, reinitFields);
+						}
 					}
-					unextractableReinit = InitFix.unextractableReinitFields(
-						targetClass, diff.newClass, fieldsToCheckExtractable);
-					if (!reinitFields.isEmpty()) {
-						// 继承字段 + 子类初始化器写同字段：INCLUDE_SUBCLASSES 会把声明类初值写进子类实例，
-						// 覆盖子类自己的初值且不重放子类赋值（docs/initfix/03-runtime-driver.md §4）。
-						unsafeReinitScope = InitFix.unsafeInheritedReinitFields(targetClass, diff.newClass, reinitFields);
-					}
+				} catch (Throwable t) {
+					deferredOutcomes.put(className, new DeferredPassOutcome(
+						className,
+						"[LAYOUT-SKIP] " + className + ": layout gate skipped — cannot diff ("
+						+ t.getClass().getSimpleName() + "). Redefining without a field-layout check."));
+					continue;
 				}
-			} catch (Throwable t) {
-				warn("[LAYOUT-SKIP] " + className + ": layout gate skipped — cannot diff ("
-				     + t.getClass().getSimpleName() + "). Redefining without a field-layout check.");
-				continue;
-			}
 
-			// 仅当决策路径实际需要存活实例判定且 changedFields 非兼容时才触发 STW 全堆遍历；
-			// 删字段、枚举、静态改动等分支无需触碰 hasLiveInstances。
-			final List<String> changedRef = changed;
-			Supplier<Liveness> livenessSupplier = () -> LayoutGate.checkChangedFields(changedRef).compatible()
-			 ? Liveness.LIVE
-			 : (hasLiveInstances(className) ? Liveness.LIVE : Liveness.NONE);
+				// 仅当决策路径实际需要存活实例判定且 changedFields 非兼容时才触发 STW 全堆遍历；
+				// 删字段、枚举、静态改动等分支无需触碰 hasLiveInstances。
+				final List<String> changedRef = changed;
+				Supplier<Liveness> livenessSupplier = () -> LayoutGate.checkChangedFields(changedRef).compatible()
+				 ? Liveness.LIVE
+				 : (hasLiveInstances(className) ? Liveness.LIVE : Liveness.NONE);
 
-			SuperclassDriftGate.DriftDecision drift = checkSuperclassDriftIfApplicable(
-				className, targetClass, changed, newBytes, newBatchBytes);
+				SuperclassDriftGate.DriftDecision drift = checkSuperclassDriftIfApplicable(
+					className, targetClass, changed, newBytes, newBatchBytes);
 
-			LayoutDecision d = decideLayout(className, changed, LAYOUT_GATE, livenessSupplier,
-			                                newBatchBytes.keySet(),
-			                                readersByClass.getOrDefault(className, RemovedMemberScan.NOT_SCANNED),
-			                                drift,
-			                                reinitFields,
-			                                unextractableReinit);
-			// Reinit 作用域安全门独立于 changedFields：即使布局门判 COMPATIBLE 也必须拒绝。
-			if (!unsafeReinitScope.isEmpty() && !LayoutGate.MODE_WARN.equals(LAYOUT_GATE)) {
-				d = LayoutDecisionEngine.rejectUnsafeReinitScope(className, Set.copyOf(newBatchBytes.keySet()),
-					unsafeReinitScope);
-			}
-
-			// 显式出口：取不到基线 / 无法 diff 就不是"放行"，而是"没法判"。
-			// 静默放行会重演"整轮静默失效"那类难排查的问题，所以必须说出来。
-			if (d.action() == LayoutAction.SKIP) {
-				warn("[LAYOUT-SKIP] " + className + ": layout gate skipped — no usable baseline"
-				     + " bytecode to diff. Redefining without a field-layout check.");
-				continue;
-			}
-
-			if (d.action() == LayoutAction.WAIVE_NO_READERS) {
-				LAYOUT_GATE_WAIVED.incrementAndGet();
-				clearRejected(className);
 				RemovedMemberScan memberScan =
 					readersByClass.getOrDefault(className, RemovedMemberScan.NOT_SCANNED);
-				StringBuilder note = new StringBuilder();
-				if (!memberScan.dispatchShifted().isEmpty()) {
-					note.append(" Fallback(s): ").append(memberScan.dispatchShifted().size())
-					    .append(" reference(s) now resolve to a supertype implementation or a")
-					    .append(" same-kind field — that is what removing the override/shadow meant.");
+				LayoutDecision d = decideLayout(className, changed, LAYOUT_GATE, livenessSupplier,
+				                                newBatchBytes.keySet(),
+				                                memberScan,
+				                                drift,
+				                                reinitFields,
+				                                unextractableReinit);
+				// Reinit 作用域安全门独立于 changedFields：即使布局门判 COMPATIBLE 也必须拒绝。
+				if (!unsafeReinitScope.isEmpty() && !LayoutGate.MODE_WARN.equals(LAYOUT_GATE)) {
+					d = LayoutDecisionEngine.rejectUnsafeReinitScope(className, Set.copyOf(newBatchBytes.keySet()),
+						unsafeReinitScope);
 				}
-				if (memberScan.hasConstantFields()) {
-					note.append(" Compile-time constant(s) removed: ").append(memberScan.constantFields())
-					    .append(" — readers that inlined the value keep it and never touch the field;")
-					    .append(" recompile them to pick up the new value.");
-				}
-				warn("[LAYOUT-WAIVE] " + className + ": member(s) removed ("
-				     + (d.layout() == null ? "?" : d.layout().detail()) + ") and no out-of-batch reader"
-				     + " still needs them; redefining. Surviving instances lose the removed slot, which"
-				     + " nothing reads." + note
-				     + " Scope note: only project classes were scanned — a reader inside a third-party"
-				     + " jar is outside this check.");
-				continue;
-			}
 
-			if (d.action() == LayoutAction.WAIVE_REINIT) {
-				LAYOUT_GATE_WAIVED.incrementAndGet();
-				clearRejected(className);
-				info(LayoutReinitLog.allowance(className, d.layout() == null ? "?" : d.layout().detail()));
-				continue;
-			}
-
-			if (d.action() == LayoutAction.WAIVE) {
-				LAYOUT_GATE_WAIVED.incrementAndGet();
-				clearRejected(className);
-				warn("[LAYOUT-WAIVE] " + className + ": incompatible field layout ("
-				     + d.layout().detail() + ") but no scan-visible live instances; redefining anyway — new"
-				     + " instances go through the new constructor and initialize correctly. This is what the"
-				     + " heap scan saw, not proof that no instance exists.");
-				continue;
-			}
-
-			if (d.action() == LayoutAction.REJECT) {
-				LAYOUT_GATE_REJECTED.incrementAndGet();
-				String why = d.reason() != null
-					? d.reason()
-					: "field layout incompatible (" + (d.layout() == null ? "unknown" : d.layout().detail()) + ")";
-				int repeats = noteRejected(className, why);
-				warn("[LAYOUT-REJECT] " + className + ": REFUSED redefine — " + why + ". Host "
-				     + d.hostName() + " and its anonymous classes are"
-				     + " skipped this round; existing instances keep running the OLD code, so this edit will"
-				     + " NOT take effect for them. TO PROCEED: recreate/restart so the classes load fresh, or"
-				     + " set -Dremold.agent.layout_gate=warn to force the redefine and accept the consequences.");
-				if (repeats >= 2) {
-					// 拒绝不改运行态：类仍带旧布局，而源码已经不同 → 下次 diff 出同一条变更 → 又被拒。
-					// 用户很容易以为"再热一次就好了"，实际上只有重启或改读者能打破。
-					warn("[LAYOUT-STUCK] " + className + ": refused " + repeats + " times for the same"
-					     + " reason since its last successful redefine. The running class still holds the"
-					     + " old layout while the source no longer matches it, so every later hotswap of"
-					     + " this class will be refused the same way — including method-body-only edits,"
-					     + " which are dropped together with the whole class. Restart (or otherwise"
-					     + " recreate the class) to break the loop.");
-				}
-				for (String dropped : d.dropped()) dropFromBatch(newBatchBytes, classToPath, dropped);
-				skips.addGroup(d.dropped(), d.hostName(),
-				 skipVerdictForLayout(d, readersByClass.getOrDefault(className, RemovedMemberScan.NOT_SCANNED)));
-				AlignmentTransaction tx = transactions.remove(d.hostName());
-				if (tx != null) tx.rollback(false);
-				rejectedHosts.add(d.hostName());
-				if (d.layout() != null && d.layout().verdict() == LayoutGate.Verdict.CHANGED_ENUM_ORDER) {
-					dropEnumSwitchDependents(newBatchBytes, classToPath, className, skips);
-				} else if (d.layout() != null
-				           && d.layout().verdict() == LayoutGate.Verdict.ENUM_CONSTANT_SET_CHANGED) {
-					// 常量集合变化：switch 映射与直接常量引用都会与新 enum 语义不一致，两类都移出。
-					dropEnumSwitchDependents(newBatchBytes, classToPath, className, skips);
-					try {
-						ClassDiffUtil.ClassDiff cd = ClassDiffUtil.diff(oldBytes, newBytes);
-						List<String> changedConstants = new ArrayList<>(cd.addedEnumConstants);
-						changedConstants.addAll(cd.removedEnumConstants);
-						dropEnumConstantDependents(newBatchBytes, classToPath, className, changedConstants, skips);
-					} catch (Throwable t) {
-						warn("[LAYOUT-REJECT] " + className + ": cannot re-diff to cascade enum constant"
-						     + " dependents (" + t + "); the enum itself is dropped this round.");
+				if (d.action() == LayoutAction.REJECT) {
+					LAYOUT_GATE_REJECTED.incrementAndGet();
+					String why = d.reason() != null
+						? d.reason()
+						: "field layout incompatible (" + (d.layout() == null ? "unknown" : d.layout().detail()) + ")";
+					int repeats = noteRejected(className, why);
+					warn("[LAYOUT-REJECT] " + className + ": REFUSED redefine — " + why + ". Host "
+					     + d.hostName() + " and its anonymous classes are"
+					     + " skipped this round; existing instances keep running the OLD code, so this edit will"
+					     + " NOT take effect for them. TO PROCEED: recreate/restart so the classes load fresh, or"
+					     + " set -Dremold.agent.layout_gate=warn to force the redefine and accept the consequences.");
+					if (repeats >= 2) {
+						// 拒绝不改运行态：类仍带旧布局，而源码已经不同 → 下次 diff 出同一条变更 → 又被拒。
+						// 用户很容易以为"再热一次就好了"，实际上只有重启或改读者能打破。
+						warn("[LAYOUT-STUCK] " + className + ": refused " + repeats + " times for the same"
+						     + " reason since its last successful redefine. The running class still holds the"
+						     + " old layout while the source no longer matches it, so every later hotswap of"
+						     + " this class will be refused the same way — including method-body-only edits,"
+						     + " which are dropped together with the whole class. Restart (or otherwise"
+						     + " recreate the class) to break the loop.");
 					}
+					for (String dropped : d.dropped()) dropFromBatch(newBatchBytes, classToPath, dropped);
+					skips.addGroup(d.dropped(), d.hostName(), skipVerdictForLayout(d, memberScan));
+					AlignmentTransaction tx = transactions.remove(d.hostName());
+					if (tx != null) tx.rollback(false);
+					rejectedHosts.add(d.hostName());
+					if (d.layout() != null && d.layout().verdict() == LayoutGate.Verdict.CHANGED_ENUM_ORDER) {
+						dropEnumSwitchDependents(newBatchBytes, classToPath, className, skips);
+					} else if (d.layout() != null
+					           && d.layout().verdict() == LayoutGate.Verdict.ENUM_CONSTANT_SET_CHANGED) {
+						// 常量集合变化：switch 映射与直接常量引用都会与新 enum 语义不一致，两类都移出。
+						dropEnumSwitchDependents(newBatchBytes, classToPath, className, skips);
+						try {
+							ClassDiffUtil.ClassDiff cd = ClassDiffUtil.diff(oldBytes, newBytes);
+							List<String> changedConstants = new ArrayList<>(cd.addedEnumConstants);
+							changedConstants.addAll(cd.removedEnumConstants);
+							dropEnumConstantDependents(newBatchBytes, classToPath, className, changedConstants, skips);
+						} catch (Throwable t) {
+							warn("[LAYOUT-REJECT] " + className + ": cannot re-diff to cascade enum constant"
+							     + " dependents (" + t + "); the enum itself is dropped this round.");
+						}
+					}
+					continue;
 				}
-				continue;
+
+				deferredOutcomes.put(className, new DeferredPassOutcome(className, d, memberScan));
 			}
 
-			// action == PASS：可能是"字段没变/纯新增"，也可能是 warn 模式下的强制放行。
+			// 只要批次未缩小（本轮零拒绝且无级联移出），读者集合未变，即达不动点；否则重扫剩余类。
+			if (newBatchBytes.size() >= batchSizeBefore) break;
+		}
+
+		if (readersMsOut != null && readersMsOut.length > 0) {
+			readersMsOut[0] = TimeUnit.NANOSECONDS.toMillis(totalReadersNanos);
+		}
+
+		// 不动点收束后，仅对最终存活的批次类统一落盘非拒绝副作用。
+		for (DeferredPassOutcome outcome : deferredOutcomes.values()) {
+			if (!newBatchBytes.containsKey(outcome.className)) continue;
+			emitDeferredPassOutcome(outcome);
+		}
+	}
+
+	private static void emitDeferredPassOutcome(DeferredPassOutcome outcome) {
+		String className = outcome.className;
+		if (outcome.skipMessage != null) {
+			warn(outcome.skipMessage);
+			return;
+		}
+		LayoutDecision d = outcome.decision;
+		RemovedMemberScan memberScan = outcome.memberScan;
+
+		// 显式出口：取不到基线 / 无法 diff 就不是"放行"，而是"没法判"。
+		// 静默放行会重演"整轮静默失效"那类难排查的问题，所以必须说出来。
+		if (d.action() == LayoutAction.SKIP) {
+			warn("[LAYOUT-SKIP] " + className + ": layout gate skipped — no usable baseline"
+			     + " bytecode to diff. Redefining without a field-layout check.");
+			return;
+		}
+
+		if (d.action() == LayoutAction.WAIVE_NO_READERS) {
+			LAYOUT_GATE_WAIVED.incrementAndGet();
 			clearRejected(className);
-			if (d.layout() != null && !d.layout().compatible()) {
-				LAYOUT_GATE_WAIVED.incrementAndGet();
-				warn("[LAYOUT-WARN] " + className + ": incompatible field layout ("
-				     + d.layout().detail() + "); redefining anyway because remold.agent.layout_gate=warn."
-				     + " Surviving instances may read 0 / misread old values until recreated.");
-			} else if (d.layout() != null && !d.layout().detail().equals("compatible")) {
-				log("[LAYOUT-ALLOW] " + className + ": " + d.layout().detail());
+			StringBuilder note = new StringBuilder();
+			if (!memberScan.dispatchShifted().isEmpty()) {
+				note.append(" Fallback(s): ").append(memberScan.dispatchShifted().size())
+				    .append(" reference(s) now resolve to a supertype implementation or a")
+				    .append(" same-kind field — that is what removing the override/shadow meant.");
 			}
+			if (memberScan.hasConstantFields()) {
+				note.append(" Compile-time constant(s) removed: ").append(memberScan.constantFields())
+				    .append(" — readers that inlined the value keep it and never touch the field;")
+				    .append(" recompile them to pick up the new value.");
+			}
+			warn("[LAYOUT-WAIVE] " + className + ": member(s) removed ("
+			     + (d.layout() == null ? "?" : d.layout().detail()) + ") and no out-of-batch reader"
+			     + " still needs them; redefining. Surviving instances lose the removed slot, which"
+			     + " nothing reads." + note
+			     + " Scope note: only project classes were scanned — a reader inside a third-party"
+			     + " jar is outside this check.");
+			return;
+		}
+
+		if (d.action() == LayoutAction.WAIVE_REINIT) {
+			LAYOUT_GATE_WAIVED.incrementAndGet();
+			clearRejected(className);
+			info(LayoutReinitLog.allowance(className, d.layout() == null ? "?" : d.layout().detail()));
+			return;
+		}
+
+		if (d.action() == LayoutAction.WAIVE) {
+			LAYOUT_GATE_WAIVED.incrementAndGet();
+			clearRejected(className);
+			warn("[LAYOUT-WAIVE] " + className + ": incompatible field layout ("
+			     + d.layout().detail() + ") but no scan-visible live instances; redefining anyway — new"
+			     + " instances go through the new constructor and initialize correctly. This is what the"
+			     + " heap scan saw, not proof that no instance exists.");
+			return;
+		}
+
+		// action == PASS：可能是"字段没变/纯新增"，也可能是 warn 模式下的强制放行。
+		clearRejected(className);
+		if (d.layout() != null && !d.layout().compatible()) {
+			LAYOUT_GATE_WAIVED.incrementAndGet();
+			warn("[LAYOUT-WARN] " + className + ": incompatible field layout ("
+			     + d.layout().detail() + "); redefining anyway because remold.agent.layout_gate=warn."
+			     + " Surviving instances may read 0 / misread old values until recreated.");
+		} else if (d.layout() != null && !d.layout().detail().equals("compatible")) {
+			log("[LAYOUT-ALLOW] " + className + ": " + d.layout().detail());
 		}
 	}
 }

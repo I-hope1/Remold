@@ -234,8 +234,11 @@ Some edits still require a restart. The full, continuously audited ledger lives 
 Building and testing require JDK 21+ (the CI matrix is in `.github/workflows/ci.yml`: `javac` 8/11/17/21/25 compile fixtures, JBR 21 `liveDcevmTest`, JBR 17/21 `p05Probe`, and the doc-marker scan `verifyDocStatusMarkers`):
 
 ```bash
-./gradlew check       # daily quick check: JUnit matrix + InitFix Oracle assertions + doc and test-count guards
-./gradlew fullCheck   # full check: check + Mixin / JDWP end-to-end probes
+./gradlew check                 # daily quick check: JUnit, test-count and doc guards, excluding InitFix Oracle
+./gradlew :tests:initFixOracle  # run the InitFix differential Oracle standalone
+./gradlew e2eProbe              # standalone JVM probes, including InitFix Oracle, Mixin and Kotlin class-mode probes
+./gradlew fullCheck             # check + e2eProbe (equivalent to ./gradlew check -Pfull)
+./gradlew dcevmProbeSuite       # on-demand DCEVM mechanism probes (requires JBR)
 ```
 
 The project uses a per-module licensing strategy:

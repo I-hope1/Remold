@@ -415,7 +415,12 @@ final class DynamicRedefineExecutor {
 					HeapFieldWatch.snapshot("after-stage-c", className);
 					String partial = TwoPhaseCoordinator.stageBFailureSummary(stageBFailed);
 					if (!partial.isEmpty()) {
-						// 阶段 B 失败但阶段 C 已提交：新方法体生效、被补字段停在类型默认值。不能静默返回成功。
+						// 阶段 B 失败但阶段 C 已提交：JVM 当前真实形态已是 Stage C 的 runtimeBytes，
+						// 必须同步推进缓存与 loader 登记，避免后续热更拿旧的 stageABytes 做 diff；
+						// 同时不能静默返回成功，仍记录告警并返回 false。
+						recordRuntimeBytecode(className, runtimeBytes);
+						recordSourceBytecode(className, sourceBytes);
+						recordCacheLoader(className, targetClass.getClassLoader());
 						warn(partial);
 						return false;
 					}

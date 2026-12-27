@@ -292,17 +292,22 @@ public final class BatchWatchdog {
 	 * @return {@code true} 表示本次调用真正输出了 dump
 	 */
 	public boolean stallCheck(long nowNanos) {
-		String report;
+		String snapLabel;
+		Thread snapOwner;
+		long elapsedMillis;
 		synchronized (this) {
 			if (!armed) return false;
 			long elapsed = nowNanos - armedAtNanos;
 			if (elapsed < stallNanos) return false;
 			// 同一批次只 dump 一次：挂死期间定时任务/调用方可能反复进来。
 			if (!dumped.compareAndSet(false, true)) return false;
-			report = buildReport(label, owner, stallMillis, Math.max(0L, elapsed / 1_000_000L));
+			snapLabel = label;
+			snapOwner = owner;
+			elapsedMillis = Math.max(0L, elapsed / 1_000_000L);
 		}
 		try {
 			// dumpAllThreads 会做安全点采样，把重活放在本对象锁之外。
+			String report = buildReport(snapLabel, snapOwner, stallMillis, elapsedMillis);
 			sink.dump(report);
 		} catch (Throwable ignored) {
 			// 输出目标坏了不是批次的问题：绝不让看门狗把批次带崩。

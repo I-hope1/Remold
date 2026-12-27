@@ -93,10 +93,14 @@ public final class LoadedClassIndex extends ConcurrentHashMap<String, Class<?>> 
 	public Class<?> put(long scope, String dotClassName, Class<?> type) {
 		if (dotClassName == null || type == null) return null;
 		if (isThrowawayCopy(type)) return null;
-		Class<?> previous = byName.computeIfAbsent(dotClassName, ignored -> new ConcurrentHashMap<>())
-		 .put(scope, type);
-		syncMirror(dotClassName);
-		return previous;
+		final Class<?>[] previous = { null };
+		byName.compute(dotClassName, (ignored, existing) -> {
+			ConcurrentHashMap<Long, Class<?>> copies = existing != null ? existing : new ConcurrentHashMap<>();
+			previous[0] = copies.put(scope, type);
+			syncMirrorLocked(dotClassName, copies);
+			return copies;
+		});
+		return previous[0];
 	}
 
 	/**
@@ -124,16 +128,21 @@ public final class LoadedClassIndex extends ConcurrentHashMap<String, Class<?>> 
 	/** 按 scope 删除：只影响该 scope，别的 loader 的副本原样保留。 */
 	public Class<?> remove(long scope, String dotClassName) {
 		if (dotClassName == null) return null;
-		ConcurrentHashMap<Long, Class<?>> copies = byName.get(dotClassName);
-		if (copies == null) return null;
-		Class<?> removed = copies.remove(scope);
-		if (copies.isEmpty()) byName.remove(dotClassName, copies);
-		syncMirror(dotClassName);
-		return removed;
+		final Class<?>[] removed = { null };
+		byName.computeIfPresent(dotClassName, (ignored, copies) -> {
+			removed[0] = copies.remove(scope);
+			if (copies.isEmpty()) {
+				super.remove(dotClassName);
+				return null;
+			}
+			syncMirrorLocked(dotClassName, copies);
+			return copies;
+		});
+		return removed[0];
 	}
 
 	/**
-	 * 把某个类名的登记结果同步进父类表（纯类名 → 一份副本）。
+	 * 在持有 {@code byName} 桶锁的前提下，把某个类名的登记结果同步进父类表（纯类名 → 一份副本）。
 	 *
 	 * <p><b>键必须齐</b>：父类表的 {@code keySet()} 是"类名维度"的完整名单（{@code loadedBefore}、
 	 * {@code stageAConsistent} 这类"这个类加载了没有"的判据都读它），漏一个名字就会让调用方以为它没加载。</p>
@@ -142,18 +151,22 @@ public final class LoadedClassIndex extends ConcurrentHashMap<String, Class<?>> 
 	 * {@link #get(Object)} 仍按同一套仲裁返回 {@code null} + {@code warn}——对外暴露的"按名字取权威副本"
 	 * 语义没有放宽，父类表的值只服务"未被本类覆盖的读法"（如 {@code forEach}）。</p>
 	 */
-	private void syncMirror(String dotClassName) {
-		ConcurrentHashMap<Long, Class<?>> copies = byName.get(dotClassName);
+	private void syncMirrorLocked(String dotClassName, ConcurrentHashMap<Long, Class<?>> copies) {
 		if (copies == null || copies.isEmpty()) {
 			super.remove(dotClassName);
 			return;
 		}
-		if (copies.size() == 1) {
-			super.put(dotClassName, copies.values().iterator().next());
+		List<Class<?>> snapshot = new ArrayList<>(copies.values());
+		if (snapshot.isEmpty()) {
+			super.remove(dotClassName);
 			return;
 		}
-		Class<?> authoritative = strictlyPreferred(copies.values());
-		super.put(dotClassName, authoritative != null ? authoritative : copies.values().iterator().next());
+		if (snapshot.size() == 1) {
+			super.put(dotClassName, snapshot.get(0));
+			return;
+		}
+		Class<?> authoritative = strictlyPreferred(snapshot);
+		super.put(dotClassName, authoritative != null ? authoritative : snapshot.get(0));
 	}
 
 	/** 该名字当前登记的全部副本（scope → Class 的只读快照），用于诊断与歧义日志。 */
@@ -182,23 +195,26 @@ public final class LoadedClassIndex extends ConcurrentHashMap<String, Class<?>> 
 	public Class<?> get(Object dotClassName) {
 		if (!(dotClassName instanceof String name)) return null;
 		ConcurrentHashMap<Long, Class<?>> copies = byName.get(name);
-		if (copies == null || copies.isEmpty()) return null;
-		if (copies.size() == 1) return copies.values().iterator().next();
-		Class<?> authoritative = strictlyPreferred(copies.values());
+		if (copies == null) return null;
+		Map<Long, Class<?>> snapshot = Map.copyOf(copies);
+		if (snapshot.isEmpty()) return null;
+		Collection<Class<?>> values = snapshot.values();
+		if (values.size() == 1) return values.iterator().next();
+		Class<?> authoritative = strictlyPreferred(values);
 		if (authoritative != null) {
 			// EphemeralClassLoader 是 Remold 内部用于离线布局预测的抛弃式加载器；仅因它尚未 GC 留下临时副本
 			// 不构成宿主侧多 loader 竞争，避免无意义的 [LOADED-NAME-ARBITRATED] 告警刷屏。
-			if (hasMultipleNonEphemeralCopies(copies.values()) && warned.add(name)) {
-				RemoldAgent.warn("[LOADED-NAME-ARBITRATED] " + name + " has " + copies.size()
-				 + " loaded copies (" + describe(copies) + "); returning the copy the repository-wide copy"
+			if (hasMultipleNonEphemeralCopies(values) && warned.add(name)) {
+				RemoldAgent.warn("[LOADED-NAME-ARBITRATED] " + name + " has " + snapshot.size()
+				 + " loaded copies (" + describe(snapshot) + "); returning the copy the repository-wide copy"
 				 + " arbitration ranks uniquely above the others (" + authoritative.getClassLoader()
 				 + "). Use the (scope, name) lookup when the loader is known.");
 			}
 			return authoritative;
 		}
 		if (warned.add(name)) {
-			RemoldAgent.warn("[LOADED-NAME-AMBIGUOUS] " + name + " has " + copies.size()
-			 + " loaded copies (" + describe(copies) + ") and none of them is uniquely authoritative;"
+			RemoldAgent.warn("[LOADED-NAME-AMBIGUOUS] " + name + " has " + snapshot.size()
+			 + " loaded copies (" + describe(snapshot) + ") and none of them is uniquely authoritative;"
 			 + " the name-only lookup returns null instead of picking one. Resolve the loader and use the"
 			 + " (scope, name) lookup.");
 		}
@@ -220,13 +236,14 @@ public final class LoadedClassIndex extends ConcurrentHashMap<String, Class<?>> 
 	 * 只有一份 → 它；否则 {@code null}（真歧义）。
 	 */
 	private static Class<?> strictlyPreferred(Collection<Class<?>> copies) {
-		List<Class<?>> live = new ArrayList<>(copies.size());
-		for (Class<?> candidate : copies) {
+		List<Class<?>> all = new ArrayList<>(copies);
+		List<Class<?>> live = new ArrayList<>(all.size());
+		for (Class<?> candidate : all) {
 			if (LayoutPredictor.isEphemeralLoader(candidate.getClassLoader())) continue;
 			live.add(candidate);
 		}
 		if (live.size() == 1) return live.get(0);
-		if (live.isEmpty()) return copies.size() == 1 ? copies.iterator().next() : null;
+		if (live.isEmpty()) return all.size() == 1 ? all.get(0) : null;
 		int topRank = -1;
 		for (Class<?> candidate : live) topRank = Math.max(topRank, ClassCopySelector.loaderRank(candidate));
 		Class<?> winner = null;
@@ -269,10 +286,18 @@ public final class LoadedClassIndex extends ConcurrentHashMap<String, Class<?>> 
 	@Override
 	public Class<?> remove(Object dotClassName) {
 		if (!(dotClassName instanceof String name)) return null;
-		ConcurrentHashMap<Long, Class<?>> copies = byName.remove(name);
-		Class<?> previous = super.remove(name);
-		if (copies == null || copies.isEmpty()) return previous;
-		return copies.size() == 1 ? copies.values().iterator().next() : previous;
+		final Class<?>[] previous = { null };
+		byName.compute(name, (ignored, copies) -> {
+			Class<?> mirrorPrev = super.remove(name);
+			if (copies == null || copies.isEmpty()) {
+				previous[0] = mirrorPrev;
+			} else {
+				List<Class<?>> snapshot = new ArrayList<>(copies.values());
+				previous[0] = snapshot.size() == 1 ? snapshot.get(0) : mirrorPrev;
+			}
+			return null;
+		});
+		return previous[0];
 	}
 
 	@Override
@@ -298,7 +323,7 @@ public final class LoadedClassIndex extends ConcurrentHashMap<String, Class<?>> 
 	}
 
 	// keySet() 刻意不覆盖：{@link ConcurrentHashMap#keySet()} 的返回类型是 {@code KeySetView}，
-	// 而父类表的键已经覆盖所有已登记类名（见 {@link #syncMirror}），名字维度语义与并集视图一致。
+	// 而父类表的键已经覆盖所有已登记类名（见 {@link #syncMirrorLocked}），名字维度语义与并集视图一致。
 
 	@Override
 	public Collection<Class<?>> values() {

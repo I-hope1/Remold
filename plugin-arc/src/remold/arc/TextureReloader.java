@@ -30,6 +30,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
@@ -49,7 +50,8 @@ import java.util.zip.ZipFile;
  *   <li>按 Mindustry 规则推导唯一目标区域名：{@code sprites-override/} 不加前缀；{@code sprites/} 下若基名第一个连字符后
  *       已以 {@code <modName>-} 开头（如 {@code block-beta-category-full}）则不重复加前缀，否则加 {@code <modName>-}；</li>
  *   <li><b>Tier 1 (In-Place 原位直刷)</b>：尺寸一致时直调 {@link Texture#draw(Pixmap, int, int)} 原位写入；</li>
- *   <li><b>Tier 2 (尺寸变化级联刷新)</b>：尺寸变动时刷新 Drawable、UI 样式、Content、地表与单位裁剪半径；</li>
+ *   <li><b>Tier 2 (尺寸变化独立纹理提升 + 级联刷新)</b>：尺寸变动时不往共享打包图集页写入，而是分配独立纹理
+ *       原地替换该 region，并刷新 Drawable、UI 样式、Content、地表与单位裁剪半径；</li>
  *   <li><b>新增贴图 (Standalone 注册)</b>：归属已证明且图集尚无该区域时，以同一规则推导出的唯一区域名建独立纹理注册。</li>
  * </ul>
  * </p>
@@ -171,14 +173,14 @@ public final class TextureReloader {
 				return true;
 			}
 
-			// Tier 2: 尺寸发生变化，执行拓扑与缓存级联更新
-			Log.info("[Remold-Arc] Sprite '@' dimensions changed (@x@ -> @x@), applying Tier 2 refresh",
-				region.name, region.width, region.height, pixmap.width, pixmap.height);
+			// Tier 2: 尺寸发生变化，禁止往共享打包图集页原位写入（会覆盖相邻贴图），
+			// 改为分配独立纹理原地替换该 region 引用，再执行拓扑与缓存级联更新
+			int oldWidth = region.width;
+			int oldHeight = region.height;
+			Log.info("[Remold-Arc] Sprite '@' dimensions changed (@x@ -> @x@), promoting to standalone texture (Tier 2)",
+				region.name, oldWidth, oldHeight, pixmap.width, pixmap.height);
 
-			if (Core.settings != null && Core.settings.getBool("linear", true)) {
-				Pixmaps.bleed(pixmap, 2);
-			}
-			region.texture.draw(pixmap, region.getX(), region.getY());
+			promoteRegionToStandalone(region, pixmap);
 
 			clearDrawablesCache();
 			reloadTexAndStyles();
@@ -187,7 +189,7 @@ public final class TextureReloader {
 			updateUnitClipSize(region);
 
 			long elapsed = Time.millis() - startTime;
-			Log.info("[Remold-Arc] Tier 2 reloaded sprite '@' in @ms", region.name, elapsed);
+			Log.info("[Remold-Arc] Tier 2 reloaded sprite '@' (@x@) in @ms", region.name, region.width, region.height, elapsed);
 			return true;
 		} catch (Throwable t) {
 			Log.err("[Remold-Arc] Error applying sprite reload for " + (region != null ? region.name : resolved.regionName), t);
@@ -281,22 +283,18 @@ public final class TextureReloader {
 		// 3. JAR/ZIP 模组：经由 JarExtractor 追溯原始 JAR 路径或归档内 [mod|plugin].[h]json
 		Path sourceJar = resolveSourceJar(texturePath, normPath);
 		if (sourceJar != null) {
-			SpriteFolderMatch folder = findLastSpriteFolder(normPath);
+			SpriteFolderMatch folder = resolveJarSpriteFolder(normPath, sourceJar);
 			if (folder == null) return null;
 			String jarOwner = resolveJarModOwner(sourceJar, enabledMods);
 			if (jarOwner != null) {
 				String regionName = applyModPrefixRule(baseName, jarOwner, folder.override);
 				return regionName == null ? null : new ResolvedSprite(jarOwner, folder.override, regionName);
 			}
+			return null;
 		}
 
 		// 4. 开发目录 / 解压目录的权威元数据文件 ([mod|plugin].[h]json)
-		SpriteFolderMatch folder = findLastSpriteFolder(normPath);
-		if (folder == null) return null;
-		String metaOwner = resolveOwnerFromMetadataDirs(folder.spriteRoot, enabledMods);
-		if (metaOwner == null) return null;
-		String regionName = applyModPrefixRule(baseName, metaOwner, folder.override);
-		return regionName == null ? null : new ResolvedSprite(metaOwner, folder.override, regionName);
+		return resolveFromMetadataDirs(normPath, baseName, enabledMods);
 	}
 
 	private static ResolvedSprite resolveFromRegisteredRoots(
@@ -375,19 +373,70 @@ public final class TextureReloader {
 		return null;
 	}
 
-	private static SpriteFolderMatch findLastSpriteFolder(Path normPath) {
+	/**
+	 * 针对 JAR/ZIP 解压资产，基于归档解压根匹配顶层 {@code sprites/} 或 {@code sprites-override/}
+	 * （对齐 Mindustry {@code Mods.resolveRoot}：仅归档根或唯一顶层目录下的 {@code sprites[-override]/}
+	 * 生效，避免 {@code sprites/nested/sprites-override/...} 被误判为覆写）。
+	 */
+	private static SpriteFolderMatch resolveJarSpriteFolder(Path normPath, Path sourceJar) {
+		Path extractRoot = findJarExtractRoot(normPath);
+		if (extractRoot == null) return null;
+
+		SpriteFolderMatch direct = matchSpriteUnderRoot(normPath, extractRoot);
+		if (direct != null) return direct;
+
+		String singleTopDir = findSingleTopDirInArchive(sourceJar);
+		if (singleTopDir != null
+			&& !"sprites".equals(singleTopDir)
+			&& !"sprites-override".equals(singleTopDir)) {
+			return matchSpriteUnderRoot(normPath, extractRoot.resolve(singleTopDir));
+		}
+		return null;
+	}
+
+	private static Path findJarExtractRoot(Path normPath) {
+		Path hotswapRoot = Paths.get(System.getProperty("java.io.tmpdir"), "remold-hotswap")
+			.toAbsolutePath().normalize();
+		if (normPath.startsWith(hotswapRoot) && normPath.getNameCount() > hotswapRoot.getNameCount() + 1) {
+			return hotswapRoot.resolve(normPath.getName(hotswapRoot.getNameCount()));
+		}
+		for (int i = 0; i < normPath.getNameCount() - 2; i++) {
+			if ("remold-hotswap".equals(normPath.getName(i).toString())) {
+				Path root = normPath.getRoot();
+				Path sub = normPath.subpath(0, i + 2);
+				return root != null ? root.resolve(sub) : sub;
+			}
+		}
+		return null;
+	}
+
+	private static ResolvedSprite resolveFromMetadataDirs(
+		Path normPath, String baseName, List<LoadedMod> enabledMods
+	) {
+		for (SpriteFolderMatch folder : findSpriteFoldersOuterToInner(normPath)) {
+			String metaOwner = resolveOwnerFromMetadataDirs(folder.spriteRoot, enabledMods);
+			if (metaOwner != null) {
+				String regionName = applyModPrefixRule(baseName, metaOwner, folder.override);
+				return regionName == null ? null : new ResolvedSprite(metaOwner, folder.override, regionName);
+			}
+		}
+		return null;
+	}
+
+	private static List<SpriteFolderMatch> findSpriteFoldersOuterToInner(Path normPath) {
+		List<SpriteFolderMatch> folders = new ArrayList<>();
 		Path parent = normPath.getParent();
 		while (parent != null && parent.getFileName() != null) {
 			String seg = parent.getFileName().toString();
 			if ("sprites-override".equalsIgnoreCase(seg) && parent.getParent() != null) {
-				return new SpriteFolderMatch(parent.getParent(), true);
-			}
-			if ("sprites".equalsIgnoreCase(seg) && parent.getParent() != null) {
-				return new SpriteFolderMatch(parent.getParent(), false);
+				folders.add(new SpriteFolderMatch(parent.getParent(), true));
+			} else if ("sprites".equalsIgnoreCase(seg) && parent.getParent() != null) {
+				folders.add(new SpriteFolderMatch(parent.getParent(), false));
 			}
 			parent = parent.getParent();
 		}
-		return null;
+		Collections.reverse(folders);
+		return folders;
 	}
 
 	private static String resolveJarModOwner(Path sourceJar, List<LoadedMod> enabledMods) {
@@ -467,25 +516,8 @@ public final class TextureReloader {
 				}
 			}
 			// 匹配 Mindustry Mods.resolveRoot：若归档仅含唯一顶层目录，允许 <top>/<metaFile>
-			String singleTopDir = null;
-			boolean multipleTop = false;
-			Enumeration<? extends ZipEntry> entries = zip.entries();
-			while (entries.hasMoreElements()) {
-				String en = entries.nextElement().getName();
-				int slash = en.indexOf('/');
-				if (slash <= 0) {
-					multipleTop = true;
-					break;
-				}
-				String top = en.substring(0, slash);
-				if (singleTopDir == null) {
-					singleTopDir = top;
-				} else if (!singleTopDir.equals(top)) {
-					multipleTop = true;
-					break;
-				}
-			}
-			if (!multipleTop && singleTopDir != null) {
+			String singleTopDir = findSingleTopDirInZip(zip);
+			if (singleTopDir != null) {
 				for (String metaFile : META_FILES) {
 					ZipEntry nested = zip.getEntry(singleTopDir + "/" + metaFile);
 					if (nested != null && !nested.isDirectory()) {
@@ -496,6 +528,34 @@ public final class TextureReloader {
 		} catch (IOException ignored) {
 		}
 		return null;
+	}
+
+	private static String findSingleTopDirInArchive(Path archive) {
+		if (archive == null || !Files.isRegularFile(archive)) return null;
+		try (ZipFile zip = new ZipFile(archive.toFile())) {
+			return findSingleTopDirInZip(zip);
+		} catch (IOException ignored) {
+			return null;
+		}
+	}
+
+	private static String findSingleTopDirInZip(ZipFile zip) {
+		String singleTopDir = null;
+		Enumeration<? extends ZipEntry> entries = zip.entries();
+		while (entries.hasMoreElements()) {
+			String en = entries.nextElement().getName();
+			int slash = en.indexOf('/');
+			if (slash <= 0) {
+				return null;
+			}
+			String top = en.substring(0, slash);
+			if (singleTopDir == null) {
+				singleTopDir = top;
+			} else if (!singleTopDir.equals(top)) {
+				return null;
+			}
+		}
+		return singleTopDir;
 	}
 
 	private static String readModNameFromZipEntry(ZipFile zip, ZipEntry entry) throws IOException {
@@ -595,6 +655,41 @@ public final class TextureReloader {
 	// ==================== 新增贴图（Standalone 注册） ====================
 
 	/**
+	 * 将尺寸发生变化的既有图集区域原地提升为独立纹理，避免往共享打包图集页写入导致越界污染相邻贴图。
+	 * 若该区域此前曾被本类提升为独立纹理，则摘除并释放旧独立纹理；共享打包图集页永不释放。
+	 */
+	private static void promoteRegionToStandalone(AtlasRegion region, Pixmap pixmap) {
+		Texture oldTexture = region.texture;
+		Texture previous = addedTextures.get(region.name);
+
+		Texture texture = new Texture(pixmap);
+		texture.setFilter(linearFiltering() ? TextureFilter.linear : TextureFilter.nearest);
+		if (Core.atlas.getTextures() != null) {
+			Core.atlas.getTextures().add(texture);
+		}
+
+		region.set(texture);
+		region.originalWidth = texture.width;
+		region.originalHeight = texture.height;
+		region.packedWidth = texture.width;
+		region.packedHeight = texture.height;
+		region.offsetX = 0f;
+		region.offsetY = 0f;
+		region.rotate = false;
+
+		addedTextures.put(region.name, texture);
+
+		if (previous != null && previous != texture
+			&& (previous == oldTexture
+				|| (Core.atlas.getTextures() != null && Core.atlas.getTextures().contains(previous)))) {
+			if (Core.atlas.getTextures() != null) {
+				Core.atlas.getTextures().remove(previous);
+			}
+			previous.dispose();
+		}
+	}
+
+	/**
 	 * 为图集里尚不存在的贴图注册一个独立区域，区域名由归属解析严格给出。
 	 */
 	private static boolean registerNewSprite(String regionName, Pixmap pixmap) {
@@ -614,9 +709,14 @@ public final class TextureReloader {
 
 		AtlasRegion region;
 		Texture previous = addedTextures.get(regionName);
+		Texture oldTexture = null;
 		if (existed) {
 			// 同名重建：原地改既有 region 的纹理与 UV，保持对象引用稳定（已持有它的 UI 会自动跟随）
 			region = Core.atlas.find(regionName);
+			oldTexture = region.texture;
+			if (Core.atlas.getTextures() != null) {
+				Core.atlas.getTextures().add(texture);
+			}
 			region.set(texture);
 		} else {
 			region = Core.atlas.addRegion(regionName, texture, 0, 0, texture.width, texture.height);
@@ -630,9 +730,13 @@ public final class TextureReloader {
 		// 丢掉该名字的 Drawable 缓存，避免拿到旧尺寸的 TextureRegionDrawable
 		clearDrawable(regionName);
 
-		if (previous != null && previous != texture) {
+		if (previous != null && previous != texture
+			&& (previous == oldTexture
+				|| (Core.atlas.getTextures() != null && Core.atlas.getTextures().contains(previous)))) {
 			// addRegion 会把纹理登记进 atlas.textures（atlas dispose 时统一释放），替换时必须自己摘掉并释放
-			Core.atlas.getTextures().remove(previous);
+			if (Core.atlas.getTextures() != null) {
+				Core.atlas.getTextures().remove(previous);
+			}
 			previous.dispose();
 		}
 

@@ -23,13 +23,15 @@ import remold.RemoldAgent;
  * Minecraft Forge 与 NeoForge 事件总线 (EventBus) 监听器动态刷新器。
  *
  * <p>基于各活动 {@code IEventBus} 的真实 {@code listeners} 注册表判断实际归属（区分静态 {@code Class}、
- * 实例对象、单 {@code Method} 以及由 {@code addListener} 注册的 {@code ConsumerEventHandler}）：</p>
+ * 实例对象、单 {@code Method} 以及由 {@code addListener} 注册的监听器）：</p>
  * <ul>
  *   <li>仅针对在该总线上<b>实际已注册</b>的目标执行刷新，绝不向无关总线或未注册类盲目 {@code register}；</li>
  *   <li>当目标类的最后一个 {@code @SubscribeEvent} 监听方法被移除时，仅执行 {@code unregister} 而不调用
  *       {@code register}（上游总线对零监听方法的类会抛 {@code IllegalArgumentException}），并以弱引用记住
  *       总线归属，便于后续热更重新加回注解时仅在原总线恢复注册；</li>
- *   <li>跳过由 {@code addListener(Consumer)} 产生的 {@code ConsumerEventHandler} 条目，避免误注销。</li>
+ *   <li>实例条目采用 fail-closed 白名单判定：仅刷新明确由 {@code register(instance)} 产生的已知监听器包装类
+ *       （NeoForge {@code SubscribeEventListener} / Forge {@code ASMEventHandler}），跳过 {@code addListener}
+ *       产生的 {@code ConsumerEventHandler}、lambda、{@code NamedEventListener} 及未知监听器，避免误注销。</li>
  * </ul>
  */
 public final class ForgeEventBusRefresher implements HotswapBatchListener {
@@ -124,7 +126,7 @@ public final class ForgeEventBusRefresher implements HotswapBatchListener {
 					registeredMethods.add(m);
 				}
 			} else if (!(key instanceof Class<?>) && key.getClass() == targetClass) {
-				if (!isConsumerListenerEntry(entry.getValue())) {
+				if (isRegisteredInstanceEntry(entry.getValue())) {
 					registeredInstances.add(key);
 				}
 			}
@@ -307,19 +309,40 @@ public final class ForgeEventBusRefresher implements HotswapBatchListener {
 		}
 	}
 
-	/** 区分 {@code bus.addListener(Consumer)}（{@code ConsumerEventHandler}）与 {@code bus.register(instance)}。 */
-	private static boolean isConsumerListenerEntry(Object listenerListValue) {
+	/**
+	 * 仅当注册表条目全部由 {@code bus.register(instance)} 产生的已知 {@code @SubscribeEvent}
+	 * 监听器包装类构成时返回 {@code true}（NeoForge Bus: {@code SubscribeEventListener}；
+	 * Forge EventBus: {@code ASMEventHandler}）。
+	 *
+	 * <p>采用 fail-closed 白名单而非黑名单：凡不是明确属于 {@code @SubscribeEvent} 实例注册的条目
+	 * （包括 Forge 6.2.8 {@code addListener} 产生的 lambda / {@code NamedEventListener}、NeoForge
+	 * {@code ConsumerEventHandler}、混合条目及任何自定义 {@code IEventListener}）一律跳过，绝不误注销。</p>
+	 */
+	private static boolean isRegisteredInstanceEntry(Object listenerListValue) {
 		if (!(listenerListValue instanceof Collection<?>)) return false;
 		Collection<?> list = (Collection<?>) listenerListValue;
 		if (list.isEmpty()) return false;
+		boolean hasKnownWrapper = false;
 		for (Object item : list) {
-			if (item == null) continue;
-			String name = item.getClass().getName();
-			if (!name.contains("ConsumerEventHandler")) {
+			if (item == null || !isKnownSubscribeEventWrapper(item.getClass())) {
 				return false;
 			}
+			hasKnownWrapper = true;
 		}
-		return true;
+		return hasKnownWrapper;
+	}
+
+	private static boolean isKnownSubscribeEventWrapper(Class<?> wrapperClass) {
+		for (Class<?> cur = wrapperClass; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+			String name = cur.getName();
+			if (name.endsWith(".ASMEventHandler")
+				|| name.endsWith("$ASMEventHandler")
+				|| name.endsWith(".SubscribeEventListener")
+				|| name.endsWith("$SubscribeEventListener")) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static Map<?, ?> getListenersMap(Object bus) {

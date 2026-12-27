@@ -14,18 +14,34 @@ public class ProfilerTransformer implements ClassFileTransformer {
 	public static final Map<Class<?>, Set<String>> targetMethods = new java.util.concurrent.ConcurrentHashMap<>();
 
 	public static void addTargetMethods(Class<?> clazz, String... methodNames) {
-		targetMethods.computeIfAbsent(ClassIdentity.canonicalize(clazz), k -> new HashSet<>())
-		 .addAll(Arrays.asList(methodNames));
+		Class<?> canonical = ClassIdentity.canonicalize(clazz);
+		if (canonical == null || methodNames == null || methodNames.length == 0) return;
+		targetMethods.compute(canonical, (k, existing) -> {
+			Set<String> set = existing != null ? existing : java.util.concurrent.ConcurrentHashMap.newKeySet();
+			for (String methodName : methodNames) {
+				if (methodName != null) set.add(methodName);
+			}
+			return set.isEmpty() ? null : set;
+		});
 	}
 	public static void addTargetMethod(Class<?> clazz, String methodName) {
-		targetMethods.computeIfAbsent(ClassIdentity.canonicalize(clazz), k -> new HashSet<>()).add(methodName);
+		Class<?> canonical = ClassIdentity.canonicalize(clazz);
+		if (canonical == null || methodName == null) return;
+		targetMethods.compute(canonical, (k, existing) -> {
+			Set<String> set = existing != null ? existing : java.util.concurrent.ConcurrentHashMap.newKeySet();
+			set.add(methodName);
+			return set;
+		});
 	}
 	public static void clearTargetMethods(Class<?> clazz) {
-		targetMethods.remove(ClassIdentity.canonicalize(clazz));
+		Class<?> canonical = ClassIdentity.canonicalize(clazz);
+		if (canonical == null) return;
+		targetMethods.remove(canonical);
 	}
 	public static void removeTargetMethod(Class<?> clazz,
 	                                      String n) {
 		Class<?> canonical = ClassIdentity.canonicalize(clazz);
+		if (canonical == null || n == null) return;
 		targetMethods.computeIfPresent(canonical, (k, set) -> {
 			set.remove(n);
 			return set.isEmpty() ? null : set;
@@ -33,8 +49,11 @@ public class ProfilerTransformer implements ClassFileTransformer {
 	}
 	public static void removeTargetMethods(Class<?> clazz, String... ns) {
 		Class<?> canonical = ClassIdentity.canonicalize(clazz);
+		if (canonical == null || ns == null || ns.length == 0) return;
 		targetMethods.computeIfPresent(canonical, (k, set) -> {
-			for (String n : ns) set.remove(n);
+			for (String n : ns) {
+				if (n != null) set.remove(n);
+			}
 			return set.isEmpty() ? null : set;
 		});
 	}
@@ -44,7 +63,9 @@ public class ProfilerTransformer implements ClassFileTransformer {
 	 * stale key cannot silently disable profiling.
 	 */
 	public static boolean hasTargetMethod(Class<?> clazz, String n) {
-		Set<String> set = targetMethods.get(ClassIdentity.canonicalize(clazz));
+		Class<?> canonical = ClassIdentity.canonicalize(clazz);
+		if (canonical == null || n == null) return false;
+		Set<String> set = targetMethods.get(canonical);
 		return set != null && set.contains(n);
 	}
 
@@ -104,10 +125,11 @@ public class ProfilerTransformer implements ClassFileTransformer {
 	public byte[] transform(ClassLoader loader, String className, Class<?> classBeingRedefined,
 	                        ProtectionDomain protectionDomain, byte[] classfileBuffer) {
 		Set<String> matchedMethods = null;
+		boolean copiedMatched = false;
 
 		for (var entry : targetMethods.entrySet()) {
 			Set<String> methodNames = entry.getValue();
-			if (methodNames == null) continue;
+			if (methodNames == null || methodNames.isEmpty()) continue;
 
 			Class<?> clazz = entry.getKey();
 
@@ -116,11 +138,19 @@ public class ProfilerTransformer implements ClassFileTransformer {
 			    || sameClassIdentity(clazz, classBeingRedefined)
 			    || (className != null && HierarchyTree.isAssignableFrom(
 			        AnnotationTransformer.internalName(clazz), className, loader)))
-			 : HierarchyTree.isAssignableFrom(AnnotationTransformer.internalName(clazz), className, loader);
+			 : (className != null && HierarchyTree.isAssignableFrom(
+			     AnnotationTransformer.internalName(clazz), className, loader));
 
 			if (isMatched) {
-				matchedMethods = methodNames;
-				break;
+				if (matchedMethods == null) {
+					matchedMethods = methodNames;
+				} else {
+					if (!copiedMatched) {
+						matchedMethods = new HashSet<>(matchedMethods);
+						copiedMatched = true;
+					}
+					matchedMethods.addAll(methodNames);
+				}
 			}
 		}
 
@@ -133,6 +163,10 @@ public class ProfilerTransformer implements ClassFileTransformer {
 		final ClassReader classReader = new ClassReader(classfileBuffer);
 		final ClassWriter classWriter = new AnnotationTransformer.MyClassWriter(classReader, loader);
 		final Set<String> targetMethodNames = matchedMethods;
+		final String effectiveClassName = className != null ? className : classReader.getClassName();
+		final String simpleClass = effectiveClassName == null
+		 ? ""
+		 : effectiveClassName.substring(effectiveClassName.lastIndexOf('/') + 1);
 		final boolean[] anyProfiled = {false};
 
 		var cv = new ClassVisitor(Opcodes.ASM9, classWriter) {
@@ -144,7 +178,6 @@ public class ProfilerTransformer implements ClassFileTransformer {
 				    (access & Opcodes.ACC_SYNTHETIC) != 0 ||
 				    (access & Opcodes.ACC_BRIDGE) != 0) { return mv; }
 
-				final String simpleClass = className.substring(className.lastIndexOf('/') + 1);
 				final String methodKey   = simpleClass + "." + name;
 
 				return new AdviceAdapter(Opcodes.ASM9, mv, access, name, descriptor) {
@@ -195,10 +228,10 @@ public class ProfilerTransformer implements ClassFileTransformer {
 		try {
 			classReader.accept(cv, ClassReader.EXPAND_FRAMES);
 			byte[] out = anyProfiled[0] ? classWriter.toByteArray() : classfileBuffer;
-			dump(className, classfileBuffer, out, anyProfiled[0]);
+			dump(effectiveClassName != null ? effectiveClassName : "unknown", classfileBuffer, out, anyProfiled[0]);
 			return out;
 		} catch (Throwable e) {
-			RemoldAgent.error("Profiler injection failed for " + className, e);
+			RemoldAgent.error("Profiler injection failed for " + effectiveClassName, e);
 			return null;
 		}
 	}

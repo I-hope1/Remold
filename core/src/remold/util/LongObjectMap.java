@@ -17,6 +17,7 @@ public final class LongObjectMap<V> {
 	// 哨兵对象
 	private static final Object TOMBSTONE        = new Object();
 	private static final float  LOAD_FACTOR      = 0.75f;
+	private static final int    MIN_CAPACITY     = 4;
 	private static final int    DEFAULT_CAPACITY = 32;
 	private static final int    MAXIMUM_CAPACITY = 1 << 30;
 
@@ -48,9 +49,9 @@ public final class LongObjectMap<V> {
 	}
 
 	private static int tableSizeFor(int n) {
-		int cap = 1;
-		while (cap < n) cap <<= 1;
-		return cap;
+		if (n <= MIN_CAPACITY) return MIN_CAPACITY;
+		int cap = -1 >>> Integer.numberOfLeadingZeros(n - 1);
+		return (cap >= MAXIMUM_CAPACITY) ? MAXIMUM_CAPACITY : cap + 1;
 	}
 
 	public int size() { return size; }
@@ -179,8 +180,8 @@ public final class LongObjectMap<V> {
 			return;
 		}
 
-		// 如果有效负载并不高，说明是墓碑占位过多导致的，原地清理不扩容！
-		if (size < (capacity * LOAD_FACTOR * 0.5f)) {
+		// 如果有效负载并不高且存在墓碑占位，原地清理不扩容！
+		if (tombstoneCount > 0 && size < (capacity * LOAD_FACTOR * 0.5f)) {
 			resizeTo(capacity);
 		} else {
 			resizeTo(capacity << 1);
@@ -250,7 +251,7 @@ public final class LongObjectMap<V> {
 		return sb.append('}').toString();
 	}
 	public void putAll(LongObjectMap<? extends V> other) {
-		if (other == null || other.isEmpty()) return;
+		if (other == null || other == this || other.isEmpty()) return;
 
 		ensureMoreCapacity(other.size());
 

@@ -120,16 +120,15 @@ public class DynamicProfilerAPI {
 			return true;
 		} catch (Throwable e) {
 			RemoldAgent.error("Retransform failed for " + baseClass.getName() + "#" + methodName, e);
-			if (enable) {
-				// enable failed: restore the pre-call registration exactly
-				if (prevSnapshot == null || prevSnapshot.isEmpty()) {
-					ProfilerTransformer.targetMethods.remove(baseClass);
-				} else {
-					ProfilerTransformer.targetMethods.put(baseClass, prevSnapshot);
-				}
+			// Restore the exact pre-call registration on either enable or disable failure:
+			// a failed enable must not leave a half-registered target, and a failed disable must
+			// only retain what was registered before the call (never fabricating a new entry).
+			if (prevSnapshot == null || prevSnapshot.isEmpty()) {
+				ProfilerTransformer.targetMethods.remove(baseClass);
 			} else {
-				// disable failed: the probe bytecode is still live, so bookkeeping must keep it
-				ProfilerTransformer.addTargetMethod(baseClass, methodName);
+				Set<String> restored = java.util.concurrent.ConcurrentHashMap.newKeySet();
+				restored.addAll(prevSnapshot);
+				ProfilerTransformer.targetMethods.put(baseClass, restored);
 			}
 			return false;
 		}

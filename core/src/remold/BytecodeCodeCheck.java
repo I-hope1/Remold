@@ -328,9 +328,11 @@ final class BytecodeCodeCheck {
 				boolean loadStore = (modified >= 0x15 && modified <= 0x19) || (modified >= 0x36 && modified <= 0x3A)
 				                    || modified == 0xA9;
 				if (modified == 0x84) {
+					if (pc + 6 > codeLength) return "truncated wide at offset " + pc;
 					int index = readU2(b, codeStart + pc + 2);
 					if (index >= maxLocals) return "wide iinc index " + index + " >= max_locals " + maxLocals;
 				} else if (loadStore) {
+					if (pc + 4 > codeLength) return "truncated wide at offset " + pc;
 					int index = readU2(b, codeStart + pc + 2);
 					if (index >= maxLocals) {
 						return "wide local index " + index + " >= max_locals " + maxLocals + " at offset " + pc;
@@ -339,7 +341,11 @@ final class BytecodeCodeCheck {
 					return "wide at offset " + pc + " modifies illegal opcode 0x" + Integer.toHexString(modified);
 				}
 			}
-			default -> { }
+			default -> {
+				if (pc + size > codeLength) {
+					return "truncated instruction 0x" + Integer.toHexString(opcode) + " at offset " + pc;
+				}
+			}
 		}
 		if (opcode >= 0x15 && opcode <= 0x19 || opcode >= 0x36 && opcode <= 0x3A || opcode == 0xA9) {
 			int index = b[codeStart + pc + 1] & 0xFF;
@@ -358,7 +364,9 @@ final class BytecodeCodeCheck {
 	private static String checkSwitchTargets(byte[] b, int codeStart, int codeLength, int pc, int base,
 	                                         int count, boolean table) {
 		int step = table ? 4 : 8;
-		int first = base + (table ? 12 : 8);
+		// tableswitch: base+0=default, base+4=low, base+8=high, base+12=first offset (stride 4)
+		// lookupswitch: base+0=default, base+4=npairs, base+8=first match, base+12=first offset (stride 8)
+		int first = base + 12;
 		int defaultTarget = pc + readInt(b, codeStart + base);
 		if (defaultTarget < 0 || defaultTarget >= codeLength) {
 			return "switch default target " + defaultTarget + " is outside code_length " + codeLength

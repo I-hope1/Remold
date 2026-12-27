@@ -53,6 +53,110 @@ public class BytecodeCodeCheckTest {
 			"wide-prefixed local access must decode");
 	}
 
+	/**
+	 * Regression: {@code lookupswitch} pairs are {@code (match: 4B, offset: 4B)} starting at {@code base + 8},
+	 * so branch offsets live at {@code base + 12 + i * 8}. Reading {@code base + 8} instead treated the match key
+	 * (e.g. sparse ints or {@code String.hashCode()} values) as a jump offset and falsely rejected valid classes.
+	 */
+	@Test
+	void lookupSwitchWithLargeAndNegativeMatchKeysIsAccepted() {
+		ClassWriter cw = new ClassWriter(0);
+		cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER, "probe/SparseLookup", null, "java/lang/Object", null);
+		MethodVisitor body = cw.visitMethod(Opcodes.ACC_PUBLIC, "pick", "(I)I", null, null);
+		body.visitCode();
+		body.visitVarInsn(Opcodes.ILOAD, 1);
+		Label def = new Label();
+		Label neg = new Label();
+		Label zero = new Label();
+		Label big = new Label();
+		Label max = new Label();
+		body.visitLookupSwitchInsn(def, new int[]{-1_000_000, 0, 1_000_000, Integer.MAX_VALUE},
+			new Label[]{neg, zero, big, max});
+		body.visitLabel(neg);
+		body.visitInsn(Opcodes.ICONST_1);
+		body.visitInsn(Opcodes.IRETURN);
+		body.visitLabel(zero);
+		body.visitInsn(Opcodes.ICONST_2);
+		body.visitInsn(Opcodes.IRETURN);
+		body.visitLabel(big);
+		body.visitInsn(Opcodes.ICONST_3);
+		body.visitInsn(Opcodes.IRETURN);
+		body.visitLabel(max);
+		body.visitInsn(Opcodes.ICONST_4);
+		body.visitInsn(Opcodes.IRETURN);
+		body.visitLabel(def);
+		body.visitInsn(Opcodes.ICONST_0);
+		body.visitInsn(Opcodes.IRETURN);
+		body.visitMaxs(1, 2);
+		body.visitEnd();
+		cw.visitEnd();
+
+		assertNull(BytecodeCodeCheck.problem(cw.toByteArray()),
+			"valid lookupswitch with sparse/negative match keys must pass");
+	}
+
+	/** Regression: corrupting the actual branch offset (base+12) of a lookupswitch must be rejected even if match=5 is small. */
+	@Test
+	void lookupSwitchWithOutOfRangeTargetOffsetIsRejected() {
+		ClassWriter cw = new ClassWriter(0);
+		cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER, "probe/CorruptLookup", null, "java/lang/Object", null);
+		MethodVisitor body = cw.visitMethod(Opcodes.ACC_PUBLIC, "pick", "(I)I", null, null);
+		body.visitCode();
+		body.visitVarInsn(Opcodes.ILOAD, 1); // pc=0 (iload_1, 1 byte)
+		Label def = new Label();
+		Label five = new Label();
+		// pc=1: opcode 0xAB, pad=2 (pc+1=2 -> base=4), default@4, npairs@8, match@12 (=5), offset@16
+		body.visitLookupSwitchInsn(def, new int[]{5}, new Label[]{five});
+		body.visitLabel(five);
+		body.visitInsn(Opcodes.ICONST_5);
+		body.visitInsn(Opcodes.IRETURN);
+		body.visitLabel(def);
+		body.visitInsn(Opcodes.ICONST_0);
+		body.visitInsn(Opcodes.IRETURN);
+		body.visitMaxs(1, 2);
+		body.visitEnd();
+		cw.visitEnd();
+
+		byte[] bytes = cw.toByteArray();
+		assertNull(BytecodeCodeCheck.problem(bytes), "precondition: unmutated lookupswitch passes");
+
+		int codeStart = firstCodeStart(bytes);
+		assertTrue((bytes[codeStart + 1] & 0xFF) == 0xAB, "precondition: lookupswitch at pc=1");
+		// base=4, match@12, offset@16 -> write 0x00010000 (65536) as target offset
+		bytes[codeStart + 16] = 0x00;
+		bytes[codeStart + 17] = 0x01;
+		bytes[codeStart + 18] = 0x00;
+		bytes[codeStart + 19] = 0x00;
+
+		String problem = BytecodeCodeCheck.problem(bytes);
+		assertNotNull(problem, "corrupted lookupswitch branch offset must be refused");
+		assertTrue(problem.contains("switch target"), "refusal must name switch target: " + problem);
+	}
+
+	/** Regression: a truncated {@code wide} instruction at the end of {@code code_length} must fail before reading past code. */
+	@Test
+	void truncatedWideInstructionAtEndOfCodeIsRejected() {
+		ClassWriter cw = new ClassWriter(0);
+		cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER, "probe/TruncWide", null, "java/lang/Object", null);
+		MethodVisitor body = cw.visitMethod(Opcodes.ACC_PUBLIC, "f", "()V", null, null);
+		body.visitCode();
+		body.visitInsn(Opcodes.NOP);
+		body.visitInsn(Opcodes.RETURN); // 2-byte code_length
+		body.visitMaxs(0, 1);
+		body.visitEnd();
+		cw.visitEnd();
+
+		byte[] bytes = cw.toByteArray();
+		int codeStart = firstCodeStart(bytes);
+		// Replace the 2-byte body with truncated `wide iload` (needs 4 bytes, only 2 bytes in code_length)
+		bytes[codeStart] = (byte) 0xC4;
+		bytes[codeStart + 1] = 0x15;
+
+		String problem = BytecodeCodeCheck.problem(bytes);
+		assertNotNull(problem, "truncated wide instruction must be refused");
+		assertTrue(problem.contains("truncated wide"), "refusal must report truncated wide: " + problem);
+	}
+
 	/** Mutating one instruction byte into a reserved opcode must flip the verdict for an otherwise-valid class. */
 	@Test
 	void reservedOpcodeInjectedIntoValidClassIsRejected() {
@@ -261,6 +365,67 @@ public class BytecodeCodeCheckTest {
 			}
 		}
 		throw new IllegalStateException("cannot locate the first instruction in the fixture");
+	}
+
+	/** Returns the byte offset of the first {@code Code} attribute's instruction stream (after max_stack/max_locals/code_length). */
+	private static int firstCodeStart(byte[] bytes) {
+		// Walk past the single method's Code attribute header: find the last 0x00000002.. pattern or scan method attributes cleanly.
+		int pos = 8;
+		int poolCount = ((bytes[pos] & 0xFF) << 8) | (bytes[pos + 1] & 0xFF);
+		pos += 2;
+		int codeUtf8Index = -1;
+		for (int i = 1; i < poolCount; i++) {
+			int tag = bytes[pos++] & 0xFF;
+			switch (tag) {
+				case 1 -> {
+					int len = ((bytes[pos] & 0xFF) << 8) | (bytes[pos + 1] & 0xFF);
+					pos += 2;
+					if (len == 4 && bytes[pos] == 'C' && bytes[pos + 1] == 'o'
+					    && bytes[pos + 2] == 'd' && bytes[pos + 3] == 'e') {
+						codeUtf8Index = i;
+					}
+					pos += len;
+				}
+				case 7, 8, 16, 19, 20 -> pos += 2;
+				case 15 -> pos += 3;
+				case 3, 4, 9, 10, 11, 12, 17, 18 -> pos += 4;
+				case 5, 6 -> { pos += 8; i++; }
+				default -> throw new IllegalStateException("unexpected tag " + tag);
+			}
+		}
+		pos += 6; // access, this, super
+		int ifaces = ((bytes[pos] & 0xFF) << 8) | (bytes[pos + 1] & 0xFF);
+		pos += 2 + 2 * ifaces;
+		int fields = ((bytes[pos] & 0xFF) << 8) | (bytes[pos + 1] & 0xFF);
+		pos += 2;
+		for (int f = 0; f < fields; f++) {
+			pos += 6;
+			int attrs = ((bytes[pos] & 0xFF) << 8) | (bytes[pos + 1] & 0xFF);
+			pos += 2;
+			for (int a = 0; a < attrs; a++) {
+				int len = ((bytes[pos + 2] & 0xFF) << 24) | ((bytes[pos + 3] & 0xFF) << 16)
+				        | ((bytes[pos + 4] & 0xFF) << 8) | (bytes[pos + 5] & 0xFF);
+				pos += 6 + len;
+			}
+		}
+		int methods = ((bytes[pos] & 0xFF) << 8) | (bytes[pos + 1] & 0xFF);
+		pos += 2;
+		for (int m = 0; m < methods; m++) {
+			pos += 6;
+			int attrs = ((bytes[pos] & 0xFF) << 8) | (bytes[pos + 1] & 0xFF);
+			pos += 2;
+			for (int a = 0; a < attrs; a++) {
+				int nameIdx = ((bytes[pos] & 0xFF) << 8) | (bytes[pos + 1] & 0xFF);
+				int len = ((bytes[pos + 2] & 0xFF) << 24) | ((bytes[pos + 3] & 0xFF) << 16)
+				        | ((bytes[pos + 4] & 0xFF) << 8) | (bytes[pos + 5] & 0xFF);
+				pos += 6;
+				if (nameIdx == codeUtf8Index) {
+					return pos + 8; // skip max_stack(2) + max_locals(2) + code_length(4)
+				}
+				pos += len;
+			}
+		}
+		throw new IllegalStateException("no Code attribute found");
 	}
 
 	private static byte[] corpus(String name) throws IOException {

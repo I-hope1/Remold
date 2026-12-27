@@ -136,12 +136,17 @@ public final class HashSemantics {
 	/**
 	 * 是否是参与哈希/相等/排序语义的方法。
 	 *
-	 * <p>{@code compareTo} 的形参类型随 {@code Comparable<T>} 而变，因此只校验「一个引用参数、返回 int」。</p>
+	 * <p>仅匹配实例方法（排除 {@code static}）；{@code compareTo} 的形参类型随 {@code Comparable<T>}
+	 * 而变，校验严格单引用参数 {@code (L...;)I} 以避免误命中多参数重载。</p>
 	 */
 	private static boolean isHashSemanticMethod(MethodNode mn) {
+		if ((mn.access & Opcodes.ACC_STATIC) != 0) return false;
 		if ("hashCode".equals(mn.name) && "()I".equals(mn.desc)) return true;
 		if ("equals".equals(mn.name) && "(Ljava/lang/Object;)Z".equals(mn.desc)) return true;
-		return "compareTo".equals(mn.name) && mn.desc.startsWith("(L") && mn.desc.endsWith(")I");
+		return "compareTo".equals(mn.name)
+			&& mn.desc.startsWith("(L")
+			&& mn.desc.endsWith(";)I")
+			&& mn.desc.indexOf(';') == mn.desc.length() - 3;
 	}
 
 	/** 供日志使用的可读描述，例如 {@code hashCode() 经 getId() 读取了新增字段 'id'}。 */

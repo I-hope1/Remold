@@ -154,15 +154,24 @@ public final class ConstructorTailInjector {
 	/**
 	 * 构造器是否以 {@code this(...)} 开头。
 	 *
-	 * <p>JVM 校验规则保证构造器里第一条 {@code <init>} 调用只能是 {@code super(...)} 或
-	 * {@code this(...)}，因此取「第一条 {@code INVOKESPECIAL <init>}」即可判定，无需数据流分析。</p>
+	 * <p>跟踪 {@code NEW} 与对应 {@code INVOKESPECIAL <init>} 的嵌套深度：实参里构造的临时对象
+	 * （例如 {@code this(new Helper())} 或 {@code super(new ThisClass())}）会先配对消耗
+	 * {@code newDepth}，第一条在 {@code newDepth == 0} 时遇到的 {@code INVOKESPECIAL <init>}
+	 * 才是本构造器自身的 {@code this(...)} 或 {@code super(...)} 调用。</p>
 	 */
 	private static boolean isDelegatingConstructor(String className, MethodNode mn) {
+		int newDepth = 0;
 		for (AbstractInsnNode n : mn.instructions) {
-			if (n instanceof MethodInsnNode m
+			if (n.getOpcode() == Opcodes.NEW) {
+				newDepth++;
+			} else if (n instanceof MethodInsnNode m
 			    && m.getOpcode() == Opcodes.INVOKESPECIAL
 			    && "<init>".equals(m.name)) {
-				return m.owner.equals(className);
+				if (newDepth > 0) {
+					newDepth--;
+				} else {
+					return m.owner.equals(className);
+				}
 			}
 		}
 		return false;

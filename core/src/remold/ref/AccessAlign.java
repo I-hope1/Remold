@@ -143,7 +143,7 @@ public final class AccessAlign {
 
 	private static List<String> narrowed(Model cand, Model base) {
 		List<String> out = new ArrayList<>();
-		if (cand.access != 0 && visibilityRank(cand.access) < visibilityRank(base.access)) {
+		if (visibilityRank(cand.access) < visibilityRank(base.access)) {
 			out.add("class " + base.className);
 		}
 		for (Map.Entry<String, Integer> e : cand.fields.entrySet()) {

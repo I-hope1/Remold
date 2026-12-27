@@ -10,6 +10,11 @@ import remold.vcs.AlignmentMetaStore;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -138,6 +143,91 @@ class LoadedClassIndexScopeTest {
 		assertTrue(this.recorder.warns.isEmpty(),
 			"an internal EphemeralClassLoader copy must not emit noisy [LOADED-NAME-ARBITRATED] warnings: "
 				+ this.recorder.warns);
+	}
+
+	/**
+	 * 并发回归：交替 {@code put}/{@code remove}/{@code get} 时绝不抛出 {@code NoSuchElementException}，
+	 * 且不会把同时写入的另一份 scope 副本丢进已摘除的旧子表。
+	 */
+	@Test
+	void concurrentPutRemoveAndGetNeverThrowsOrLosesUpdates() throws Exception {
+		FixtureLoader loaderA = new FixtureLoader("concA");
+		FixtureLoader loaderB = new FixtureLoader("concB");
+		Class<?> classA = loaderA.define(DOT, classBytes("concA"));
+		Class<?> classB = loaderB.define(DOT, classBytes("concB"));
+		long scopeA = AlignmentMetaStore.INSTANCE.loaderScopeId(loaderA);
+		long scopeB = AlignmentMetaStore.INSTANCE.loaderScopeId(loaderB);
+
+		LoadedClassIndex index = new LoadedClassIndex();
+		AtomicReference<Throwable> failure = new AtomicReference<>();
+		int iterations = 3_000;
+		CountDownLatch start = new CountDownLatch(1);
+		CountDownLatch done = new CountDownLatch(3);
+		ExecutorService pool = Executors.newFixedThreadPool(3);
+		try {
+			pool.submit(() -> {
+				try {
+					start.await();
+					for (int i = 0; i < iterations && failure.get() == null; i++) {
+						index.put(scopeA, DOT, classA);
+						Class<?> observed = index.get(scopeA, DOT);
+						if (observed != classA) {
+							throw new AssertionError("lost update for scopeA at iteration " + i + ": got " + observed);
+						}
+						index.remove(scopeA, DOT);
+					}
+				} catch (Throwable t) {
+					failure.compareAndSet(null, t);
+				} finally {
+					done.countDown();
+				}
+			});
+			pool.submit(() -> {
+				try {
+					start.await();
+					for (int i = 0; i < iterations && failure.get() == null; i++) {
+						index.put(scopeB, DOT, classB);
+						Class<?> observed = index.get(scopeB, DOT);
+						if (observed != classB) {
+							throw new AssertionError("lost update for scopeB at iteration " + i + ": got " + observed);
+						}
+						index.remove(scopeB, DOT);
+					}
+				} catch (Throwable t) {
+					failure.compareAndSet(null, t);
+				} finally {
+					done.countDown();
+				}
+			});
+			pool.submit(() -> {
+				try {
+					start.await();
+					for (int i = 0; i < iterations * 2 && failure.get() == null; i++) {
+						index.get(DOT);
+						index.copyCount(DOT);
+						index.containsKey(DOT);
+					}
+				} catch (Throwable t) {
+					failure.compareAndSet(null, t);
+				} finally {
+					done.countDown();
+				}
+			});
+
+			start.countDown();
+			assertTrue(done.await(15, TimeUnit.SECONDS), "concurrent stress test must finish promptly");
+			assertNull(failure.get(), "unexpected concurrent failure: " + failure.get());
+		} finally {
+			pool.shutdownNow();
+		}
+
+		// 收尾状态：两个 scope 都已移除，再次登记单个 scope 必须立即可查且镜像一致。
+		assertEquals(0, index.copyCount(DOT));
+		assertNull(index.get(DOT));
+		index.put(scopeA, DOT, classA);
+		assertSame(classA, index.get(scopeA, DOT));
+		assertSame(classA, index.get(DOT));
+		assertTrue(index.containsKey(DOT));
 	}
 
 	/** 合法 class 字节：一个 {@code mark()} 返回区分字符串，用来证明两份副本真的是两份。 */

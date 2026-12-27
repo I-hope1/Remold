@@ -7,6 +7,7 @@ import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import remold.annotation.RemoldMigration;
+import remold.annotation.RemoldMigrationPrepare;
 import remold.migration.MigrationReport;
 import remold.migration.MigrationReport.FailureSeverity;
 import remold.migration.MigrationReport.Status;
@@ -44,6 +45,7 @@ import static remold.RemoldAgent.warn;
 public final class CustomMigrationCoordinator {
 
 	private static final String MIGRATION_ANN_DESC = Type.getDescriptor(RemoldMigration.class);
+	private static final String PREPARE_ANN_DESC = Type.getDescriptor(RemoldMigrationPrepare.class);
 
 	private static final Map<Class<?>, PreparedPlan> PENDING_PLANS =
 		Collections.synchronizedMap(new WeakHashMap<>());
@@ -129,7 +131,7 @@ public final class CustomMigrationCoordinator {
 			return PrepareVerdict.rejected(rep);
 		}
 
-		// Fast path: if no programmatic registration AND no @RemoldMigration annotation in newBytes, zero overhead!
+		// Fast path: if no programmatic registration AND no @RemoldMigration / @RemoldMigrationPrepare annotation in newBytes, zero overhead!
 		if (!hasPotentialBinding(targetClass, newBytes)) {
 			discardPending(targetClass);
 			return PrepareVerdict.noMigration();
@@ -310,11 +312,15 @@ public final class CustomMigrationCoordinator {
 				public MethodVisitor visitMethod(
 					int access, String name, String descriptor, String signature, String[] exceptions
 				) {
-					if ((access & Opcodes.ACC_STATIC) == 0) return null;
+					if (found[0]) return null;
+					// Do not skip non-static methods: MigrationBinder must still inspect malformed
+					// instance @RemoldMigration / @RemoldMigrationPrepare methods and reject fail-closed.
 					return new MethodVisitor(Opcodes.ASM9) {
 						@Override
 						public AnnotationVisitor visitAnnotation(String desc, boolean visible) {
-							if (MIGRATION_ANN_DESC.equals(desc)) found[0] = true;
+							if (MIGRATION_ANN_DESC.equals(desc) || PREPARE_ANN_DESC.equals(desc)) {
+								found[0] = true;
+							}
 							return null;
 						}
 					};

@@ -102,10 +102,10 @@ public class BytecodeCodeCheckTest {
 		cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER, "probe/CorruptLookup", null, "java/lang/Object", null);
 		MethodVisitor body = cw.visitMethod(Opcodes.ACC_PUBLIC, "pick", "(I)I", null, null);
 		body.visitCode();
-		body.visitVarInsn(Opcodes.ILOAD, 1); // pc=0,1 (2 bytes)
+		body.visitVarInsn(Opcodes.ILOAD, 1); // pc=0 (iload_1, 1 byte)
 		Label def = new Label();
 		Label five = new Label();
-		// pc=2: opcode 0xAB, pad=1 (pc+1=3 -> base=4), default@4, npairs@8, match@12 (=5), offset@16
+		// pc=1: opcode 0xAB, pad=2 (pc+1=2 -> base=4), default@4, npairs@8, match@12 (=5), offset@16
 		body.visitLookupSwitchInsn(def, new int[]{5}, new Label[]{five});
 		body.visitLabel(five);
 		body.visitInsn(Opcodes.ICONST_5);
@@ -121,7 +121,7 @@ public class BytecodeCodeCheckTest {
 		assertNull(BytecodeCodeCheck.problem(bytes), "precondition: unmutated lookupswitch passes");
 
 		int codeStart = firstCodeStart(bytes);
-		assertTrue((bytes[codeStart + 2] & 0xFF) == 0xAB, "precondition: lookupswitch at pc=2");
+		assertTrue((bytes[codeStart + 1] & 0xFF) == 0xAB, "precondition: lookupswitch at pc=1");
 		// base=4, match@12, offset@16 -> write 0x00010000 (65536) as target offset
 		bytes[codeStart + 16] = 0x00;
 		bytes[codeStart + 17] = 0x01;

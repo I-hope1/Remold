@@ -112,7 +112,8 @@ class DebounceWindowTest {
 		window.onAsset(nearMax);
 		assertFalse(window.isClassDue(Long.MAX_VALUE));
 		assertFalse(window.isAssetDue(Long.MAX_VALUE));
-		assertEquals(700 * MS, window.nextDelayNanos(nearMax + 100 * MS));
+		// At nearMax + 100ms, asset deadline (250ms) is 150ms away while class (800ms) is 700ms away.
+		assertEquals(150 * MS, window.nextDelayNanos(nearMax + 100 * MS));
 
 		long wrappedAssetDue = nearMax + 250 * MS;
 		assertTrue(window.isAssetDue(wrappedAssetDue));

@@ -21,6 +21,7 @@ import java.util.stream.Collectors;
 import remold.util.Names;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 import org.objectweb.asm.Opcodes;
@@ -686,7 +687,7 @@ final class RemovedMemberScanner {
 	private static void warmBytecodeCache(List<Class<?>> classes) {
 		if (classes.isEmpty()) return;
 		Class<?>[] targets = classes.toArray(new Class<?>[0]);
-		Map<String, byte[]> captured = new HashMap<>();
+		Map<String, byte[]> captured = new ConcurrentHashMap<>();
 		ClassFileTransformer capture = new ClassFileTransformer() {
 			@Override
 			public byte[] transform(ClassLoader loader, String className, Class<?> classBeingRedefined,

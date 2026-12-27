@@ -362,6 +362,31 @@ public final class LayoutGate {
 		return Collections.unmodifiableList(typeChanged);
 	}
 
+	/**
+	 * 该组 {@code changedFields} 里是否存在被纯删除的字段（有 {@code -} 条目且无同名 {@code +} 配对）。
+	 *
+	 * <p>当同一类同时发生字段改类型（{@code - a}, {@code + a}）与纯删除（{@code - b}）时，
+	 * {@link #checkChangedFields} 会优先返回 {@link Verdict#CHANGED_FIELD_TYPE}；
+	 * 本方法用于避免该优先级掩盖伴随的纯删除字段，从而绕过读者扫描未完成时的拒绝门控。</p>
+	 */
+	static boolean hasPureRemovedField(List<String> changedFields) {
+		if (changedFields == null || changedFields.isEmpty()) return false;
+		Set<String> added = new HashSet<>();
+		List<String> removed = new ArrayList<>();
+		for (String raw : changedFields) {
+			if (raw == null || raw.length() < 2) continue;
+			char sign = raw.charAt(0);
+			String body = raw.substring(1).trim();
+			String name = body.startsWith("*") ? body.substring(1) : body;
+			if (sign == '+') added.add(name);
+			else if (sign == '-') removed.add(name);
+		}
+		for (String name : removed) {
+			if (!added.contains(name)) return true;
+		}
+		return false;
+	}
+
 	/** 该组 {@code changedFields} 里是否有被删除的静态字段（删除项以 {@code -} 开头，静态项带 {@code *} 前缀）。 */
 	static boolean hasRemovedStaticField(List<String> changedFields) {
 		if (changedFields == null) return false;

@@ -58,7 +58,7 @@ final class OrphanBodyRetention {
 	 */
 	static String rejectionReason(ClassNode oldClass, ClassNode newClass, MethodNode body,
 	                              Set<String> plannedMethodKeys) {
-		if (oldClass == null || newClass == null) return "class structure is unavailable";
+		if (oldClass == null || newClass == null || oldClass.name == null) return "class structure is unavailable";
 		if (body == null || body.instructions == null) return "the previous body is unavailable";
 
 		for (AbstractInsnNode n : body.instructions) {
@@ -69,11 +69,17 @@ final class OrphanBodyRetention {
 				String why = methodReason(oldClass, newClass, m.name, m.desc,
 					m.getOpcode() == Opcodes.INVOKESTATIC, plannedMethodKeys);
 				if (why != null) return why;
-			} else if (n instanceof InvokeDynamicInsnNode indy && indy.bsmArgs != null) {
-				for (Object arg : indy.bsmArgs) {
-					if (arg instanceof Handle h && oldClass.name.equals(h.getOwner())) {
-						String why = handleReason(oldClass, newClass, h, plannedMethodKeys);
-						if (why != null) return why;
+			} else if (n instanceof InvokeDynamicInsnNode indy) {
+				if (indy.bsm != null && oldClass.name.equals(indy.bsm.getOwner())) {
+					String why = handleReason(oldClass, newClass, indy.bsm, plannedMethodKeys);
+					if (why != null) return why;
+				}
+				if (indy.bsmArgs != null) {
+					for (Object arg : indy.bsmArgs) {
+						if (arg instanceof Handle h && oldClass.name.equals(h.getOwner())) {
+							String why = handleReason(oldClass, newClass, h, plannedMethodKeys);
+							if (why != null) return why;
+						}
 					}
 				}
 			} else if (n instanceof LdcInsnNode ldc && ldc.cst instanceof Handle h
@@ -166,7 +172,7 @@ final class OrphanBodyRetention {
 	 */
 	static String updatedNestedLambda(ClassNode oldClass, ClassNode newClass, MethodNode body,
 	                                  Set<String> plannedMethodKeys) {
-		if (oldClass == null || newClass == null || body == null || body.instructions == null) return null;
+		if (oldClass == null || oldClass.name == null || newClass == null || body == null || body.instructions == null) return null;
 		for (AbstractInsnNode n : body.instructions) {
 			if (!(n instanceof InvokeDynamicInsnNode indy) || indy.bsmArgs == null) continue;
 			for (Object arg : indy.bsmArgs) {

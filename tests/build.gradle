@@ -2406,6 +2406,9 @@ tasks.register("fullCheck") {
 	description = "check + e2eProbe 全量验证"
 	dependsOn check
 	dependsOn "e2eProbe"
+	// 插件模块自带的 JUnit 套件不在 :tests 里，不挂在这里 CI 就不会执行它们。
+	dependsOn ":plugin-fabric:test"
+	dependsOn ":plugin-mc-toast:test"
 }
 
 // 兼容旧习惯：./gradlew check -Pfull 等价于 fullCheck

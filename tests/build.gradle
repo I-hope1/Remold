@@ -120,7 +120,7 @@ def hstestFixtureTasks = hstestFixtureSpecs.collect { g, v, helper ->
 }
 
 def detectNativeLib() {
-	def os = System.getProperty("os.name").toLowerCase()
+	def os = System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT)
 	def arch = System.getProperty("os.arch").toLowerCase()
 	File lib = null
 	def arm64 = arch.contains("aarch64") || arch.contains("arm64")
@@ -150,8 +150,8 @@ def nativeLibPath = detectNativeLib()
 // （测试跑的还是旧 .so，变异杀不掉）。
 // ------------------------------------------------------------------------------------------------
 def nativeToolLibFile = layout.buildDirectory.file(
-	"native/" + (System.getProperty("os.name").toLowerCase().contains("win") ? "tool64probe.dll"
-		: (System.getProperty("os.name").toLowerCase().contains("mac") ? "libtoolprobe.dylib"
+	"native/" + (System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win") ? "tool64probe.dll"
+		: (System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("mac") ? "libtoolprobe.dylib"
 			: "libtoolprobe.so"))).get().asFile
 
 def nativeToolLib = tasks.register("nativeToolLib") {
@@ -162,7 +162,7 @@ def nativeToolLib = tasks.register("nativeToolLib") {
 	inputs.property("javaHome", System.getProperty("java.home"))
 	outputs.file(nativeToolLibFile)
 	doLast {
-		def osName = System.getProperty("os.name").toLowerCase()
+		def osName = System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT)
 		if (osName.contains("win")) {
 			logger.warn("[Remold] No Windows native probe build; falling back to the packaged library.")
 			return
@@ -747,7 +747,7 @@ tasks.register("liveDcevmTest", JavaExec) {
 	mainClass = "LiveDcevmTest"
 	def jbrHome = System.getenv("JBR_HOME") ?: System.getenv("JAVA_HOME_DCEVM") ?: System.getenv("JAVA_HOME_21_X64")
 	if (jbrHome != null) {
-		def javaBin = new File(jbrHome, System.getProperty("os.name").toLowerCase().contains("win") ? "bin/java.exe" : "bin/java")
+		def javaBin = new File(jbrHome, System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win") ? "bin/java.exe" : "bin/java")
 		if (javaBin.exists()) {
 			executable = javaBin.absolutePath
 			javaLauncher.set((JavaLauncher) null)
@@ -779,7 +779,7 @@ tasks.register("addFieldProbe", JavaExec) {
 	mainClass = "AddFieldReloadProbe"
 	def jbrHome = project.findProperty("p05.jbr") ?: System.getenv("JBR_HOME") ?: System.getenv("JAVA_HOME_DCEVM") ?: System.getenv("JAVA_HOME_21_X64")
 	if (jbrHome != null) {
-		def javaBin = new File(jbrHome.toString(), System.getProperty("os.name").toLowerCase().contains("win") ? "bin/java.exe" : "bin/java")
+		def javaBin = new File(jbrHome.toString(), System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win") ? "bin/java.exe" : "bin/java")
 		if (javaBin.exists()) {
 			executable = javaBin.absolutePath
 			javaLauncher.set((JavaLauncher) null)
@@ -812,7 +812,7 @@ tasks.register("shadowFieldProbe", JavaExec) {
 	mainClass = "ShadowFieldInitFixProbe"
 	def jbrHome = project.findProperty("p05.jbr") ?: System.getenv("JBR_HOME") ?: System.getenv("JAVA_HOME_DCEVM") ?: System.getenv("JAVA_HOME_21_X64")
 	if (jbrHome != null) {
-		def javaBin = new File(jbrHome.toString(), System.getProperty("os.name").toLowerCase().contains("win") ? "bin/java.exe" : "bin/java")
+		def javaBin = new File(jbrHome.toString(), System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win") ? "bin/java.exe" : "bin/java")
 		if (javaBin.exists()) {
 			executable = javaBin.absolutePath
 			javaLauncher.set((JavaLauncher) null)
@@ -855,7 +855,7 @@ tasks.register("anonFieldShapeProbe", JavaExec) {
 	def drillAnonGate = (project.findProperty("drill.anonGate") ?: "reject").toString()
 	def jbrHome = project.findProperty("p05.jbr") ?: System.getenv("JBR_HOME") ?: System.getenv("JAVA_HOME_DCEVM") ?: System.getenv("JAVA_HOME_21_X64")
 	if (jbrHome != null) {
-		def javaBin = new File(jbrHome.toString(), System.getProperty("os.name").toLowerCase().contains("win") ? "bin/java.exe" : "bin/java")
+		def javaBin = new File(jbrHome.toString(), System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win") ? "bin/java.exe" : "bin/java")
 		if (javaBin.exists()) {
 			executable = javaBin.absolutePath
 			javaLauncher.set((JavaLauncher) null)
@@ -912,7 +912,7 @@ def p05AgentJar = tasks.register("p05AgentJar", Jar) {
 
 // DCEVM 探针的公共配置：p05Probe 与 twoPhaseProbe 共用。
 // 用 -Pp05.jbr=<jdk-home> 或 JBR_HOME/JAVA_HOME_DCEVM/JAVA_HOME_21_X64 指定运行时。
-def probeIsWindows = System.getProperty("os.name").toLowerCase().contains("win")
+def probeIsWindows = System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win")
 
 /**
  * 先试跑一次，确认目标运行时接受这些 -Xlog 选择器。
@@ -2259,7 +2259,7 @@ tasks.register("alignBaselineProbe", JavaExec) {
 	def jbrHome = (project.findProperty("p05.jbr") as String)
 		?: System.getenv("JBR_HOME") ?: System.getenv("JAVA_HOME_DCEVM") ?: System.getenv("JAVA_HOME_21_X64")
 	if (jbrHome != null) {
-		def javaBin = new File(jbrHome, System.getProperty("os.name").toLowerCase().contains("win") ? "bin/java.exe" : "bin/java")
+		def javaBin = new File(jbrHome, System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win") ? "bin/java.exe" : "bin/java")
 		if (javaBin.exists()) {
 			executable = javaBin.absolutePath
 			javaLauncher.set((JavaLauncher) null)

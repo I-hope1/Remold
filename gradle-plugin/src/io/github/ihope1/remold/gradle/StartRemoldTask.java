@@ -91,7 +91,7 @@ public abstract class StartRemoldTask extends DefaultTask {
             projectDir.mkdirs();
         }
         File argsFile = new File(buildDir, "remold/remold.args");
-        boolean isWin = System.getProperty("os.name").toLowerCase().contains("win");
+        boolean isWin = System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win");
 
         try {
             if (isWin) {

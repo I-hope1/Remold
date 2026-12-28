@@ -136,7 +136,7 @@ final class FileWatcherService {
 	 * 取不到就退回默认注册——失败开放，不因为平台修饰符不可用而不启动快路径。
 	 */
 	private static WatchEvent.Modifier[] highSensitivityModifiers() {
-		String os = System.getProperty("os.name", "").toLowerCase();
+		String os = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT);
 		if (!os.contains("mac")) return EMPTY_MODIFIERS;
 		try {
 			Class<?> cls = Class.forName("com.sun.nio.file.SensitivityWatchEventModifier");

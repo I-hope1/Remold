@@ -554,7 +554,7 @@ public final class RemoldConfigResolver {
     }
 
     public static String[] resolveExecutableAndHome(Project project, RemoldExtension ext) {
-        boolean isWin = System.getProperty("os.name").toLowerCase().contains("win");
+        boolean isWin = System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win");
         String execPath = new File(System.getProperty("java.home"), isWin ? "bin/java.exe" : "bin/java").getAbsolutePath();
         String execHome = toJreHome(System.getProperty("java.home"), isWin);
         if (!new File(execPath).exists()) {

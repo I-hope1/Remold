@@ -78,12 +78,12 @@ Resolves the issue where newly added fields in existing live heap objects defaul
 | [`09-hotswapinit-design.md`](initfix/09-hotswapinit-design.md) | `@RemoldInit` explicit escape hatch (T4): `remoldInit_<field>()` value-source contract, cycle interception and per-field isolation |
 | [`10-initializer-change-detection.md`](initfix/10-initializer-change-detection.md) | L0: detect changed initializer expressions on existing fields and warn without writing live instances |
 | [`11-barrier-and-enumeration-locality.md`](initfix/11-barrier-and-enumeration-locality.md) | Memory-access locality of instance backfill: counting-sort enumeration and bucket-window selection (2M/4M instances) |
-| [`11-source-bytecode-cache.md`](initfix/11-source-bytecode-cache.md) | `sourceBytecodeCache` lifecycle: per-class commit with rollback, i.e. the last baseline that actually took effect |
 | [`12-L1-existing-initializer-replay.md`](initfix/12-L1-existing-initializer-replay.md) | L1: conditional-CAS replay of old initial values for inherited fields written by anonymous-class double-brace initializers (parent allowlist, off by default) |
 | [`13-kotlin-apply-replay.md`](initfix/13-kotlin-apply-replay.md) | A-track: initial-value replay for Kotlin `object` / top-level `val` `apply {}` static holders (off by default) |
 | [`14-value-type-new-replay.md`](initfix/14-value-type-new-replay.md) | Value-type `new T(constant)` initial-value replay: replacing live holder instances while protecting runtime edits |
 | [`15-custom-migration-design.md`](initfix/15-custom-migration-design.md) | Custom Migration specification: `@RemoldMigration` / `@RemoldMigrationPrepare`, generation markers and circuit breaker |
 | [`16-follow-references-probe-results.md`](initfix/16-follow-references-probe-results.md) | Same-process readings for JVMTI `FollowReferences` vs Stage A + `Unsafe` (`ADR-MIG-1` evidence) |
+| [`17-source-bytecode-cache.md`](initfix/17-source-bytecode-cache.md) | `sourceBytecodeCache` lifecycle: per-class commit with rollback, i.e. the last baseline that actually took effect |
 
 ### 2.3 Physical Offset Stability & Reflection Cache Eviction (Offset & Reflection Cache)
 Resolves physical offset drift on subclass fields when inserting fields into superclasses, unsafe memory corruptions, and reflection metadata cache staleness:

@@ -631,12 +631,10 @@ public final class HotswapBridge {
 		for (String putName : putNames) {
 			MethodHandle put = tryFind(putName, putType);
 			if (put != null) {
-				// 无条件写没有条件语义可报告：包成恒 true 的 (Object,long,V)boolean，
+				// 无条件写没有条件语义可报告：先执行 volatile 写再返回恒 true，
 				// 让上层统一按 boolean 处理（此处"写入成功"是事实）。
-				return MethodHandles.dropArguments(
-				 MethodHandles.insertArguments(
-					MethodHandles.constant(boolean.class, true), 0),
-				 0, Object.class, long.class, valueClass);
+				return MethodHandles.filterReturnValue(
+				 put, MethodHandles.constant(boolean.class, true));
 			}
 		}
 		throw new NoSuchMethodException(
@@ -872,7 +870,7 @@ public final class HotswapBridge {
 		Class<?> valType = callSiteType.parameterType(1);
 		String   desc    = Type.getDescriptor(valType);
 
-		if (!ancestorOwner.isAssignableFrom(owner)) {
+		if (ancestorOwner == owner || !ancestorOwner.isAssignableFrom(owner)) {
 			throw new NoSuchFieldException(ancestorOwner.getName() + " is not an ancestor of " + owner.getName());
 		}
 		checkProbe(owner, fieldName);

@@ -1,6 +1,7 @@
 package remold;
 
 import org.junit.jupiter.api.Test;
+import remold.util.RoundSkips;
 
 import java.lang.instrument.ClassDefinition;
 import java.lang.instrument.Instrumentation;

@@ -453,7 +453,7 @@ public final class RemoldConfigResolver {
         for (Object explicit : ext.getPluginJars()) {
             File f = project.file(explicit);
             if (f.exists()) {
-                pluginJars.add(syncIntoLocalRemold(f, new File(localRemoldDir, "plugins/" + f.getName())));
+                pluginJars.add(syncOrPlan(f, new File(localRemoldDir, "plugins/" + f.getName()), syncLocal, pendingSyncs));
             } else {
                 project.getLogger().warn("[Remold] Specified plugin jar does not exist: " + f.getAbsolutePath());
             }
@@ -634,7 +634,7 @@ public final class RemoldConfigResolver {
             }
             mode = "auto";
         }
-        return mode.trim().toLowerCase();
+        return mode.trim().toLowerCase(java.util.Locale.ROOT);
     }
 
     public static File resolveDeployDir(Project project, RemoldExtension ext) {
@@ -755,8 +755,13 @@ public final class RemoldConfigResolver {
         }
 
         if (ver != null) {
-            File resolved = resolveViaDetachedConfiguration(project, "com.github.I-hope1.Remold:plugin-" + targetModule + ":" + ver);
-            if (resolved != null && resolved.exists()) return resolved;
+            List<String> pluginCoordinates = Arrays.asList(
+                    "com.github.I-hope1.Remold:plugin-" + targetModule + ":v" + normalizeVersion(ver),
+                    "com.github.I-hope1.Remold:plugin-" + targetModule + ":" + ver);
+            for (String coordinate : pluginCoordinates) {
+                File resolved = resolveViaDetachedConfiguration(project, coordinate);
+                if (resolved != null && resolved.exists()) return resolved;
+            }
 
             File cacheDir = new File(project.getGradle().getGradleUserHomeDir(), "caches/remold");
             File cachedJar = new File(cacheDir, "remold-plugin-" + targetModule + "-" + ver + ".jar");

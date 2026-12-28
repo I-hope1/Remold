@@ -834,25 +834,68 @@ public final class RemoldPlugin implements Plugin<Project> {
         }
     }
 
+    private static final Set<String> PAIRED_JVM_OPTIONS = Set.of(
+            "--add-opens",
+            "--add-exports",
+            "--add-reads",
+            "--add-modules",
+            "--patch-module"
+    );
+
+    private static boolean isJoinedPairedOption(String arg) {
+        for (String opt : PAIRED_JVM_OPTIONS) {
+            if (arg.startsWith(opt + "=")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static List<String> computeExtraJvmArgs(List<String> existing, List<String> jvmArgs) {
         if (jvmArgs == null || jvmArgs.isEmpty()) {
             return Collections.emptyList();
         }
         List<String> existingList = existing != null ? existing : Collections.emptyList();
         boolean hasAgent = false;
-        for (String arg : existingList) {
-            if (arg != null && arg.startsWith("-javaagent:") && arg.contains("remold-agent.jar")) {
+        Set<String> seenPairedKeys = new java.util.HashSet<>();
+        for (int i = 0; i < existingList.size(); i++) {
+            String arg = existingList.get(i);
+            if (arg == null) continue;
+            if (arg.startsWith("-javaagent:") && arg.contains("remold-agent.jar")) {
                 hasAgent = true;
-                break;
+            } else if (PAIRED_JVM_OPTIONS.contains(arg) && i + 1 < existingList.size()) {
+                String val = existingList.get(i + 1);
+                if (val != null && !val.startsWith("-")) {
+                    seenPairedKeys.add(arg + "=" + val);
+                    i++;
+                }
+            } else if (isJoinedPairedOption(arg)) {
+                seenPairedKeys.add(arg);
             }
         }
         List<String> toAdd = new ArrayList<>();
-        for (String arg : jvmArgs) {
+        for (int i = 0; i < jvmArgs.size(); i++) {
+            String arg = jvmArgs.get(i);
             if (arg == null) continue;
             if (arg.startsWith("-javaagent:") && arg.contains("remold-agent.jar")) {
                 if (hasAgent) continue;
                 hasAgent = true;
                 toAdd.add(arg);
+            } else if (PAIRED_JVM_OPTIONS.contains(arg)
+                    && i + 1 < jvmArgs.size()
+                    && jvmArgs.get(i + 1) != null
+                    && !jvmArgs.get(i + 1).startsWith("-")) {
+                String val = jvmArgs.get(i + 1);
+                String key = arg + "=" + val;
+                if (seenPairedKeys.add(key)) {
+                    toAdd.add(arg);
+                    toAdd.add(val);
+                }
+                i++;
+            } else if (isJoinedPairedOption(arg)) {
+                if (seenPairedKeys.add(arg)) {
+                    toAdd.add(arg);
+                }
             } else if (!existingList.contains(arg)) {
                 toAdd.add(arg);
             }

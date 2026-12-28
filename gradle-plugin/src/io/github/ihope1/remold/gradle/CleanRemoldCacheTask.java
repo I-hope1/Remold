@@ -1,6 +1,7 @@
 package io.github.ihope1.remold.gradle;
 
 import java.io.File;
+import java.nio.file.Files;
 
 import org.gradle.api.DefaultTask;
 import org.gradle.api.tasks.Internal;
@@ -120,9 +121,11 @@ public abstract class CleanRemoldCacheTask extends DefaultTask {
         private IOExceptionlessDelete() { }
 
         static void delete(File file) {
-            File[] children = file.listFiles();
-            if (children != null) {
-                for (File child : children) delete(child);
+            if (!Files.isSymbolicLink(file.toPath())) {
+                File[] children = file.listFiles();
+                if (children != null) {
+                    for (File child : children) delete(child);
+                }
             }
             //noinspection ResultOfMethodCallIgnored
             file.delete();

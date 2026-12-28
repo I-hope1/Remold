@@ -370,11 +370,12 @@ public final class IdeaRunConfigGenerator {
     }
 
     /** JVM/program arguments may contain literal backslashes, not just file paths. */
-    private static String makePortableArgument(String arg, File rootDir) {
+    static String makePortableArgument(String arg, File rootDir) {
         boolean windows = File.separatorChar == '\\';
         String root = rootDir.getAbsolutePath();
         String comparableArg = windows ? arg.replace('\\', '/') : arg;
         String comparableRoot = windows ? root.replace('\\', '/') : root;
+        if (comparableRoot.isEmpty()) return arg;
         StringBuilder result = new StringBuilder(arg.length());
         int start = 0;
         for (int i = 0; i <= comparableArg.length() - comparableRoot.length();) {

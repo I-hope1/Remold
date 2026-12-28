@@ -52,6 +52,7 @@ public final class BuildTriggerWriter {
     static void write(File markerFile, String taskName, long endMillis, Logger logger) {
         if (markerFile == null) return;
         File dir = markerFile.getParentFile();
+        File tmp = null;
         try {
             if (dir != null) {
                 Files.createDirectories(dir.toPath());
@@ -63,7 +64,7 @@ public final class BuildTriggerWriter {
                     + "\nbuild_id=" + buildId
                     + "\ntask=" + taskName
                     + "\n";
-            File tmp = new File(dir, markerFile.getName() + ".tmp-" + seq);
+            tmp = new File(dir, markerFile.getName() + ".tmp-" + seq);
             Files.write(tmp.toPath(), content.getBytes(StandardCharsets.UTF_8));
             try {
                 Files.move(tmp.toPath(), markerFile.toPath(),
@@ -72,6 +73,12 @@ public final class BuildTriggerWriter {
                 Files.move(tmp.toPath(), markerFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
             }
         } catch (Throwable t) {
+            if (tmp != null) {
+                try {
+                    Files.deleteIfExists(tmp.toPath());
+                } catch (Throwable ignored) {
+                }
+            }
             if (logger != null) {
                 logger.warn("[Remold] Failed to write build-trigger marker "
                         + markerFile.getAbsolutePath() + ": " + t);

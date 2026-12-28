@@ -770,7 +770,7 @@ final class LambdaCaptureBridge {
 		}
 		// 5) 纯算式：整段在编译期算成一个常量（`float scaled = pad * 2;` 这类）。
 		//    只认算术/位运算/类型转换，且叶子必须都能折成常量；任何一条不满足就整体放弃。
-		Object folded = foldSlot(host, real, slot, 0, new HashSet<>(), jumpTargets);
+		Object folded = foldSlot(host, real, slot, real.size(), 0, new HashSet<>(), jumpTargets);
 		return folded == NOT_A_CONSTANT ? null : ParamSource.constant(folded);
 	}
 
@@ -897,12 +897,17 @@ final class LambdaCaptureBridge {
 	 * <p>求值语义必须与 JVM 一致：`int`/`long` 的环绕、`float`/`double` 的 IEEE 754（Java 17
 	 * 起一律 strictfp）都与字节码逐位相同，所以"用 Java 算一遍"是等价的，不是近似。</p>
 	 */
-	private static Object foldSlot(MethodNode host, List<AbstractInsnNode> real, int slot,
+	private static Object foldSlot(MethodNode host, List<AbstractInsnNode> real, int slot, int useAt,
 	                               int depth, Set<Integer> seen, Set<LabelNode> jumpTargets) {
 		if (depth > FOLD_DEPTH || !seen.add(slot)) return NOT_A_CONSTANT;
 		try {
 			int storeAt = storeOf(real, slot);
-			if (storeAt < 1) return NOT_A_CONSTANT;
+			// 唯一的显式 store 必须先于本次 load；不能把之后的赋值当作之前的值。
+			if (storeAt < 1 || storeAt >= useAt) return NOT_A_CONSTANT;
+			// 形参在入口已有值，唯一的显式 store 不等于唯一的到达定义。
+			// 只有 store 到 load 的直线无跳入路径，才能证明这里读到的是该 store。
+			if (paramDescAt(host, slot) != null
+			    && !isStraightLine(real, storeAt, useAt, jumpTargets)) return NOT_A_CONSTANT;
 			return foldRange(host, real, storeAt, depth, seen, jumpTargets);
 		} finally {
 			seen.remove(slot);
@@ -931,7 +936,7 @@ final class LambdaCaptureBridge {
 		if (!isStraightLine(real, start, end, jumpTargets)) return null;
 		ArrayDeque<Object> st = new ArrayDeque<>();
 		for (int i = start; i < end; i++) {
-			if (!evalOne(host, real, real.get(i), st, depth, seen, jumpTargets)) return null;
+			if (!evalOne(host, real, i, st, depth, seen, jumpTargets)) return null;
 		}
 		if (st.size() != count) return null;
 		Object[] out = new Object[count];
@@ -947,9 +952,10 @@ final class LambdaCaptureBridge {
 		return v == null ? NOT_A_CONSTANT : v[0];
 	}
 
-	private static boolean evalOne(MethodNode host, List<AbstractInsnNode> real, AbstractInsnNode n,
+	private static boolean evalOne(MethodNode host, List<AbstractInsnNode> real, int useAt,
 	                               ArrayDeque<Object> st, int depth, Set<Integer> seen,
 	                               Set<LabelNode> jumpTargets) {
+		AbstractInsnNode n = real.get(useAt);
 		int op = n.getOpcode();
 		if (isConstPush(n)) {
 			Object c = constValue(n);
@@ -959,7 +965,7 @@ final class LambdaCaptureBridge {
 		}
 		if (n instanceof VarInsnNode v && isLoadOpcode(op)) {
 			if (op == Opcodes.ALOAD) return false;               // 引用型局部变量：不在折叠范围
-			Object c = foldSlot(host, real, v.var, depth + 1, seen, jumpTargets);
+			Object c = foldSlot(host, real, v.var, useAt, depth + 1, seen, jumpTargets);
 			if (c == NOT_A_CONSTANT) return false;
 			st.push(c);
 			return true;

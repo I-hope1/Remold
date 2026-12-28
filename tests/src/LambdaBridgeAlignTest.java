@@ -1272,6 +1272,35 @@ public class LambdaBridgeAlignTest {
 		assertTrue(containsCall(byKey(out, "lambda$f$0", "(I)V"), "onOrphanInvoked"));
 	}
 
+	@Test
+	void addedCaptureUsingParameterBeforeItsStoreIsRefused(@TempDir Path tmp) throws Exception {
+		String javac = HstestFixtures.javac(21);
+		byte[] v1 = Files.readAllBytes(compile(javac, tmp, "v1", """
+			public class B {
+			    public static Runnable f(String tag, int input) {
+			        return () -> System.out.println(tag);
+			    }
+			}
+			""", true).resolve("B.class"));
+		byte[] v2 = Files.readAllBytes(compile(javac, tmp, "v2", """
+			public class B {
+			    public static Runnable f(String tag, int input) {
+			        int added = input + input;
+			        input = 5;
+			        return () -> System.out.println(tag + added);
+			    }
+			}
+			""", true).resolve("B.class"));
+		assertNotNull(byKey(parse(v1), "lambda$f$0", "(Ljava/lang/String;)V"));
+		assertNotNull(byKey(parse(v2), "lambda$f$0", "(Ljava/lang/String;I)V"));
+
+		ClassNode out = parse(LambdaAligner.align(v1, v2));
+		assertEquals(0, LambdaAligner.LAST_RESULT.bridgeCount,
+			"an input-dependent capture cannot be reconstructed from a later store");
+		assertTrue(containsCall(byKey(out, "lambda$f$0", "(Ljava/lang/String;)V"), "onOrphanInvoked"),
+			"the old lambda must fall back to the orphan instead of forwarding a fabricated value");
+	}
+
 	/** 新增捕获来自算式：值依赖创建时的栈帧，桥执行时已经不存在。 */
 	@Test
 	void addedComputedCaptureIsRefused(@TempDir Path tmp) throws Exception {

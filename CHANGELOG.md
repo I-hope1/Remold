@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（Lambda 捕获桥）**：常量折叠回溯局部槽时按实际 LOAD 的位置检查 STORE，拒绝读值之后
+  的赋值；形参在方法入口已有定义，只有 STORE 到 LOAD 无控制流跳入才可作为常量来源。
+  修复重复引用表达式中把后续或条件赋值当成实参初值的问题，保留已证明的直线常量及 DAG 折叠。
+
 - **Fixed（初始同步与自定义迁移，PR #172）**：修复两处热更核心缺陷——① 初始同步磁盘哈希记账时机
   （`core/src/remold/AgentWatchCoordinator.java`）：当磁盘字节与运行期内存字节不一致时，不再在
   重定义完成前提前写入 `fileDiskHashes`，并清除陈旧的匹配哈希（`-1L`），统一交由

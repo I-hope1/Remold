@@ -1,13 +1,17 @@
 package remold.fabric;
 
+import java.io.IOException;
 import java.io.InputStream;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Collection;
+import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -88,7 +92,7 @@ public final class ModJarInspector {
 		}
 	}
 
-	/** 当前工程的 modId：先看监听目录里的元数据文件，再退化到 agent 自身 classpath 上的元数据。 */
+	/** 当前工程的 modId：先看监听目录里的元数据文件，再退化到 agent classpath 上散装目录里的元数据。 */
 	private static String detectCurrentProjectModId(Collection<Path> watchDirs) {
 		if (watchDirs == null) return null;
 		for (Path dir : watchDirs) {
@@ -117,30 +121,36 @@ public final class ModJarInspector {
 		try {
 			ClassLoader cl = RemoldAgent.class.getClassLoader();
 			if (cl == null) cl = ClassLoader.getSystemClassLoader();
-			if (cl != null) {
-				try (InputStream in = cl.getResourceAsStream("fabric.mod.json")) {
-					if (in != null) {
-						String content = new String(in.readAllBytes(), StandardCharsets.UTF_8);
-						String id = extractModIdFromJsonString(content);
-						if (id != null) return id;
-					}
-				}
-				try (InputStream in = cl.getResourceAsStream("META-INF/neoforge.mods.toml")) {
-					if (in != null) {
-						String content = new String(in.readAllBytes(), StandardCharsets.UTF_8);
-						String id = extractModIdFromTomlString(content);
-						if (id != null) return id;
-					}
-				}
-				try (InputStream in = cl.getResourceAsStream("META-INF/mods.toml")) {
-					if (in != null) {
-						String content = new String(in.readAllBytes(), StandardCharsets.UTF_8);
-						String id = extractModIdFromTomlString(content);
-						if (id != null) return id;
-					}
-				}
-			}
+			if (cl != null) return modIdFromLooseResources(cl);
 		} catch (Throwable ignored) { }
+		return null;
+	}
+
+	/**
+	 * classpath 兜底：只认<b>散装目录</b>（{@code file:} URL）里的元数据。
+	 *
+	 * <p>开发期 classpath 上的依赖 JAR 往往自带 {@code fabric.mod.json} 等元数据。把它们的 id 当成当前
+	 * 工程的 modId，会把依赖模组在 {@code run/mods} 里的 JAR 改名隔离，而真正的残留制品反而漏过。
+	 * 当前工程以散装类运行时，它的元数据来自资源输出目录；找不到就返回 {@code null}，不做任何隔离。</p>
+	 */
+	static String modIdFromLooseResources(ClassLoader cl) throws IOException {
+		String id = firstLooseModId(cl, "fabric.mod.json", ModJarInspector::extractModIdFromJsonString);
+		if (id == null) id = firstLooseModId(cl, "META-INF/neoforge.mods.toml", ModJarInspector::extractModIdFromTomlString);
+		if (id == null) id = firstLooseModId(cl, "META-INF/mods.toml", ModJarInspector::extractModIdFromTomlString);
+		return id;
+	}
+
+	private static String firstLooseModId(ClassLoader cl, String resource, UnaryOperator<String> extractor)
+		throws IOException {
+		Enumeration<URL> urls = cl.getResources(resource);
+		while (urls.hasMoreElements()) {
+			URL url = urls.nextElement();
+			if (!"file".equals(url.getProtocol())) continue;
+			try (InputStream in = url.openStream()) {
+				String id = extractor.apply(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+				if (id != null) return id;
+			}
+		}
 		return null;
 	}
 

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（残留 JAR 隔离误伤依赖模组）**：监听目录里没有模组元数据时，`ModJarInspector` 会取 agent
+  classpath 上第一个 `fabric.mod.json` / `mods.toml`，它可能来自依赖 JAR，进而把该依赖在 `run/mods`
+  的 JAR 改名为 `.remold-disabled`，并漏掉当前工程真正的残留制品。classpath 兜底现在只读散装目录
+  （`file:` URL）里的元数据，找不到则不隔离任何文件。
+
 - **Fixed（调试开关）**：`RemoldAgent.DEBUG` 此前只读环境变量 `remold.agent.debug`，脚本里写的
   `-Dremold.agent.debug=...` 被静默忽略（`tests/adversarial/initfix-batch/run.sh` 即此写法）。
   现改为系统属性优先，环境变量（`remold.agent.debug` / `REMOLD_AGENT_DEBUG`）回退，与其它开关一致。

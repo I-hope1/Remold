@@ -12,9 +12,14 @@ import org.objectweb.asm.tree.IincInsnNode;
 import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.IntInsnNode;
 import org.objectweb.asm.tree.InvokeDynamicInsnNode;
+import org.objectweb.asm.tree.JumpInsnNode;
+import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LdcInsnNode;
+import org.objectweb.asm.tree.LookupSwitchInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.TableSwitchInsnNode;
+import org.objectweb.asm.tree.TryCatchBlockNode;
 import org.objectweb.asm.tree.VarInsnNode;
 import remold.util.Diag;
 import remold.util.LongObjectMap;
@@ -251,6 +256,7 @@ final class LambdaCaptureBridge {
 
 		// ---- 1. 第一轮：老 lambda 删了捕获，且新类里没有同键（本来会变成幽灵） ----
 		Map<String, LambdaAligner.SyntheticInfo> claim = new HashMap<>();      // oldKey -> 唯一候选
+		Map<String, LambdaAligner.SyntheticInfo> claimOld = new HashMap<>();   // oldKey -> 对应的旧侧 SyntheticInfo
 		Map<String, Integer>      claims = new HashMap<>();      // newKey -> 被几个老键抢
 		for (LambdaAligner.SyntheticInfo oi : allOld) {
 			if (oi.matched || oi.ghost || oi.bridge || !oi.renameable) continue;
@@ -308,12 +314,13 @@ final class LambdaCaptureBridge {
 			String oldKey = ctx.effKeyFor(oi);
 			String newKey = only.name + only.desc;
 			claim.put(oldKey, only);
+			claimOld.put(oldKey, oi);
 			claims.merge(newKey, 1, Integer::sum);
 		}
 		for (Map.Entry<String, LambdaAligner.SyntheticInfo> e : claim.entrySet()) {
 			LambdaAligner.SyntheticInfo ni = e.getValue();
 			if (claims.getOrDefault(ni.name + ni.desc, 0) != 1) continue;   // 一个目标被多抢：全部拒绝
-			LambdaAligner.SyntheticInfo oi = findOldByKey(ctx, e.getKey());
+			LambdaAligner.SyntheticInfo oi = claimOld.get(e.getKey());
 			if (oi == null) continue;
 			ParamSource[] plan = planBridge(oi, ni, newCn);
 			if (plan == null) continue;
@@ -547,7 +554,7 @@ final class LambdaCaptureBridge {
 	 * <p>三级都必须满足"每个新形参恰好一个来源 + 整体内射"。内射是硬要求：两个新形参
 	 * 共用一个旧值意味着它们是<b>两个不同的变量</b>，值不一定相同，喂同一个值是静默错值。</p>
 	 */
-	private static ParamSource[] planBridge(LambdaAligner.SyntheticInfo oi, LambdaAligner.SyntheticInfo ni, ClassNode newCn) {
+	static ParamSource[] planBridge(LambdaAligner.SyntheticInfo oi, LambdaAligner.SyntheticInfo ni, ClassNode newCn) {
 		if (!bridgeGatesHold(oi, ni)) return null;
 		int[] legacy = legacyMapping(oi, ni);
 		if (legacy != null) {
@@ -712,29 +719,32 @@ final class LambdaCaptureBridge {
 		if (host == null || slot < 0) return null;
 		List<AbstractInsnNode> real = realInsns(host);
 		if (real == null) return null;
+		Set<LabelNode> jumpTargets = collectJumpTargets(host);
 
 		// 宿主形参：值由调用方给，方法体里没有"它从哪来"——唯一例外是构造器把它存进了
 		// 不可变字段（`this.cfg = cfg`），那样桥可以靠 `ALOAD 0; GETFIELD` 把它取回来。
 		if (hostParamEndSlot >= 0 && slot < hostParamEndSlot) {
-			return paramViaField(host, real, slot, wantDesc, bridgeHasThis, newCn);
+			return paramViaField(host, real, slot, wantDesc, bridgeHasThis, newCn, jumpTargets);
 		}
 
 		int storeAt = storeOf(real, slot);
 		if (storeAt < 1) return null;
 
 		AbstractInsnNode prev = real.get(storeAt - 1);
-		// 1) 常量：值恒定，重放恒等价（`int margin = 10` 这类）。
-		if (isConstPush(prev)) {
+		// 1) 常量：值恒定，重放恒等价（`int margin = 10` 这类）；必须与 store 处于同一基本块直线。
+		if (isConstPush(prev) && isStraightLine(real, storeAt - 1, storeAt, jumpTargets)) {
 			Object c = constValue(prev);
 			if (c == NOT_A_CONSTANT) return null;
 			return ParamSource.constant(c);
 		}
 		// 2) 静态字段：只有 final 才保证"桥读到的还是创建时那个值"。
-		if (prev instanceof FieldInsnNode f && f.getOpcode() == Opcodes.GETSTATIC) {
+		if (prev instanceof FieldInsnNode f && f.getOpcode() == Opcodes.GETSTATIC
+		    && isStraightLine(real, storeAt - 1, storeAt, jumpTargets)) {
 			return isFinalField(newCn, f) ? ParamSource.getStatic(f.owner, f.name, f.desc) : null;
 		}
 		// 3) 当前实例的字段：ALOAD 0; GETFIELD。桥必须自己持有 this，否则无从取接收者。
 		if (bridgeHasThis && storeAt >= 2
+		    && isStraightLine(real, storeAt - 2, storeAt, jumpTargets)
 		    && real.get(storeAt - 2) instanceof VarInsnNode a
 		    && a.getOpcode() == Opcodes.ALOAD && a.var == 0
 		    && prev instanceof FieldInsnNode g && g.getOpcode() == Opcodes.GETFIELD) {
@@ -745,22 +755,64 @@ final class LambdaCaptureBridge {
 		//    的结果再取一遍——前提由登记方承诺（见 RuntimeConstants）。
 		//    带参形态（Scl.scl(float) = v * Scl.scl()）是<b>纯函数</b>：实参必须是可折的常量，
 		//    桥里把折出来的实参原样压回去再调用。
-		if (prev instanceof MethodInsnNode m && RuntimeConstants.isRuntimeConstant(m)) {
+		if (prev instanceof MethodInsnNode m && RuntimeConstants.isRuntimeConstant(m)
+		    && isStraightLine(real, storeAt - 1, storeAt, jumpTargets)) {
 			Type[] argTypes = Type.getArgumentTypes(m.desc);
 			if (argTypes.length == 0) {
 				return ParamSource.runtimeCall(m.owner, m.name, m.desc, m.itf, ParamSource.EMPTY_ARGS);
 			}
-			Object[] args = foldValues(host, real, storeAt - 1, argTypes.length, 0, new HashSet<>());
+			Object[] args = foldValues(host, real, storeAt - 1, argTypes.length, 0, new HashSet<>(), jumpTargets);
 			if (args == null) return null;                        // 实参不是常量：无从重放
 			for (int i = 0; i < argTypes.length; i++) {
 				if (!ParamSource.typeOf(args[i]).equals(argTypes[i])) return null;
 			}
 			return ParamSource.runtimeCall(m.owner, m.name, m.desc, m.itf, args);
 		}
-		// 4) 纯算式：整段在编译期算成一个常量（`float scaled = pad * 2;` 这类）。
+		// 5) 纯算式：整段在编译期算成一个常量（`float scaled = pad * 2;` 这类）。
 		//    只认算术/位运算/类型转换，且叶子必须都能折成常量；任何一条不满足就整体放弃。
-		Object folded = foldSlot(host, real, slot, 0, new HashSet<>());
+		Object folded = foldSlot(host, real, slot, 0, new HashSet<>(), jumpTargets);
 		return folded == NOT_A_CONSTANT ? null : ParamSource.constant(folded);
+	}
+
+	/** 收集方法体内所有控制流合流目标（分支跳转、switch 目标、异常处理器入口）。 */
+	private static Set<LabelNode> collectJumpTargets(MethodNode host) {
+		Set<LabelNode> targets = new HashSet<>();
+		if (host == null || host.instructions == null) return targets;
+		for (AbstractInsnNode n : host.instructions) {
+			if (n instanceof JumpInsnNode j && j.label != null) {
+				targets.add(j.label);
+			} else if (n instanceof LookupSwitchInsnNode ls) {
+				if (ls.dflt != null) targets.add(ls.dflt);
+				if (ls.labels != null) targets.addAll(ls.labels);
+			} else if (n instanceof TableSwitchInsnNode ts) {
+				if (ts.dflt != null) targets.add(ts.dflt);
+				if (ts.labels != null) targets.addAll(ts.labels);
+			}
+		}
+		if (host.tryCatchBlocks != null) {
+			for (TryCatchBlockNode tcb : host.tryCatchBlocks) {
+				if (tcb.handler != null) targets.add(tcb.handler);
+			}
+		}
+		return targets;
+	}
+
+	/**
+	 * 判定 {@code real[fromIdx .. toIdx]} 是否处于同一基本块直线上（中间无控制流合流标签）。
+	 *
+	 * <p>{@code realInsns} 会剥掉所有 {@link LabelNode}，导致三元表达式
+	 * {@code cond ? 1 : 2} 的 {@code L_merge} 在 {@code real} 里消失；
+	 * 若不检查原链表中夹杂的跳转目标，就会把最后一条分支的常量当成无条件常量静默编进桥体。</p>
+	 */
+	private static boolean isStraightLine(List<AbstractInsnNode> real, int fromIdx, int toIdx,
+	                                      Set<LabelNode> jumpTargets) {
+		if (fromIdx < 0 || toIdx >= real.size() || fromIdx > toIdx) return false;
+		if (jumpTargets.isEmpty() || fromIdx == toIdx) return true;
+		AbstractInsnNode end = real.get(toIdx);
+		for (AbstractInsnNode cur = real.get(fromIdx).getNext(); cur != null && cur != end; cur = cur.getNext()) {
+			if (cur instanceof LabelNode lbl && jumpTargets.contains(lbl)) return false;
+		}
+		return true;
 	}
 
 	/**
@@ -775,7 +827,8 @@ final class LambdaCaptureBridge {
 	 * <p><b>前提是桥自己持有 {@code this}</b>：静态桥没有接收者，拿不到那个实例。此时不猜。</p>
 	 */
 	private static ParamSource paramViaField(MethodNode host, List<AbstractInsnNode> real, int slot,
-	                                         String wantDesc, boolean bridgeHasThis, ClassNode newCn) {
+	                                         String wantDesc, boolean bridgeHasThis, ClassNode newCn,
+	                                         Set<LabelNode> jumpTargets) {
 		if (!"<init>".equals(host.name) || !bridgeHasThis) return null;
 		String paramDesc = paramDescAt(host, slot);
 		if (paramDesc == null || !paramDesc.equals(wantDesc)) return null;
@@ -787,11 +840,22 @@ final class LambdaCaptureBridge {
 			if (!(b instanceof VarInsnNode vb) || vb.var != slot || !isLoadOpcode(vb.getOpcode())) continue;
 			if (!(c instanceof FieldInsnNode fc) || fc.getOpcode() != Opcodes.PUTFIELD) continue;
 			if (!fc.desc.equals(paramDesc)) continue;
+			if (!isStraightLine(real, i, i + 2, jumpTargets)) continue;
 			// 同一个参数存进了多个字段：哪个才是"那个值"不再唯一，不猜。
 			if (only != null && !(only.name.equals(fc.name) && only.desc.equals(fc.desc))) return null;
 			only = fc;
 		}
 		if (only == null || !isFinalField(newCn, only)) return null;
+		// 校验该 final 字段在构造器里没有其它 PUTFIELD 写入（例如 `if (flag) this.x = a; else this.x = 999;`），
+		// 否则字段值不一定总等于参数 a。
+		int fieldWrites = 0;
+		for (AbstractInsnNode insn : real) {
+			if (insn instanceof FieldInsnNode fi && fi.getOpcode() == Opcodes.PUTFIELD
+			    && fi.owner.equals(only.owner) && fi.name.equals(only.name) && fi.desc.equals(only.desc)) {
+				fieldWrites++;
+			}
+		}
+		if (fieldWrites != 1) return null;
 		return ParamSource.getField(only.owner, only.name, only.desc);
 	}
 
@@ -805,11 +869,12 @@ final class LambdaCaptureBridge {
 		return null;
 	}
 
-	/** 该槽在方法体里唯一一处 {@code xSTORE} 的下标；不是唯一一处则 {@code -1}。 */
+	/** 该槽在方法体里唯一一处 {@code xSTORE} 的下标（且无 {@code IINC} 写）；不是唯一一处则 {@code -1}。 */
 	private static int storeOf(List<AbstractInsnNode> real, int slot) {
 		int at = -1, n = 0;
 		for (int i = 0; i < real.size(); i++) {
 			AbstractInsnNode x = real.get(i);
+			if (x instanceof IincInsnNode inc && inc.var == slot) return -1;
 			if (x instanceof VarInsnNode v && isStoreOpcode(v.getOpcode()) && v.var == slot) {
 				n++;
 				at = i;
@@ -833,11 +898,15 @@ final class LambdaCaptureBridge {
 	 * 起一律 strictfp）都与字节码逐位相同，所以"用 Java 算一遍"是等价的，不是近似。</p>
 	 */
 	private static Object foldSlot(MethodNode host, List<AbstractInsnNode> real, int slot,
-	                               int depth, Set<Integer> seen) {
+	                               int depth, Set<Integer> seen, Set<LabelNode> jumpTargets) {
 		if (depth > FOLD_DEPTH || !seen.add(slot)) return NOT_A_CONSTANT;
-		int storeAt = storeOf(real, slot);
-		if (storeAt < 1) return NOT_A_CONSTANT;
-		return foldRange(host, real, storeAt, depth, seen);
+		try {
+			int storeAt = storeOf(real, slot);
+			if (storeAt < 1) return NOT_A_CONSTANT;
+			return foldRange(host, real, storeAt, depth, seen, jumpTargets);
+		} finally {
+			seen.remove(slot);
+		}
 	}
 
 	/**
@@ -849,7 +918,7 @@ final class LambdaCaptureBridge {
 	 * @return 按<b>压栈顺序</b>（栈底 → 栈顶）排列的常量数组；折不出来返回 {@code null}
 	 */
 	private static Object[] foldValues(MethodNode host, List<AbstractInsnNode> real, int end,
-	                                   int count, int depth, Set<Integer> seen) {
+	                                   int count, int depth, Set<Integer> seen, Set<LabelNode> jumpTargets) {
 		int need = count, start = end - 1;
 		while (need > 0) {
 			if (start < 0) return null;
@@ -859,9 +928,10 @@ final class LambdaCaptureBridge {
 			start--;
 		}
 		start++;
+		if (!isStraightLine(real, start, end, jumpTargets)) return null;
 		ArrayDeque<Object> st = new ArrayDeque<>();
 		for (int i = start; i < end; i++) {
-			if (!evalOne(host, real, real.get(i), st, depth, seen)) return null;
+			if (!evalOne(host, real, real.get(i), st, depth, seen, jumpTargets)) return null;
 		}
 		if (st.size() != count) return null;
 		Object[] out = new Object[count];
@@ -872,13 +942,14 @@ final class LambdaCaptureBridge {
 
 	/** 单值版本：{@code storeAt} 之前那段表达式折成一个常量。 */
 	private static Object foldRange(MethodNode host, List<AbstractInsnNode> real, int storeAt,
-	                                int depth, Set<Integer> seen) {
-		Object[] v = foldValues(host, real, storeAt, 1, depth, seen);
+	                                int depth, Set<Integer> seen, Set<LabelNode> jumpTargets) {
+		Object[] v = foldValues(host, real, storeAt, 1, depth, seen, jumpTargets);
 		return v == null ? NOT_A_CONSTANT : v[0];
 	}
 
 	private static boolean evalOne(MethodNode host, List<AbstractInsnNode> real, AbstractInsnNode n,
-	                               ArrayDeque<Object> st, int depth, Set<Integer> seen) {
+	                               ArrayDeque<Object> st, int depth, Set<Integer> seen,
+	                               Set<LabelNode> jumpTargets) {
 		int op = n.getOpcode();
 		if (isConstPush(n)) {
 			Object c = constValue(n);
@@ -888,7 +959,7 @@ final class LambdaCaptureBridge {
 		}
 		if (n instanceof VarInsnNode v && isLoadOpcode(op)) {
 			if (op == Opcodes.ALOAD) return false;               // 引用型局部变量：不在折叠范围
-			Object c = foldSlot(host, real, v.var, depth + 1, seen);
+			Object c = foldSlot(host, real, v.var, depth + 1, seen, jumpTargets);
 			if (c == NOT_A_CONSTANT) return false;
 			st.push(c);
 			return true;
@@ -1526,7 +1597,7 @@ final class LambdaCaptureBridge {
 			AbstractInsnNode insn = real.get(i);
 			int op = insn.getOpcode();
 			if (insn instanceof VarInsnNode v && op >= Opcodes.ILOAD && op <= Opcodes.ALOAD) {
-				if (op == Opcodes.ALOAD && v.var == 0 && i + 1 < real.size()
+				if (!isStatic && op == Opcodes.ALOAD && v.var == 0 && i + 1 < real.size()
 				    && real.get(i + 1) instanceof FieldInsnNode gf && gf.getOpcode() == Opcodes.GETFIELD) {
 					loaded.add(ParamSource.getField(gf.owner, gf.name, gf.desc));
 					i++;

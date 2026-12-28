@@ -78,12 +78,12 @@ flowchart TD
 | [`09-hotswapinit-design.md`](initfix/09-hotswapinit-design.md) | `@RemoldInit` 显式逃生口（T4）：`remoldInit_<field>()` 值来源约定、成环拦截与字段级隔离 |
 | [`10-initializer-change-detection.md`](initfix/10-initializer-change-detection.md) | L0：已有字段初始化表达式变化检测，只告警、不写存量实例 |
 | [`11-barrier-and-enumeration-locality.md`](initfix/11-barrier-and-enumeration-locality.md) | 实例补丁回填的访存局部性实测：计数排序枚举与桶窗口选型（2M/4M 实例） |
-| [`11-source-bytecode-cache.md`](initfix/11-source-bytecode-cache.md) | `sourceBytecodeCache` 生命周期：按类提交、失败可回滚的“最近一次实际生效基线” |
 | [`12-L1-existing-initializer-replay.md`](initfix/12-L1-existing-initializer-replay.md) | L1：匿名类双括号写继承字段的旧初值条件 CAS 重放（父类白名单，默认关闭） |
 | [`13-kotlin-apply-replay.md`](initfix/13-kotlin-apply-replay.md) | A 档：Kotlin `object` / 顶层 `val` 的 `apply {}` 静态持有者初值重放（默认关闭） |
 | [`14-value-type-new-replay.md`](initfix/14-value-type-new-replay.md) | 值类型 `new T(常量)` 初值重放：存量持有实例替换与运行期改动保护 |
 | [`15-custom-migration-design.md`](initfix/15-custom-migration-design.md) | Custom Migration（显式业务迁移）规格：`@RemoldMigration` / `@RemoldMigrationPrepare`、世代标记与熔断 |
 | [`16-follow-references-probe-results.md`](initfix/16-follow-references-probe-results.md) | JVMTI `FollowReferences` 与 Stage A + `Unsafe` 的同进程实测读数（`ADR-MIG-1` 证据） |
+| [`17-source-bytecode-cache.md`](initfix/17-source-bytecode-cache.md) | `sourceBytecodeCache` 生命周期：按类提交、失败可回滚的“最近一次实际生效基线” |
 
 ### 2.3 物理偏移稳定性与反射缓存驱逐 (Offset & Reflection Cache)
 解决父类插入新字段导致子孙类字段物理偏移漂移、`Unsafe` 错位踩踏破坏内存，以及 Jackson/Gson/Arc 反射元数据缓存滞后问题：

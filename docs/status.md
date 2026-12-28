@@ -542,7 +542,7 @@
 - **当前处置**：**已修**（PR #56）。`sourceBytecodeCache` 改为按轮次 staged → commit：`SourceBytecodeStaging` 维护 `volatile` 不可变已提交快照，读方（`CommittedView`）只读已提交版本；提交在锁内构造新快照再整体替换、暂存先清空；回滚丢弃暂存不留半写条目；事务边界由 `BatchHotswapExecutor` 的轮次开启/收束掌握。证据：`SourceBytecodeCacheStageTest` 四条并发用例（真实线程 + `CountDownLatch`，断言落在字节内容）、既有 `SourceBytecodeCacheTest` 四路径、变异 2 击杀。
 - **候选关闭方向**：按设计稿引入 `SourceRound` staged/commit，读取方只读已提交版本；或把 `processChanges` 与读取方统一到同一锁。
 - **残余面**：① 原子性证据是间接的——击杀挂在"不可变快照拒绝就地写"，没有并发读线程观察到"旧批或新批、绝不撕裂"；② 多线程同时提交（两个 redefine 事务并发）未测；③ 非事务调用方（首次加载 / 外部重定义 / VCS 回退）仍立即写已提交视图。
-- **关联设计规范**：`docs/initfix/11-source-bytecode-cache.md` §9。
+- **关联设计规范**：`docs/initfix/17-source-bytecode-cache.md` §9。
 - **关联架构决策**：无。
 
 ### 风险 19：实体探针在 Forge + Mixin 织入后的目标类上抛 `ClassFormatError`（v0.2.4 已修复）

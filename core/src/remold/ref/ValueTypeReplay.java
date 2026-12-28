@@ -30,12 +30,14 @@ import org.objectweb.asm.tree.IincInsnNode;
 import org.objectweb.asm.tree.IntInsnNode;
 import org.objectweb.asm.tree.InvokeDynamicInsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
+import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.LookupSwitchInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.MultiANewArrayInsnNode;
 import org.objectweb.asm.tree.TableSwitchInsnNode;
+import org.objectweb.asm.tree.TryCatchBlockNode;
 import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 import org.objectweb.asm.tree.analysis.Analyzer;
@@ -515,9 +517,11 @@ public final class ValueTypeReplay {
 			return new Expr(methodKey(method), "unresolved", ExprKind.OTHER, null, null, null, List.of());
 		}
 		List<AbstractInsnNode> expression = slice(nodes, start, putIndex);
+		Set<LabelNode> jumpTargets = collectJumpTargets(method, nodes);
 		// javac records / compact constructors first assign the new expression to the component
 		// parameter and then copy it into the field (`new Vec(...); astore_1; aload_0; aload_1; putfield`).
-		// Follow that one-hop parameter provenance so the A0 slice still sees the whole NEW chain.
+		// Follow that one-hop parameter provenance only across straight-line basic-block transfers so
+		// conditional assignments (`if (cond) tmp = new Vec(...)`) are never treated as unconditional.
 		for (int depth = 0; depth < 4; depth++) {
 			if (expression.size() != 1 || !(expression.get(0) instanceof VarInsnNode load) || load.var == 0) break;
 			int valueSize = loadValueSize(load.getOpcode());
@@ -531,14 +535,7 @@ public final class ValueTypeReplay {
 				}
 			}
 			if (storeIndex < 0) break;
-			boolean clobbered = false;
-			for (int i = storeIndex + 1; i < start; i++) {
-				if (isStoreTo(nodes.get(i), slot)) {
-					clobbered = true;
-					break;
-				}
-			}
-			if (clobbered) break;
+			if (!isStraightLineSlotTransfer(nodes, jumpTargets, storeIndex, start, slot)) break;
 			int valueStart = expressionStart(nodes, storeIndex, valueSize);
 			if (valueStart < 0) break;
 			start = valueStart;
@@ -604,6 +601,42 @@ public final class ValueTypeReplay {
 		boolean store = opcode == Opcodes.ISTORE || opcode == Opcodes.LSTORE || opcode == Opcodes.FSTORE
 		                || opcode == Opcodes.DSTORE || opcode == Opcodes.ASTORE;
 		return store && variable.var == slot;
+	}
+
+	private static Set<LabelNode> collectJumpTargets(MethodNode method, List<AbstractInsnNode> nodes) {
+		Set<LabelNode> targets = new HashSet<>();
+		for (AbstractInsnNode insn : nodes) {
+			if (insn instanceof JumpInsnNode jump && jump.label != null) {
+				targets.add(jump.label);
+			} else if (insn instanceof TableSwitchInsnNode ts) {
+				if (ts.dflt != null) targets.add(ts.dflt);
+				if (ts.labels != null) targets.addAll(ts.labels);
+			} else if (insn instanceof LookupSwitchInsnNode ls) {
+				if (ls.dflt != null) targets.add(ls.dflt);
+				if (ls.labels != null) targets.addAll(ls.labels);
+			}
+		}
+		if (method.tryCatchBlocks != null) {
+			for (TryCatchBlockNode tcb : method.tryCatchBlocks) {
+				if (tcb.handler != null) targets.add(tcb.handler);
+			}
+		}
+		return targets;
+	}
+
+	private static boolean isStraightLineSlotTransfer(List<AbstractInsnNode> nodes, Set<LabelNode> jumpTargets,
+	                                                  int storeIndex, int loadIndex, int slot) {
+		for (int i = storeIndex + 1; i < loadIndex; i++) {
+			AbstractInsnNode mid = nodes.get(i);
+			if (mid instanceof LabelNode label && jumpTargets.contains(label)) return false;
+			if (mid instanceof JumpInsnNode || mid instanceof TableSwitchInsnNode
+				|| mid instanceof LookupSwitchInsnNode) return false;
+			int op = mid.getOpcode();
+			if (op == Opcodes.ATHROW || (op >= Opcodes.IRETURN && op <= Opcodes.RETURN)) return false;
+			if (isStoreTo(mid, slot)) return false;
+			if (mid instanceof IincInsnNode inc && inc.var == slot) return false;
+		}
+		return true;
 	}
 
 	/**
@@ -829,7 +862,15 @@ public final class ValueTypeReplay {
 		if (constant instanceof String value) return "str:" + value;
 		if (constant instanceof Type type) return "type:" + type.getDescriptor();
 		if (constant instanceof Handle handle) return "handle:" + handleText(handle);
-		if (constant instanceof ConstantDynamic dynamic) return "cdy:" + dynamic.getName() + dynamic.getDescriptor();
+		if (constant instanceof ConstantDynamic dynamic) {
+			StringBuilder sb = new StringBuilder("cdy:")
+				.append(dynamic.getName()).append(':').append(dynamic.getDescriptor())
+				.append(":bsm=").append(handleText(dynamic.getBootstrapMethod()));
+			for (int i = 0; i < dynamic.getBootstrapMethodArgumentCount(); i++) {
+				sb.append("|a=").append(constantText(dynamic.getBootstrapMethodArgument(i)));
+			}
+			return sb.toString();
+		}
 		return String.valueOf(constant);
 	}
 
@@ -1339,7 +1380,8 @@ public final class ValueTypeReplay {
 		}
 		if (call.getOpcode() == Opcodes.INVOKEVIRTUAL) {
 			if (!"hashCode".equals(call.name) || !"()I".equals(call.desc)) return false;
-			return "java/lang/String".equals(call.owner) || OBJECT.equals(call.owner);
+			return "java/lang/String".equals(call.owner) || OBJECT.equals(call.owner)
+			       || BOX_OWNERS.contains(call.owner);
 		}
 		return false;
 	}
@@ -1496,11 +1538,13 @@ public final class ValueTypeReplay {
 	}
 
 	private static boolean isThis(SourceValue value) {
-		if (value == null) return false;
+		if (value == null || value.insns.isEmpty()) return false;
 		for (AbstractInsnNode source : value.insns) {
-			if (source instanceof VarInsnNode var && var.getOpcode() == Opcodes.ALOAD && var.var == 0) return true;
+			if (!(source instanceof VarInsnNode var && var.getOpcode() == Opcodes.ALOAD && var.var == 0)) {
+				return false;
+			}
 		}
-		return false;
+		return true;
 	}
 
 	private static int argumentSlots(String methodDesc) {
@@ -1733,6 +1777,7 @@ public final class ValueTypeReplay {
 	private static int ldcSize(AbstractInsnNode insn) {
 		Object constant = ((LdcInsnNode) insn).cst;
 		if (constant instanceof Long || constant instanceof Double) return 2;
+		if (constant instanceof ConstantDynamic dynamic) return dynamic.getSize();
 		return 1;
 	}
 

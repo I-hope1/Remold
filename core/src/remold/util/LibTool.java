@@ -7,6 +7,7 @@ import java.nio.file.Files;
 import java.lang.ref.*;
 import java.lang.reflect.Array;
 import java.util.*;
+import java.util.concurrent.ThreadLocalRandom;
 
 /** 依赖jvmti的工具类 */
 public class LibTool {
@@ -155,19 +156,27 @@ public class LibTool {
 		return dirs;
 	}
 
-	private static File writeNativeLibrary(File tempDir, String libName, byte[] bytes) {
+	static File writeNativeLibrary(File tempDir, String libName, byte[] bytes) {
 		try {
 			if (!tempDir.exists() && !tempDir.mkdirs() && !tempDir.isDirectory()) {
 				return null;
 			}
 			File target = new File(tempDir, libName);
-			if (!target.exists() || target.length() != bytes.length) {
+			boolean needsWrite = !target.exists() || target.length() != bytes.length;
+			if (!needsWrite) {
+				try {
+					needsWrite = !Arrays.equals(Files.readAllBytes(target.toPath()), bytes);
+				} catch (IOException e) {
+					needsWrite = true;
+				}
+			}
+			if (needsWrite) {
 				try {
 					Files.write(target.toPath(), bytes);
 				} catch (IOException e) {
 					// Windows 上同名 DLL 可能已被其他并发进程锁定，生成独立文件名
 					target = new File(tempDir, System.currentTimeMillis() + "_"
-						+ Math.abs(new Random().nextInt()) + "_" + libName);
+						+ Integer.toUnsignedString(ThreadLocalRandom.current().nextInt()) + "_" + libName);
 					Files.write(target.toPath(), bytes);
 				}
 				target.deleteOnExit();
@@ -306,6 +315,7 @@ public class LibTool {
 	 */
 	public static int enumerationBucketCount(long count) {
 		if (!initialized) init();
+		enumerationBucketWindow();
 		if (enumPlanSupported) {
 			try {
 				return nEnumBucketCount(count);
@@ -415,14 +425,24 @@ public class LibTool {
 		Object[][] out = new Object[canonical.length][];
 		if (batchScanSupported) {
 			boolean done = true;
+			boolean accumulateTimings = timings != null && canonical.length > BATCH_TARGET_LIMIT;
+			if (accumulateTimings) {
+				Arrays.fill(timings, 0L);
+			}
 			try {
 				for (int start = 0; start < canonical.length; start += BATCH_TARGET_LIMIT) {
 					int n = Math.min(BATCH_TARGET_LIMIT, canonical.length - start);
 					Class<?>[] chunk = Arrays.copyOfRange(canonical, start, start + n);
-					Object[][] part = nGetInstancesBatch(chunk, timings);
+					long[] chunkTimings = accumulateTimings ? new long[timings.length] : timings;
+					Object[][] part = nGetInstancesBatch(chunk, chunkTimings);
 					if (part == null) {
 						done = false;
 						break;
+					}
+					if (accumulateTimings) {
+						for (int j = 0; j < timings.length; j++) {
+							timings[j] += chunkTimings[j];
+						}
 					}
 					for (int i = 0; i < n; i++) {
 						out[start + i] = part[i] != null ? part[i] : EMPTY_OBJECTS;

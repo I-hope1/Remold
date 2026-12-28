@@ -54,14 +54,7 @@ final class FileWatcherService {
 		activeWatchers.clear();
 
 		for (Path dir : activeWatchDirs) {
-			try {
-				WatcherThread watcher = new WatcherThread(dir, null);
-				watcher.setDaemon(true);
-				watcher.start();
-				activeWatchers.add(watcher);
-			} catch (IOException e) {
-				error("Failed to start watcher for: " + dir, e);
-			}
+			startWatcher(dir, null);
 		}
 
 		// 直接传入的 jar/zip：监控其父目录，但只响应该文件本身的事件
@@ -71,16 +64,16 @@ final class FileWatcherService {
 				error("Cannot determine parent directory for jar: " + jar);
 				continue;
 			}
-			try {
-				WatcherThread watcher = new WatcherThread(parentDir, jar);
-				watcher.setDaemon(true);
-				watcher.start();
-				activeWatchers.add(watcher);
-				info("[Watch] Watching jar: " + jar);
-			} catch (IOException e) {
-				error("Failed to start watcher for jar: " + jar, e);
-			}
+			startWatcher(parentDir, jar);
+			info("[Watch] Watching jar: " + jar);
 		}
+	}
+
+	private static void startWatcher(Path root, Path specificJar) {
+		WatcherThread watcher = new WatcherThread(root, specificJar);
+		watcher.setDaemon(true);
+		watcher.start();
+		activeWatchers.add(watcher);
 	}
 
 	//region Build-trigger marker watcher
@@ -252,118 +245,145 @@ final class FileWatcherService {
 	}
 	//endregion
 
-	/** 文件监控线程，这个类的设计本身就是可复用的 */
-	private static class WatcherThread extends Thread {		private final Path         root;
-		private final Path         specificJar; // 非 null 时只响应该文件的事件（直接传入的 jar 模式）
-		private final WatchService watchService;
+	/** 文件监控线程：根目录可能在构建的 clean/rebuild 期间消失。 */
+	private static class WatcherThread extends Thread {
+		private static final long ROOT_RETRY_MS = 250L;
 
-		WatcherThread(Path root, Path specificJar) throws IOException {
+		private final Path root;
+		private final Path specificJar; // 非 null 时只响应该文件的事件（直接传入的 jar 模式）
+
+		WatcherThread(Path root, Path specificJar) {
 			super("HotSwap-FileWatcher-" + root.getFileName()
 			      + (specificJar != null ? "[" + specificJar.getFileName() + "]" : ""));
 			this.root = root;
 			this.specificJar = specificJar != null ? specificJar.toAbsolutePath().normalize() : null;
-			this.watchService = FileSystems.getDefault().newWatchService();
 		}
 
 		@Override
 		public void run() {
 			if (DEBUG) log("[Watch] File watcher started for: " + root);
+			boolean recovering = false;
+			boolean warned = false;
 			try {
-				registerAll(root);
-				while (!Thread.currentThread().isInterrupted()) {
-					WatchKey key          = watchService.take();
-					Path     triggeredDir = (Path) key.watchable();
+				while (!isInterrupted()) {
+					if (!Files.isDirectory(root)) {
+						recovering = true;
+						Thread.sleep(ROOT_RETRY_MS);
+						continue;
+					}
+					// 每次根目录的注册生命周期独享 WatchService；根失效后关闭旧服务，
+					// 避免旧子目录的失效 key / 残留事件混入新目录。
+					try (WatchService watchService = FileSystems.getDefault().newWatchService()) {
+						WatchKey rootKey = registerDirectory(root, watchService);
+						if (specificJar == null) registerAll(root, watchService);
 
-					for (WatchEvent<?> event : key.pollEvents()) {
-						if (event.kind() == StandardWatchEventKinds.OVERFLOW) continue;
-
-						Path context  = (Path) event.context();
-						Path fullPath = triggeredDir.resolve(context);
-
-						if (RemoldAgent.isWatchPathIgnored(fullPath)) {
-							continue;
-						}
-
-						// specificJar 模式：只响应目标 jar 文件本身，忽略其他一切
-						if (specificJar != null) {
-							if (fullPath.toAbsolutePath().normalize().equals(specificJar)) {
-								handleJarChange(fullPath);
-							}
-							continue;
-						}
-
-						// 处理普通类与资源文件变化
-						String name = fullPath.toString();
-						if (name.endsWith(".class")) {
-							handleFileChange(fullPath);
-						} else if (isAssetFile(fullPath)) {
-							handleAssetChange(fullPath);
-						}
-
-						// 处理 jar / zip 包变化（仅监控 root 一级，子目录不处理）
-						if ((name.endsWith(".jar") || name.endsWith(".zip")) && triggeredDir.equals(root)) {
-							handleJarChange(fullPath);
-						}
-
-						// 处理新目录创建
-						if (event.kind() == StandardWatchEventKinds.ENTRY_CREATE && Files.isDirectory(fullPath)) {
-							if (DEBUG) log("[WATCH] New directory detected: " + fullPath);
-
-							registerAll(fullPath);
-
-							// 立即扫描该目录下现有的 .class 与资源文件（jar/zip 仅在 root 一级处理，新子目录不扫）
-							try (Stream<Path> subFiles = Files.walk(fullPath)) {
-								subFiles.filter(Files::isRegularFile).forEach(p -> {
-									if (RemoldAgent.isWatchPathIgnored(p)) return;
-									String pName = p.toString();
-									if (pName.endsWith(".class")) {
-										if (DEBUG) log("[WATCH] Found existing file in new dir: " + p);
-										handleFileChange(p);
-									} else if (isAssetFile(p)) {
-										if (DEBUG) log("[WATCH] Found existing asset in new dir: " + p);
-										handleAssetChange(p);
-									}
-								});
-							} catch (IOException e) {
-								error("Failed to scan new directory: " + fullPath, e);
-							}
+						// 先注册再扫描，补回 clean/rebuild 中注册之前已经写好的文件。
+						// 首次监听已有目录仍维持原语义，不把全部文件当作变更。
+						if (recovering) scanExisting(root);
+						warned = false;
+						watchEvents(watchService, rootKey);
+					} catch (IOException | UncheckedIOException | SecurityException e) {
+						if (!warned) {
+							warn("[Watch] Watcher unavailable at " + root + " (" + e + "); retrying");
+							warned = true;
 						}
 					}
-					if (!key.reset()) {
-						if (DEBUG) log("WatchKey no longer valid: " + triggeredDir);
-					}
+					recovering = true;
+					if (!isInterrupted()) Thread.sleep(ROOT_RETRY_MS);
 				}
-			} catch (IOException e) {
-				error("File watcher encountered an error in " + getName(), e);
 			} catch (InterruptedException e) {
 				Thread.currentThread().interrupt();
-			} catch (UncheckedIOException e) {
-				error("File watcher encountered an unchecked IO error", e);
 			} finally {
 				if (DEBUG) log("[Watch] File watcher stopped for: " + root);
-				try {
-					watchService.close();
-				} catch (IOException e) {
-					error("Error closing watch service for " + root, e);
+			}
+		}
+
+		private void watchEvents(WatchService watchService, WatchKey rootKey) throws InterruptedException {
+			while (!isInterrupted() && rootKey.isValid()) {
+				WatchKey key = watchService.take();
+				Path triggeredDir = (Path) key.watchable();
+
+				for (WatchEvent<?> event : key.pollEvents()) {
+					if (event.kind() == StandardWatchEventKinds.OVERFLOW) continue;
+
+					Path context = (Path) event.context();
+					Path fullPath = triggeredDir.resolve(context);
+
+					if (RemoldAgent.isWatchPathIgnored(fullPath)) continue;
+
+					// specificJar 模式：只响应目标 jar 文件本身，忽略其他一切
+					if (specificJar != null) {
+						if (fullPath.toAbsolutePath().normalize().equals(specificJar)) {
+							handleJarChange(fullPath);
+						}
+						continue;
+					}
+
+					queueFile(fullPath);
+
+					if (event.kind() == StandardWatchEventKinds.ENTRY_CREATE && Files.isDirectory(fullPath)) {
+						if (DEBUG) log("[WATCH] New directory detected: " + fullPath);
+						try {
+							registerAll(fullPath, watchService);
+							scanExisting(fullPath);
+						} catch (IOException | UncheckedIOException e) {
+							error("Failed to scan new directory: " + fullPath, e);
+						}
+					}
+				}
+				if (!key.reset()) {
+					if (DEBUG) log("WatchKey no longer valid: " + triggeredDir);
+					if (key == rootKey) return;
 				}
 			}
 		}
 
-		private void registerAll(Path startDir) throws IOException {
+		private static WatchKey registerDirectory(Path dir, WatchService watchService) throws IOException {
+			return dir.register(watchService, StandardWatchEventKinds.ENTRY_CREATE,
+			                    StandardWatchEventKinds.ENTRY_MODIFY);
+		}
+
+		private void registerAll(Path startDir, WatchService watchService) throws IOException {
 			if (!Files.exists(startDir)) {
 				if (DEBUG) log("Skipping registration for non-existent directory: " + startDir);
 				return;
 			}
 			try (Stream<Path> stream = Files.walk(startDir)) {
-				stream.filter(Files::isDirectory).forEach(dir -> {
+				// 根目录必定已经单独注册；子目录消失不应阻断其余注册。
+				stream.filter(Files::isDirectory).filter(dir -> !dir.equals(root)).forEach(dir -> {
 					try {
-						dir.register(watchService,
-						 StandardWatchEventKinds.ENTRY_CREATE,
-						 StandardWatchEventKinds.ENTRY_MODIFY);
+						registerDirectory(dir, watchService);
 					} catch (IOException e) {
 						if (DEBUG) log("Failed to register directory: " + dir);
 					}
 				});
+			}
+		}
+
+		private void scanExisting(Path startDir) throws IOException {
+			if (specificJar != null) {
+				// 直接 jar 模式不能在恢复扫描时把同目录其它 jar 或资源混入队列。
+				if (Files.isRegularFile(specificJar) && !RemoldAgent.isWatchPathIgnored(specificJar)) {
+					handleJarChange(specificJar);
+				}
+				return;
+			}
+			try (Stream<Path> files = Files.walk(startDir)) {
+				files.filter(Files::isRegularFile).forEach(p -> {
+					if (!RemoldAgent.isWatchPathIgnored(p)) queueFile(p);
+				});
+			}
+		}
+
+		private void queueFile(Path path) {
+			String name = path.toString();
+			if (name.endsWith(".class")) {
+				handleFileChange(path);
+			} else if (isAssetFile(path)) {
+				handleAssetChange(path);
+			} else if ((name.endsWith(".jar") || name.endsWith(".zip")) && root.equals(path.getParent())) {
+				// jar/zip 仅监控 root 一级，与常规事件路径一致。
+				handleJarChange(path);
 			}
 		}
 	}

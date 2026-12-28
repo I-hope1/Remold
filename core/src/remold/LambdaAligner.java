@@ -2743,12 +2743,18 @@ public class LambdaAligner {
 		for (SyntheticInfo oi : group) {
 			if (oi.matched || oi.ghost) continue;
 			if (!oi.renameable) continue;
+			if (putAnchorConflict(ctx, ni, oi)) continue;
 			if (ctx.isOldNameClaimed(oi)) continue;
 			if (!oi.name.equals(ni.name)) continue;
 			if (!sameSemantics(ni, oi)) continue;
 			if (!isSignatureCompatible(owner, oi, ni)) continue;
 			if (!sameNestingLevel(ni, oi)) continue;
 			if (!calleesPairTo(ni, oi)) continue;
+			if (distinctRegularHosts(ctx, ni, oi)) {
+				dbg(() -> "CROSS-METHOD veto " + ni.name + " (" + ni.hostKey + ") <-> "
+				          + oi.name + " (" + oi.hostKey + ")");
+				continue;
+			}
 			return oi;
 		}
 		return null;
@@ -2769,11 +2775,17 @@ public class LambdaAligner {
 			for (SyntheticInfo oi : group) {
 				if (oi.matched || oi.ghost) continue;
 				if (!oi.renameable) continue;                       // 与 ni 上的限制对称
+				if (putAnchorConflict(ctx, ni, oi)) continue;       // 唯一命名字段 PUT 锚点冲突不得配对
 				if (ctx.isOldNameClaimed(oi)) continue;   // 旧名只能被占一次
 				if (!sameSemantics(ni, oi)) continue;
 				if (!isSignatureCompatible(owner, oi, ni)) continue;
 				if (!sameNestingLevel(ni, oi)) continue;
 				if (!calleesPairTo(ni, oi)) continue;
+				if (distinctRegularHosts(ctx, ni, oi)) {
+					dbg(() -> "CROSS-METHOD veto " + ni.name + " (" + ni.hostKey + ") <-> "
+					          + oi.name + " (" + oi.hostKey + ")");
+					continue;
+				}
 				if (oi.name.equals(ni.name)) return oi;
 			}
 		}
@@ -2781,11 +2793,17 @@ public class LambdaAligner {
 		for (SyntheticInfo oi : group) {
 			if (oi.matched || oi.ghost) continue;
 			if (!oi.renameable) continue;                       // 与 ni 上的限制对称
+			if (putAnchorConflict(ctx, ni, oi)) continue;       // 唯一命名字段 PUT 锚点冲突不得配对
 			if (ctx.isOldNameClaimed(oi)) continue;   // 旧名只能被占一次
 			if (!sameSemantics(ni, oi)) continue;
 			if (!isSignatureCompatible(owner, oi, ni)) continue;
 			if (!sameNestingLevel(ni, oi)) continue;
 			if (!calleesPairTo(ni, oi)) continue;
+			if (distinctRegularHosts(ctx, ni, oi)) {
+				dbg(() -> "CROSS-METHOD veto " + ni.name + " (" + ni.hostKey + ") <-> "
+				          + oi.name + " (" + oi.hostKey + ")");
+				continue;
+			}
 			if (isBetterCandidate(oi, best)) {
 				best = oi;
 			}
@@ -2856,6 +2874,11 @@ public class LambdaAligner {
 	 * 该形态仍然会被配对，属于信息论边界；能区分的形态（换名、宿主形态翻转、消费端可区分）已全部拦下。</p>
 	 */
 	private static boolean fallbackPairingAllowed(MatchContext ctx, SyntheticInfo ni, SyntheticInfo oi) {
+		if (putAnchorConflict(ctx, ni, oi)) {
+			dbg(() -> "PUT-ANCHOR-CONFLICT " + ni.name + " <-> " + oi.name
+			          + " (" + ni.consumer + " vs " + oi.consumer + ")");
+			return false;
+		}
 		if (sameSemantics(ni, oi)) return true;
 		if (ni.bodyHash != 0L && ni.bodyHash == oi.bodyHash) return true;
 
@@ -2866,12 +2889,8 @@ public class LambdaAligner {
 			warnBodyMismatch(ctx, oi, ni);
 			return false;
 		}
-		if (putAnchorConflict(ctx, ni, oi)) {
-			dbg(() -> "PUT-ANCHOR-CONFLICT " + ni.name + " <-> " + oi.name
-			          + " (" + ni.consumer + " vs " + oi.consumer + ")");
-			return false;
-		}
-		boolean sameName = ni.name.equals(oi.name);
+		// 自造避障名在方法体不同时不构成 javac 槽位同名证据（sameSemantics 已在顶部放行）。
+		boolean sameName = ni.name.equals(oi.name) && !ctx.inventedOldNames.contains(oi.name);
 		if (disjointSameClassHelpers(ctx, ni, oi)
 		    && (!sameName || helperMovedToNewMethodRef(ctx, oi))) {
 			dbg(() -> "DISJOINT-HELPER veto " + ni.name + " <-> " + oi.name
@@ -4027,6 +4046,7 @@ public class LambdaAligner {
 		boolean progressed = false;
 		for (SyntheticInfo ni : newGroup) {
 			if (!skeletonEligibleNew(ni)) continue;
+			if (hasUnmatchedChild(ctx, ni)) continue;
 			if (newCount.getOrDefault(ni.skeletonHash, 0) != 1) continue;   // 新侧必须唯一
 			if (oldCount.getOrDefault(ni.skeletonHash, 0) != 1) continue;   // 旧侧必须唯一
 

@@ -78,3 +78,4 @@ prepare -> tx.preRegister() -> inst.redefineClasses() -> tx.commit()
 | `remold.agent.anon_layout_gate`  | -                        | `reject` | 匿名类捕获字段布局门模式：`reject`（有存活实例拒绝）/ `warn` / `off`     |
 | `remold.agent.layout_gate`       | -                        | `reject` | 重定义层显式字段布局门模式：`reject`（删/改类型拒绝）/ `warn` / `off`    |
 | `remold.agent.local_class_guard` | -                        | `reject` | 同名局部类编号漂移止血门模式：`reject`（同名 >= 2 拒绝）/ `warn` / `off` |
+| `remold.agent.offset_strict`     | `remold.offsetStrict`    | `false`  | 物理偏移漂移与访问器安全门严格模式：存在无法 clean-load 验证的子孙类或未解析盲区时 fail-closed 阻断该类重定义 |

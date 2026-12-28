@@ -230,8 +230,8 @@ public final class IdeaRunConfigGenerator {
                 i += wanted.width() - 1;
                 continue;
             }
-            String portableArg = makePortable(arg, rootDir);
-            if (tokens.stream().noneMatch(token -> makePortable(unquote(token), rootDir).equals(portableArg))) {
+            String portableArg = makePortableArgument(arg, rootDir);
+            if (tokens.stream().noneMatch(token -> makePortableArgument(unquote(token), rootDir).equals(portableArg))) {
                 tokens.add(quotePortable(arg, rootDir));
             }
         }
@@ -314,7 +314,7 @@ public final class IdeaRunConfigGenerator {
      * {@code $PROJECT_DIR$} reappears once the IDE expands the macro.
      */
     private static String quotePortable(String arg, File rootDir) {
-        String portable = makePortable(arg, rootDir);
+        String portable = makePortableArgument(arg, rootDir);
         boolean hasSpace = arg.chars().anyMatch(Character::isWhitespace);
         return hasSpace && quoteArg(portable).equals(portable) ? "\"" + portable + "\"" : quoteArg(portable);
     }
@@ -367,6 +367,26 @@ public final class IdeaRunConfigGenerator {
                 .replace("\"", "&quot;")
                 .replace("<", "&lt;")
                 .replace(">", "&gt;");
+    }
+
+    /** JVM/program arguments may contain literal backslashes, not just file paths. */
+    private static String makePortableArgument(String arg, File rootDir) {
+        boolean windows = File.separatorChar == '\\';
+        String root = rootDir.getAbsolutePath();
+        String comparableArg = windows ? arg.replace('\\', '/') : arg;
+        String comparableRoot = windows ? root.replace('\\', '/') : root;
+        StringBuilder result = new StringBuilder(arg.length());
+        int start = 0;
+        for (int i = 0; i <= comparableArg.length() - comparableRoot.length();) {
+            if (comparableArg.regionMatches(windows, i, comparableRoot, 0, comparableRoot.length())) {
+                result.append(arg, start, i).append("$PROJECT_DIR$");
+                i += comparableRoot.length();
+                start = i;
+            } else {
+                i++;
+            }
+        }
+        return result.append(arg, start, arg.length()).toString();
     }
 
     public static String makePortable(String p, File rootDir) {

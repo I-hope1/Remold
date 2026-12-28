@@ -37,8 +37,9 @@ import java.lang.annotation.*;
  * <h2>方法规则</h2>
  * <ul>
  *   <li>必须无参；返回值被忽略。</li>
- *   <li>可以是 {@code private}（管线会 {@code setAccessible(true)}）。只扫<b>本类声明的</b>方法
- *       （{@code getDeclaredMethods}）：继承来的 {@code @OnReload} 不会因子类被重定义而触发。</li>
+ *   <li>可以是 {@code private}（管线会 {@code setAccessible(true)}）。沿本类及父类查找带注解的方法，
+ *       同签名保留最近的带注解声明；仅子类重定义成功时也可能触发父类声明的回调。
+ *       同轮静态回调按实际声明类的加载器身份去重，而不是仅按类名去重。</li>
  *   <li>同一个类上可以有多个 {@code @OnReload} 方法，全部都会被调用；总调用次数 =
  *       实例数 × 注解方法数。声明顺序不保证（{@code getDeclaredMethods} 未规定顺序）。</li>
  *   <li>异常被捕获并记录，不会中断热更流程，也不影响同批其它类 / 其它实例的回调。</li>

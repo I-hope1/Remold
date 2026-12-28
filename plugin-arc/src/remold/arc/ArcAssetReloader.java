@@ -14,8 +14,9 @@ import java.util.Set;
  * 识别贴图、字体、多语言、音效等不同类型资源，并统一调度至 Arc GL 主线程（{@link Core#app}）
  * 执行安全的原位热更新。</p>
  *
- * <p>无法安全原位处理的资源（着色器、content JSON/HJSON、图集、音乐、普通数据文件）
- * 不静默忽略，而是明确记录“需要重启”，避免用户误以为修改已生效。</p>
+ * <p>无法安全原位处理的资源（content JSON/HJSON、图集、普通数据文件）不静默忽略，
+ * 而是明确记录“需要重启”，避免用户误以为修改已生效；音乐与着色器分别由
+ * {@code MusicReloader}/{@code ShaderReloader} 原位重载。</p>
  */
 public final class ArcAssetReloader {
 	private ArcAssetReloader() {}

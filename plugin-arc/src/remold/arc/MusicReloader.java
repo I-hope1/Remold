@@ -16,7 +16,6 @@ import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.Locale;
 
 /**
  * Arc / Mindustry 流式音乐原位动态重载器。
@@ -76,7 +75,13 @@ public final class MusicReloader {
 		}
 
 		if (reloaded == 0) {
-			Log.warn("[Remold-Arc] No loaded music matched @; a restart is required", target);
+			if (failed == 0) {
+				Log.warn("[Remold-Arc] No loaded music matched @; a restart is required", target);
+			} else {
+				// 命中实例但全部重载失败时，不能报成“没有匹配”，否则真实失败被这句提示掩盖。
+				Log.warn("[Remold-Arc] @ matched music track(s) failed to reload for @; a restart is required",
+					failed, target);
+			}
 			return false;
 		}
 		if (failed > 0) {
@@ -94,13 +99,12 @@ public final class MusicReloader {
 	public static String musicName(Path musicPath) {
 		if (musicPath == null) return null;
 		String path = musicPath.toAbsolutePath().normalize().toString().replace('\\', '/');
-		String lower = path.toLowerCase(Locale.ROOT);
 		String marker = "/music/";
-		int index = lower.lastIndexOf(marker);
+		int index = lastIndexOfIgnoreCase(path, marker);
 		String relative;
 		if (index >= 0) {
 			relative = path.substring(index + marker.length());
-		} else if (lower.startsWith("music/")) {
+		} else if (path.regionMatches(true, 0, "music/", 0, "music/".length())) {
 			relative = path.substring("music/".length());
 		} else {
 			return null;
@@ -179,5 +183,18 @@ public final class MusicReloader {
 		} catch (Throwable t) {
 			Log.debug("[Remold-Arc] Could not clear music cache for @: @", file.name(), t.toString());
 		}
+	}
+
+	/**
+	 * 大小写不敏感地从尾部查找，返回原串下标。
+	 *
+	 * <p>不能先 toLowerCase 再用副本上的下标去切原串：Unicode 小写折叠会改变长度
+	 * （例如 U+0130 折叠成两个码元），下标会整体错位，键名随之算错。</p>
+	 */
+	private static int lastIndexOfIgnoreCase(String text, String marker) {
+		for (int i = text.length() - marker.length(); i >= 0; i--) {
+			if (text.regionMatches(true, i, marker, 0, marker.length())) return i;
+		}
+		return -1;
 	}
 }

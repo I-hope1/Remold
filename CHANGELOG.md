@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（Idea 运行配置 `$PROJECT_DIR$` 折叠下标错位）**：`IdeaRunConfigGenerator.makePortable` 先用
+  `toLowerCase()` 得到副本，再拿副本上的 `indexOf` 下标去切原串；Unicode 小写折叠会改变长度
+  （U+0130 折叠成两个码元），下标错位后生成的运行配置会带上根路径残尾，而且 `toLowerCase()` 还依赖
+  默认 Locale。现改为与 `makePortableArgument` 一致的、长度不变的 `regionMatches` 匹配。
+
+- **Fixed（Arc 音效/音乐键名与重载提示）**：`SoundReloader.soundName` / `MusicReloader.musicName` 同样用
+  折叠副本下标切原串，路径目录名含 U+0130 时键名被截错（`shoot` → `hoot`）；汇总日志里命中实例但全部重载
+  失败时会落到 `No loaded sound/music matched`，`failed > 0` 的失败汇总永远打不出来。另外
+  `BundleReloader` 重载多语言不再泄漏 `fi.reader("UTF-8")` 的文件句柄，`ArcAssetReloader` 类注释不再把
+  着色器与音乐列为“无法原位处理”。
+
 - **Fixed（残留 JAR 隔离误伤依赖模组）**：监听目录里没有模组元数据时，`ModJarInspector` 会取 agent
   classpath 上第一个 `fabric.mod.json` / `mods.toml`，它可能来自依赖 JAR，进而把该依赖在 `run/mods`
   的 JAR 改名为 `.remold-disabled`，并漏掉当前工程真正的残留制品。classpath 兜底现在只读散装目录

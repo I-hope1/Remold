@@ -209,4 +209,31 @@ public class LibToolTest {
 		assertTrue(Arrays.asList(LibTool.getReferrers(small)).contains(holder));
 		assertFalse(held.isEmpty());
 	}
+
+	static final class EphemeralDummy {}
+
+	@Test
+	void getInstancesHandlesZeroAndEphemeralInstancesCleanly() {
+		if (!LibTool.initialized()) {
+			LibTool.init();
+		}
+		EphemeralDummy[] initial = LibTool.getInstances(EphemeralDummy.class);
+		assertNotNull(initial);
+		assertEquals(0, initial.length);
+
+		for (int round = 0; round < 5; round++) {
+			EphemeralDummy[] batch = new EphemeralDummy[64];
+			for (int i = 0; i < batch.length; i++) {
+				batch[i] = new EphemeralDummy();
+			}
+			batch = null;
+			System.gc();
+			EphemeralDummy[] scanned = LibTool.getInstances(EphemeralDummy.class);
+			assertNotNull(scanned, "returned array must remain a valid JNI reference even when collected == 0");
+			assertEquals(EphemeralDummy[].class, scanned.getClass());
+			for (EphemeralDummy item : scanned) {
+				assertNotNull(item);
+			}
+		}
+	}
 }

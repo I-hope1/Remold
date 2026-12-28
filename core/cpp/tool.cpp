@@ -718,7 +718,7 @@ static jvmtiError batchScanInternal(jvmtiEnv* jvmti, JNIEnv* env, jclass* target
 
     // ---- 3) 只按「真正命中的组」取回对象句柄 ----
     const jint slot_count = static_cast<jint>(ctx.active_masks.size());
-    jlong query_tags[kMaxBatchTargets];
+    jlong query_tags[kMaxBatchSlots];
     for (jint s = 0; s < slot_count; ++s) query_tags[s] = object_tag_base + s;
 
     jint collected = 0;
@@ -848,6 +848,10 @@ getInstancesInternal(jvmtiEnv* jvmti, JNIEnv* env, jclass klass, InstanceQueryTi
     }
 
     if (collected == 0) {
+        if (has_local_frame) {
+            env->PopLocalFrame(nullptr);
+            has_local_frame = false;
+        }
         jobjectArray empty = env->NewObjectArray(0, klass, nullptr);
         if (!empty) { if (env->ExceptionCheck()) env->ExceptionClear(); return std::unexpected(JVMTI_ERROR_OUT_OF_MEMORY); }
         if (timings) timings->alloc_ns = monotonicNowNs() - t_after_collect;
@@ -1119,6 +1123,7 @@ static std::expected<jobjectArray, jvmtiError> getReferrersInternal(jvmtiEnv* jv
             has_local_frame = false;
         }
         if (!direct) {
+            jvmti->SetTag(target_object, 0);
             clearTagFromHeap(jvmti, referrer_tag);
         }
     };

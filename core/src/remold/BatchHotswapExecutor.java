@@ -911,7 +911,7 @@ final class BatchHotswapExecutor {
 						annDefNanos += System.nanoTime() - annDefT0;
 						if (annotationDefaultAbortClass != null) {
 							annotationDefaultAbort = annotationDefaultAbortClass;
-							continue;
+							break;
 						}
 						if (ClassDiffUtil.mustRejectHierarchyChange(diff, isEnhancedHotswapEnabled())) {
 							error("REJECTED: Class hierarchy change detected for " + className + " ("

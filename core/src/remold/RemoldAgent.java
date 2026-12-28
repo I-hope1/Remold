@@ -266,7 +266,7 @@ public class RemoldAgent {
 	private static String strProp(String key, String def) {
 		String v = System.getProperty(key);
 		if (v == null) return def;
-		v = v.trim().toLowerCase();
+		v = v.trim().toLowerCase(Locale.ROOT);
 		if (v.equals(LayoutGate.MODE_REJECT) || v.equals(LayoutGate.MODE_WARN) || v.equals(LayoutGate.MODE_OFF)) {
 			return v;
 		}
@@ -293,7 +293,7 @@ public class RemoldAgent {
 	public static volatile String BUILD_MODE = System.getProperty("remold.build_mode", "auto");
 
 	public static void setBuildMode(String mode) {
-		BUILD_MODE = mode != null ? mode.toLowerCase() : "auto";
+		BUILD_MODE = mode != null ? mode.toLowerCase(Locale.ROOT) : "auto";
 	}
 
 	public static String getBuildMode() {
@@ -1034,6 +1034,9 @@ public class RemoldAgent {
 	public static void unregisterPlugin(HotswapPlugin plugin) {
 		if (plugin != null) {
 			plugins.remove(plugin);
+			synchronized (initializedPlugins) {
+				initializedPlugins.remove(plugin);
+			}
 		}
 	}
 
@@ -1726,9 +1729,9 @@ public class RemoldAgent {
 			v = System.getProperty("remold.file_shake_ms");
 		}
 		if (v == null) {
-			String envKey = primary.replace('.', '_').toUpperCase();
+			String envKey = primary.replace('.', '_').toUpperCase(Locale.ROOT);
 			v = System.getenv(envKey);
-			if (v == null && alias != null) v = System.getenv(alias.replace('.', '_').toUpperCase());
+			if (v == null && alias != null) v = System.getenv(alias.replace('.', '_').toUpperCase(Locale.ROOT));
 			if (v == null) v = System.getenv(primary);
 			if (v == null && alias != null) v = System.getenv(alias);
 		}
@@ -1747,10 +1750,10 @@ public class RemoldAgent {
 			v = System.getProperty(alias);
 		}
 		if (v == null) {
-			String envKey = primary.replace('.', '_').toUpperCase();
+			String envKey = primary.replace('.', '_').toUpperCase(Locale.ROOT);
 			v = System.getenv(envKey);
 			if (v == null && alias != null) {
-				v = System.getenv(alias.replace('.', '_').toUpperCase());
+				v = System.getenv(alias.replace('.', '_').toUpperCase(Locale.ROOT));
 			}
 		}
 		if (v == null || v.trim().isEmpty()) {
@@ -1779,7 +1782,9 @@ public class RemoldAgent {
 	public static void retransformLoaded() {
 		HOTSWAP_LOCK.lock();
 		try {
-			retransformLoaded(inst.getAllLoadedClasses());
+			Instrumentation currentInst = inst;
+			if (currentInst == null) return;
+			retransformLoaded(currentInst.getAllLoadedClasses());
 		} finally {
 			HOTSWAP_LOCK.unlock();
 		}
@@ -1794,12 +1799,15 @@ public class RemoldAgent {
 	 * 它与 {@code processChanges} 串行（都在同一把锁下），不会嵌套成同一批次。</p>
 	 */
 	static void retransformLoaded(Class<?>[] classes) {
+		Instrumentation currentInst = inst;
+		if (currentInst == null || classes == null || classes.length == 0) return;
 		BatchWatchdog.enter(BATCH_STALL_MS, "retransform-loaded(" + classes.length + " loaded class(es))");
 		try {
 			info("Force retransform all loaded classes...");
 			List<Class<?>> candidates = new ArrayList<>();
 			for (Class<?> loadedClass : classes) {
-				if (!inst.isModifiableClass(loadedClass)) continue;
+				if (loadedClass == null) continue;
+				if (!currentInst.isModifiableClass(loadedClass)) continue;
 				if (isBlacklisted(loadedClass.getName())) continue;
 				if (bytecodeCache.containsKey(loadedClass.getName())) continue;
 
@@ -1810,7 +1818,7 @@ public class RemoldAgent {
 			try {
 				enterBaselineCapture();
 				try {
-					inst.retransformClasses(candidates.toArray(new Class[0]));
+					currentInst.retransformClasses(candidates.toArray(new Class[0]));
 				} finally {
 					exitInternalRedefine();
 				}
@@ -1857,11 +1865,18 @@ public class RemoldAgent {
 	private static final Map<String, String>  CACHE_LOADER_NAME = new ConcurrentHashMap<>();
 	private static final Set<String>         DUPLICATE_LOAD_LOGGED = ConcurrentHashMap.newKeySet();
 
+	/** 保护首次基线缓存与来源加载器 rank/name 仲裁更新的叶子锁（不嵌套 HOTSWAP_LOCK 或外部回调）。 */
+	private static final Object BASELINE_LOCK = new Object();
+
 	/** 重定义成功后，把缓存字节的来源加载器也登记下来，供后续同名副本仲裁使用。 */
 	public static void recordCacheLoader(String dotClassName, ClassLoader loader) {
 		if (dotClassName == null) return;
-		CACHE_LOADER_RANK.put(dotClassName, ClassCopySelector.loaderRank(loader));
-		CACHE_LOADER_NAME.put(dotClassName, String.valueOf(loader));
+		int rank = ClassCopySelector.loaderRank(loader);
+		String loaderDesc = String.valueOf(loader);
+		synchronized (BASELINE_LOCK) {
+			CACHE_LOADER_RANK.put(dotClassName, rank);
+			CACHE_LOADER_NAME.put(dotClassName, loaderDesc);
+		}
 	}
 
 	/**
@@ -1883,35 +1898,46 @@ public class RemoldAgent {
 			return false;
 		}
 		int newRank = ClassCopySelector.loaderRank(loader);
-		Integer oldRank = CACHE_LOADER_RANK.get(dotClassName);
-		String oldLoader = CACHE_LOADER_NAME.get(dotClassName);
-		boolean exists = bytecodeCache.containsKey(dotClassName);
-		if (exists && oldLoader != null && !oldLoader.equals(String.valueOf(loader))) {
-			String key = dotClassName + "|" + loader;
+		String loaderDesc = String.valueOf(loader);
+		boolean accept;
+		String dupOldLoader = null;
+		Integer dupOldRank = null;
+		synchronized (BASELINE_LOCK) {
+			Integer oldRank = CACHE_LOADER_RANK.get(dotClassName);
+			String oldLoader = CACHE_LOADER_NAME.get(dotClassName);
+			boolean exists = bytecodeCache.containsKey(dotClassName);
+			if (exists && oldLoader != null && !oldLoader.equals(loaderDesc)) {
+				dupOldLoader = oldLoader;
+				dupOldRank = oldRank;
+			}
+			if (!exists) {
+				accept = true;
+			} else if (authoritative) {
+				accept = true;
+			} else if (oldRank != null && newRank < oldRank) {
+				accept = false;
+			} else if (oldRank != null && newRank == oldRank) {
+				accept = false;   // 同 rank 保持先到者，等价于旧的 putIfAbsent
+			} else {
+				accept = true;
+			}
+			if (accept) {
+				bytecodeCache.put(dotClassName, runtimeBytes);
+				if (sourceBytes != null) {
+					sourceBytecodeCache.put(dotClassName, sourceBytes);
+				}
+				CACHE_LOADER_RANK.put(dotClassName, Math.max(newRank, authoritative ? 2 : newRank));
+				CACHE_LOADER_NAME.put(dotClassName, loaderDesc);
+			}
+		}
+		if (dupOldLoader != null) {
+			String key = dotClassName + "|" + loaderDesc;
 			if (DUPLICATE_LOAD_LOGGED.add(key)) {
-				warn("[DUP-LOAD] " + dotClassName + " was defined again by " + loader
-				     + " (existing cache from " + oldLoader + ", rank " + oldRank + " -> " + newRank + ")."
+				warn("[DUP-LOAD] " + dotClassName + " was defined again by " + loaderDesc
+				     + " (existing cache from " + dupOldLoader + ", rank " + dupOldRank + " -> " + newRank + ")."
 				     + " A bare AppClassLoader copy has no Mixin weaving / access transforms and must never"
 				     + " become the redefine baseline. Definition stack:\n" + stackTrace(40));
 			}
-		}
-		boolean accept;
-		if (!exists) {
-			accept = true;
-		} else if (authoritative) {
-			accept = true;
-		} else if (oldRank != null && newRank < oldRank) {
-			accept = false;
-		} else if (oldRank != null && newRank == oldRank) {
-			accept = false;   // 同 rank 保持先到者，等价于旧的 putIfAbsent
-		} else {
-			accept = true;
-		}
-		if (accept) {
-			bytecodeCache.put(dotClassName, runtimeBytes);
-			sourceBytecodeCache.put(dotClassName, sourceBytes);
-			CACHE_LOADER_RANK.put(dotClassName, Math.max(newRank, authoritative ? 2 : newRank));
-			CACHE_LOADER_NAME.put(dotClassName, String.valueOf(loader));
 		}
 		return accept;
 	}
@@ -2098,8 +2124,9 @@ public class RemoldAgent {
 			info("[SKIP-INJECT] " + className + " is registered as a non-loadable template; defineClass skipped");
 			return false;
 		}
+		ClassLoader loader = null;
 		try {
-			ClassLoader loader = loaderHint != null ? loaderHint : findTargetClassLoader(className, path);
+			loader = loaderHint != null ? loaderHint : findTargetClassLoader(className, path);
 			if (loader == null) {
 				error("Could not find a suitable ClassLoader for new class: " + className);
 				return false;
@@ -2117,7 +2144,12 @@ public class RemoldAgent {
 			// 同名类已经存在：只有当前已加载字节与本次字节完全一致时，才能算"已经注入成功"。
 			// 不一致时必须返回 false —— 调用方据此跳过 bytecodeCache.put 与指纹落账，
 			// 否则运行基线会被一份从未生效的字节覆盖，后续对齐/InitFix 全部基于假基线。
-			Class<?> loaded = loadedClassesMap.get(className);
+			Class<?> loaded = loader != null
+				? loadedClassIndex().get(AlignmentMetaStore.INSTANCE.loaderScopeId(loader), className)
+				: null;
+			if (loaded == null) {
+				loaded = loadedClassesMap.get(className);
+			}
 			byte[] live = null;
 			if (loaded != null) {
 				try {
@@ -3431,8 +3463,9 @@ public class RemoldAgent {
 	 * 注解默认值变化的<b>整轮共退</b>记账（批量路径专用，抽成可单测入口）。
 	 *
 	 * <p>语义：本批一个类都不重定义（连坐）。动作：回滚本类对齐事务并移出事务表 →
-	 * 清空本批待重定义集合与旧字节映射 → 清空重试候选（重试改不了已加载类的旧默认值）→
-	 * 在 {@link RoundSkips} 里留下点名判决。调用方随后也需要跳过本类（{@code continue}）。</p>
+	 * 丢弃已暂存类的 CustomMigration/InitFix 挂起状态 → 清空本批待重定义集合与旧字节映射 →
+	 * 清空重试候选（重试改不了已加载类的旧默认值）→ 在 {@link RoundSkips} 里留下点名判决。
+	 * 调用方随后应终止本轮循环（{@code break}）。</p>
 	 *
 	 * @return 本次被作废的重定义条目数（{@code 0} = 本轮本来就没有待重定义类）
 	 */
@@ -3451,7 +3484,16 @@ public class RemoldAgent {
 			}
 			transactions.clear();
 		}
-		if (definitions != null) definitions.clear();
+		if (definitions != null) {
+			for (ClassDefinition def : definitions) {
+				Class<?> cls = def == null ? null : def.getDefinitionClass();
+				if (cls != null) {
+					CustomMigrationCoordinator.discardPending(cls);
+					InitFix.afterRedefineFailed(cls);
+				}
+			}
+			definitions.clear();
+		}
 		if (oldEffectiveBytes != null) oldEffectiveBytes.clear();
 		if (retryCandidates != null) retryCandidates.clear();
 		if (skips != null && className != null) {

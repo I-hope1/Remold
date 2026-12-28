@@ -244,16 +244,34 @@ final class TwoPhaseCoordinator {
 			}
 		}
 		if (!initialising.isEmpty()) {
-			for (String name : initialising) {
+			Set<String> expandedInitialising = new LinkedHashSet<>(initialising);
+			for (AlignmentTransaction tx : transactions) {
+				if (groupContainsAny(tx, initialising)) {
+					tx.rollback(true);
+					if (tx.hostName != null) expandedInitialising.add(tx.hostName);
+					expandedInitialising.addAll(tx.targetClasses);
+				}
+			}
+			for (String name : expandedInitialising) {
+				boolean direct = initialising.contains(name);
 				skips.add(name, RoundSkips.verdict("INITIALISING-AT-STAGE-A",
-					"<clinit> in flight; stage C withheld", "restart required"));
-				// 阶段 A 已经提交，补丁/对齐字节不能继续留着：afterRedefineFailed 负责弹补丁并记账。
-				Class<?> c = loadedClassesMap.get(name);
-				if (c != null) InitFix.afterRedefineFailed(c);
+					direct ? "<clinit> in flight; stage C withheld"
+					       : "group member has <clinit> in flight; stage C withheld",
+					"restart required"));
+				// 阶段 A 已经提交，补丁/对齐字节不能继续留着：afterRedefineFailed 负责弹补丁并记账，
+				// CustomMigrationCoordinator.discardPending 负责清理阶段 A 已登记的自定义迁移计划与声明。
+				if (stageAOk.contains(name)) {
+					Class<?> c = loadedClassesMap.get(name);
+					if (c == null) c = findDefinitionClass(stageADefinitions, name);
+					if (c != null) {
+						InitFix.afterRedefineFailed(c);
+						CustomMigrationCoordinator.discardPending(c);
+					}
+				}
 			}
 			// 这些类已经提交了阶段 A，重试基线不再等同于磁盘旧版本：不做自动回队，提示重启。
-			stageAAbandoned.addAll(initialising);
-			stageAOk.removeAll(initialising);
+			stageAAbandoned.addAll(expandedInitialising);
+			stageAOk.removeAll(expandedInitialising);
 		}
 
 		// ---- 阶段 B：真实 InitFix 驱动补丁（必须在阶段 C 之前全部完成） ----
@@ -290,18 +308,39 @@ final class TwoPhaseCoordinator {
 			// patch (mixed two-phase / single-phase batches).
 		}
 		if (!customMigrationAborted.isEmpty()) {
-			for (String abortedName : customMigrationAborted) {
+			Set<String> expandedAborted = new LinkedHashSet<>(customMigrationAborted);
+			for (AlignmentTransaction tx : transactions) {
+				if (groupContainsAny(tx, customMigrationAborted)) {
+					tx.rollback(true);
+					if (tx.hostName != null) expandedAborted.add(tx.hostName);
+					expandedAborted.addAll(tx.targetClasses);
+				}
+			}
+			for (String abortedName : expandedAborted) {
+				boolean direct = customMigrationAborted.contains(abortedName);
 				// Restore logical pre-Stage-A baseline so Round 2 recovery diffs V1 -> V2 cleanly
 				// instead of diffing Stage A (old U new) -> V2 (matches DynamicRedefineExecutor).
-				byte[] logicalOld = oldEffectiveBytes.get(abortedName);
-				if (logicalOld != null) {
-					recordRuntimeBytecode(abortedName, logicalOld);
+				if (direct || stageAOk.contains(abortedName)) {
+					byte[] logicalOld = oldEffectiveBytes.get(abortedName);
+					if (logicalOld != null) {
+						recordRuntimeBytecode(abortedName, logicalOld);
+					}
+					if (!direct) {
+						Class<?> c = loadedClassesMap.get(abortedName);
+						if (c == null) c = findDefinitionClass(stageADefinitions, abortedName);
+						if (c != null) {
+							InitFix.afterRedefineFailed(c);
+							CustomMigrationCoordinator.discardPending(c);
+						}
+					}
 				}
 				skips.add(abortedName, RoundSkips.verdict("CUSTOM-MIGRATION-ABORTED",
-					"Custom Migration Stage B aborted; Stage C withheld", "retry or fix migration"));
+					direct ? "Custom Migration Stage B aborted; Stage C withheld"
+					       : "group member aborted in Custom Migration Stage B; Stage C withheld",
+					"retry or fix migration"));
 			}
-			stageAAbandoned.addAll(customMigrationAborted);
-			stageAOk.removeAll(customMigrationAborted);
+			stageAAbandoned.addAll(expandedAborted);
+			stageAOk.removeAll(expandedAborted);
 		}
 		long patchMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - patchStart);
 		BATCH_STAGE_B_MILLIS.addAndGet(patchMs);
@@ -316,7 +355,7 @@ final class TwoPhaseCoordinator {
 		}
 		List<AlignmentTransaction> activeTransactions = new ArrayList<>(transactions.size());
 		for (AlignmentTransaction tx : transactions) {
-			if (stageAOk.contains(tx.hostName)) activeTransactions.add(tx);
+			if (!groupContainsAny(tx, stageAAbandoned)) activeTransactions.add(tx);
 		}
 		long redefBeforeC = PERF_LOG ? BATCH_REDEFINE_MILLIS.get() : 0L;
 		// Test seam (default null): when armed, every stage C redefine call of this round fails on purpose.
@@ -612,6 +651,12 @@ final class TwoPhaseCoordinator {
 		Set<String> rolledBackClasses = new HashSet<>();
 		LAST_REDEFINE_VM_LEVEL_FAILURE = false;
 
+		// 过滤前先冻结"本轮提交重定义的类"：单类降级模式校验事务组一致性时，
+		// 未提交的已加载宿主或匿名类保持旧字节是预期状态，不能按半生效误判为 ROLLED-BACK；
+		// 而被 VM_POISONED 过滤掉的类仍留在 requested 中，确保真正残缺的事务组仍会回滚。
+		Set<String> requested = new HashSet<>(definitions.size());
+		for (ClassDefinition def : definitions) requested.add(def.getDefinitionClass().getName());
+
 		// 第四层：JVM 级失败后的不可恢复熔断——本会话内不再尝试重定义这些类。
 		List<ClassDefinition> filtered = new ArrayList<>(definitions.size());
 		for (ClassDefinition def : definitions) {
@@ -740,12 +785,12 @@ final class TwoPhaseCoordinator {
 				successfulClasses.add(className);
 				if (DEBUG) log("[OK] " + className);
 			}
-			// 校验事务组的一致性
+			// 校验事务组的一致性（与 stageAConsistent 同口径：只校验本轮实际提交的类）
 			for (AlignmentTransaction tx : transactions) {
-				boolean hostOk     = successfulClasses.contains(tx.hostName);
+				boolean hostOk     = !requested.contains(tx.hostName) || successfulClasses.contains(tx.hostName);
 				boolean allAnonsOk = true;
 				for (String target : tx.targetClasses) {
-					if (loadedClassesMap.containsKey(target) && !successfulClasses.contains(target)) {
+					if (requested.contains(target) && !successfulClasses.contains(target)) {
 						allAnonsOk = false;
 					}
 				}
@@ -777,6 +822,24 @@ final class TwoPhaseCoordinator {
 		}
 		skips.report();
 		return new RedefineOutcome(successfulClasses, rolledBackClasses);
+	}
+
+	private static boolean groupContainsAny(AlignmentTransaction tx, Set<String> names) {
+		if (tx == null || names == null || names.isEmpty()) return false;
+		if (tx.hostName != null && names.contains(tx.hostName)) return true;
+		for (String target : tx.targetClasses) {
+			if (names.contains(target)) return true;
+		}
+		return false;
+	}
+
+	private static Class<?> findDefinitionClass(List<ClassDefinition> definitions, String name) {
+		if (definitions == null || name == null) return null;
+		for (ClassDefinition def : definitions) {
+			Class<?> clazz = def.getDefinitionClass();
+			if (clazz != null && name.equals(clazz.getName())) return clazz;
+		}
+		return null;
 	}
 
 	/** 摘要行最外层出口：成功行走 info，零生效行走 warn，无事可报时静默。 */

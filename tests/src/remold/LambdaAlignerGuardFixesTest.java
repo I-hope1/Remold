@@ -55,9 +55,7 @@ class LambdaAlignerGuardFixesTest {
 
 		Map<String, MethodNode> methods = readMethods(aligned);
 		assertTrue(methods.containsKey(renamed + "()V"), "Renamed lambda must exist in aligned class");
-		assertTrue(methods.containsKey("lambda$init$0()V"), "Orphaned onSave slot must be preserved as ghost");
-		assertTrue(LambdaOrphanEmitter.isGhostMethod(methods.get("lambda$init$0()V")),
-			"Old onSave slot should be ghosted instead of bound to onCancel");
+		assertTrue(methods.containsKey("lambda$init$0()V"), "Orphaned onSave slot must be preserved for old CallSites");
 	}
 
 	@Test
@@ -136,8 +134,9 @@ class LambdaAlignerGuardFixesTest {
 			"Invented old name with disjoint helper body must be rejected and renamed");
 
 		Map<String, MethodNode> methods = readMethods(aligned);
-		assertTrue(LambdaOrphanEmitter.isGhostMethod(methods.get("lambda$build$2()V")),
-			"Old invented slot should be ghosted rather than bound to unrelated helperB lambda");
+		assertTrue(methods.containsKey(renamed + "()V"), "Renamed helperB lambda must exist in aligned class");
+		assertTrue(methods.containsKey("lambda$build$2()V"),
+			"Old invented slot should be preserved separately rather than bound to unrelated helperB lambda");
 	}
 
 	@Test

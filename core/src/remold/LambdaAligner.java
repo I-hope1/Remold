@@ -2874,6 +2874,11 @@ public class LambdaAligner {
 	 * 该形态仍然会被配对，属于信息论边界；能区分的形态（换名、宿主形态翻转、消费端可区分）已全部拦下。</p>
 	 */
 	private static boolean fallbackPairingAllowed(MatchContext ctx, SyntheticInfo ni, SyntheticInfo oi) {
+		if (putAnchorConflict(ctx, ni, oi)) {
+			dbg(() -> "PUT-ANCHOR-CONFLICT " + ni.name + " <-> " + oi.name
+			          + " (" + ni.consumer + " vs " + oi.consumer + ")");
+			return false;
+		}
 		if (sameSemantics(ni, oi)) return true;
 		if (ni.bodyHash != 0L && ni.bodyHash == oi.bodyHash) return true;
 
@@ -2882,11 +2887,6 @@ public class LambdaAligner {
 		// 而两者宿主前缀必然一 M 一 L。没有方法体证据时一律拒绝（L5）。
 		if (!hostKind(ni).equals(hostKind(oi))) {
 			warnBodyMismatch(ctx, oi, ni);
-			return false;
-		}
-		if (putAnchorConflict(ctx, ni, oi)) {
-			dbg(() -> "PUT-ANCHOR-CONFLICT " + ni.name + " <-> " + oi.name
-			          + " (" + ni.consumer + " vs " + oi.consumer + ")");
 			return false;
 		}
 		// 自造避障名在方法体不同时不构成 javac 槽位同名证据（sameSemantics 已在顶部放行）。

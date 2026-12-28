@@ -375,7 +375,7 @@ final class InitFixPatchEmitter {
 				out.add(new FrameNode(Opcodes.F_FULL, targetLocals.length, targetLocals, 0, new Object[0]));
 			}
 			out.add(new VarInsnNode(Opcodes.ALOAD, localActive));
-			out.add(new IntInsnNode(Opcodes.BIPUSH, j));
+			out.add(pushInt(j));
 			out.add(new InsnNode(Opcodes.BALOAD));
 			out.add(new JumpInsnNode(Opcodes.IFEQ, fieldNext[j]));
 			if (!allSelfOnly && spec.selfOnly()) {
@@ -410,7 +410,7 @@ final class InitFixPatchEmitter {
 			out.add(new InsnNode(Opcodes.AASTORE));
 			out.add(new VarInsnNode(Opcodes.ALOAD, localErrSlotOut));
 			out.add(new InsnNode(Opcodes.ICONST_0));
-			out.add(new IntInsnNode(Opcodes.BIPUSH, j));
+			out.add(pushInt(j));
 			out.add(new InsnNode(Opcodes.IASTORE));
 			out.add(new JumpInsnNode(Opcodes.GOTO, catchFlushReturn));
 		}
@@ -421,6 +421,13 @@ final class InitFixPatchEmitter {
 		out.add(new VarInsnNode(Opcodes.ILOAD, localIndex));
 		out.add(new InsnNode(Opcodes.IRETURN));
 		return m;
+	}
+
+	private static AbstractInsnNode pushInt(int value) {
+		if (value >= -1 && value <= 5) return new InsnNode(Opcodes.ICONST_0 + value);
+		if (value >= Byte.MIN_VALUE && value <= Byte.MAX_VALUE) return new IntInsnNode(Opcodes.BIPUSH, value);
+		if (value >= Short.MIN_VALUE && value <= Short.MAX_VALUE) return new IntInsnNode(Opcodes.SIPUSH, value);
+		return new LdcInsnNode(value);
 	}
 
 	private static void emitBatchSliceBody(

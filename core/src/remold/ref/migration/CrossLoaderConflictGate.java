@@ -126,7 +126,7 @@ public final class CrossLoaderConflictGate {
 
 		for (Class<?> aff : affectedClosure) {
 			List<Class<?>> peers = byName.get(aff.getName());
-			if (peers == null || peers.size() <= 1) continue;
+			if (peers == null || peers.isEmpty()) continue;
 			ClassLoader affLoader = aff.getClassLoader();
 			for (Class<?> peer : peers) {
 				if (peer == aff) continue;

@@ -393,13 +393,21 @@ public final class IdeaRunConfigGenerator {
         if (p == null) return "";
         String rootPath = rootDir.getAbsolutePath().replace('\\', '/');
         String norm = p.replace('\\', '/');
-        String rootLower = rootPath.toLowerCase();
-        while (true) {
-            String normLower = norm.toLowerCase();
-            int idx = normLower.indexOf(rootLower);
-            if (idx == -1) break;
-            norm = norm.substring(0, idx) + "$PROJECT_DIR$" + norm.substring(idx + rootPath.length());
+        if (rootPath.isEmpty()) return norm;
+        // 不能拿 toLowerCase() 副本上的下标去切原串：小写折叠会改变长度（如 U+0130 → 两个码元），
+        // 下标会错位；regionMatches 在不改变长度的前提下做大小写不敏感匹配。
+        StringBuilder result = new StringBuilder(norm.length());
+        int start = 0;
+        int scan = 0;
+        while (scan <= norm.length() - rootPath.length()) {
+            if (!norm.regionMatches(true, scan, rootPath, 0, rootPath.length())) {
+                scan++;
+                continue;
+            }
+            result.append(norm, start, scan).append("$PROJECT_DIR$");
+            scan += rootPath.length();
+            start = scan;
         }
-        return norm;
+        return result.append(norm, start, norm.length()).toString();
     }
 }

@@ -44,12 +44,14 @@ class LambdaAlignerGuardFixesTest {
 		byte[] newBytes = buildPutFieldLambdaClass(owner, "onCancel", "lambda$init$0");
 
 		byte[] aligned = LambdaAligner.align(oldBytes, newBytes);
-		LambdaAligner.AlignmentResult result = LambdaAligner.getLastResult();
+		LambdaAligner.AlignmentResult result = LambdaAligner.lastResultFor(owner);
 
 		assertNotNull(result);
-		String renamed = result.renameMap.get("lambda$init$0()V");
-		assertNotNull(renamed, "onCancel lambda must not reuse onSave's conflicting PUT anchor slot");
-		assertNotEquals("lambda$init$0", renamed);
+		String effKey = result.rawToEffKeys.get("lambda$init$0:()V");
+		assertNotNull(effKey, "onCancel lambda must be tracked in rawToEffKeys");
+		String renamed = effKey.substring(0, effKey.indexOf(':'));
+		assertNotEquals("lambda$init$0", renamed,
+			"onCancel lambda must not reuse onSave's conflicting PUT anchor slot");
 
 		Map<String, MethodNode> methods = readMethods(aligned);
 		assertTrue(methods.containsKey(renamed + "()V"), "Renamed lambda must exist in aligned class");
@@ -88,10 +90,10 @@ class LambdaAlignerGuardFixesTest {
 		newCw.visitEnd();
 
 		LambdaAligner.align(oldCw.toByteArray(), newCw.toByteArray());
-		LambdaAligner.AlignmentResult result = LambdaAligner.getLastResult();
+		LambdaAligner.AlignmentResult result = LambdaAligner.lastResultFor(owner);
 
 		assertNotNull(result);
-		assertEquals("lambda$removedHost$0", result.renameMap.get("lambda$targetHost$0()V"),
+		assertEquals("lambda$removedHost$0:()V", result.rawToEffKeys.get("lambda$targetHost$0:()V"),
 			"Vetoed distinct regular host alphaOther must not shadow legal cross-group candidate removedHost");
 	}
 
@@ -124,12 +126,14 @@ class LambdaAlignerGuardFixesTest {
 			null,
 			Set.of("lambda$build$2")
 		);
-		LambdaAligner.AlignmentResult result = LambdaAligner.getLastResult();
+		LambdaAligner.AlignmentResult result = LambdaAligner.lastResultFor(owner);
 
 		assertNotNull(result);
-		String renamed = result.renameMap.get("lambda$build$2()V");
-		assertNotNull(renamed, "Invented old name with disjoint helper body must be rejected and renamed");
-		assertNotEquals("lambda$build$2", renamed);
+		String effKey = result.rawToEffKeys.get("lambda$build$2:()V");
+		assertNotNull(effKey, "Invented old name with disjoint helper body must be tracked");
+		String renamed = effKey.substring(0, effKey.indexOf(':'));
+		assertNotEquals("lambda$build$2", renamed,
+			"Invented old name with disjoint helper body must be rejected and renamed");
 
 		Map<String, MethodNode> methods = readMethods(aligned);
 		assertTrue(LambdaOrphanEmitter.isGhostMethod(methods.get("lambda$build$2()V")),
@@ -171,17 +175,15 @@ class LambdaAlignerGuardFixesTest {
 		newCw.visitEnd();
 
 		byte[] aligned = LambdaAligner.align(oldCw.toByteArray(), newCw.toByteArray());
-		LambdaAligner.AlignmentResult result = LambdaAligner.getLastResult();
+		LambdaAligner.AlignmentResult result = LambdaAligner.lastResultFor(owner);
 
 		assertNotNull(result);
 		// Children swap cleanly by callee overlap: new $2 (leafB) -> old $3, new $3 (leafA) -> old $2.
-		assertEquals("lambda$build$3", result.renameMap.get("lambda$build$2()V"));
-		assertEquals("lambda$build$2", result.renameMap.get("lambda$build$3()V"));
+		assertEquals("lambda$build$3:()V", result.rawToEffKeys.get("lambda$build$2:()V"));
+		assertEquals("lambda$build$2:()V", result.rawToEffKeys.get("lambda$build$3:()V"));
 		// Parents must NOT stay bound to old slots whose child ownership disagrees.
-		assertNotNull(result.renameMap.get("lambda$build$0()V"));
-		assertNotEquals("lambda$build$0", result.renameMap.get("lambda$build$0()V"));
-		assertNotNull(result.renameMap.get("lambda$build$1()V"));
-		assertNotEquals("lambda$build$1", result.renameMap.get("lambda$build$1()V"));
+		assertNotEquals("lambda$build$0:()V", result.rawToEffKeys.get("lambda$build$0:()V"));
+		assertNotEquals("lambda$build$1:()V", result.rawToEffKeys.get("lambda$build$1:()V"));
 		Map<String, MethodNode> methods = readMethods(aligned);
 		assertTrue(LambdaOrphanEmitter.isGhostMethod(methods.get("lambda$build$0()V")));
 		assertTrue(LambdaOrphanEmitter.isGhostMethod(methods.get("lambda$build$1()V")));

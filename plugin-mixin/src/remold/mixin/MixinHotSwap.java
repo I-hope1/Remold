@@ -221,12 +221,14 @@ public final class MixinHotSwap {
 		MixinReloadPolicy.Plan plan = MixinReloadPolicy.prepare(transformer, dotClassName, node,
 			RemoldAgent.isEnhancedHotswapEnabled());
 		MixinRetarget.Result retarget = null;
+		boolean overlayedSelf = false;
 		if (plan.usable() && plan.targetsChanged()) {
 			// 目标迁移必须在 reload 之前完成：Reloaded 的 targets 判据与 MixinConfig 的
 			// mixinMapping 都按旧目标建好，只 reload 会被直接拒绝（Cannot change target classes）。
 			// 迁移后 reload 会重建状态并返回新目标列表；失败时用快照原样回滚。
 			MixinBytecodeOverlay.install();
 			MixinBytecodeOverlay.register(dotClassName, newMixinBytes);
+			overlayedSelf = true;
 			MixinBytecodeOverlay.evictClassInfoCache(
 				Collections.singletonList(MixinInnerClassSupport.internalName(dotClassName)));
 			retarget = MixinRetarget.apply(transformer, dotClassName, node,
@@ -244,6 +246,8 @@ public final class MixinHotSwap {
 		}
 		if (plan.usable() && plan.interfacesChanged()) {
 			if (!RemoldAgent.isEnhancedHotswapEnabled()) {
+				rollbackPreReload(transformer, dotClassName, innerNames,
+					MixinClassInfoSync.SyncToken.EMPTY, plan, retarget, overlayedSelf);
 				RemoldAgent.warn("[Mixin] " + dotClassName + " changes its implemented interface(s) ("
 					+ plan.describe() + "); interface changes need enhanced class redefinition"
 					+ " (JBR/DCEVM with -XX:+AllowEnhancedClassRedefinition). RESTART the client to apply it"
@@ -287,14 +291,9 @@ public final class MixinHotSwap {
 			}
 			targets = normalize(raw);
 		} catch (Throwable t) {
-			// reload 被拒绝时撤销 reload 前补入的成员，让旧元数据保持可用；
-			// 同时收回覆盖层里的新字节，避免一份没被接受的模板长期遮蔽旧版本。
-			MixinClassInfoSync.rollback(syncToken);
-			MixinBytecodeOverlay.clear(innerNames);
-			// 前置策略可能已经把 priority 字段 / 接口表对齐到新值；reload 失败必须原样撤回，
-			// 否则旧 state 会声称“已经是新结构”，后续每次 reload 的比较基线都错位。
-			MixinReloadPolicy.rollback(transformer, dotClassName, plan);
-			MixinRetarget.rollback(transformer, dotClassName, retarget);
+			// reload 被拒绝时撤销 reload 前补入的成员、覆盖层（含模板自身与内部类）、前置策略与目标迁移，
+			// 让旧元数据与目标索引保持一致，避免没被接受的模板长期遮蔽旧版本。
+			rollbackPreReload(transformer, dotClassName, innerNames, syncToken, plan, retarget, overlayedSelf);
 			reportReloadFailure(dotClassName, t);
 			return true;
 		}
@@ -303,6 +302,7 @@ public final class MixinHotSwap {
 			// 配置里已经显式删除的 Mixin：即使它的 .class 又因为全量编译被写了一次，
 			// 也不能走“新增 Mixin”路径把它重新登记回来。
 			if (MixinConfigDiff.isRemovedFromConfig(dotClassName)) {
+				rollbackPreReload(transformer, dotClassName, innerNames, syncToken, plan, retarget, overlayedSelf);
 				RemoldAgent.info("[Mixin] " + dotClassName + " was removed from the mixin config;"
 					+ " ignoring its class change (re-add it to the config to enable it again)");
 				return true;
@@ -316,10 +316,12 @@ public final class MixinHotSwap {
 			// 自己的新字节接进 Mixin 的字节码提供方并驱逐该类的 ClassInfo，再登记。
 			MixinBytecodeOverlay.install();
 			MixinBytecodeOverlay.register(dotClassName, newMixinBytes);
+			overlayedSelf = true;
 			MixinBytecodeOverlay.evictClassInfoCache(
 				Collections.singletonList(MixinInnerClassSupport.internalName(dotClassName)));
 			List<String> registered = NewMixinRegistrar.tryRegister(transformer, dotClassName, node);
 			if (registered.isEmpty()) {
+				rollbackPreReload(transformer, dotClassName, innerNames, syncToken, plan, retarget, overlayedSelf);
 				RemoldAgent.warn("[Mixin] " + dotClassName + " is not registered in the startup Mixin config"
 					+ " and runtime registration failed. Restart once so the config picks it up"
 					+ " (editing an existing Mixin stays hot-swappable).");
@@ -359,6 +361,28 @@ public final class MixinHotSwap {
 		}
 		WORKER.execute(MixinHotSwap::flushPendingTargets);
 		return true;
+	}
+
+	/**
+	 * 撤销 {@code handleIfMixin0} 在 {@code reload} / 新登记之前已经落地的全部前置副作用：
+	 * {@code ClassInfo} 补入成员、字节码覆盖层（内部类与模板自身）、前置策略（priority / interfaces）
+	 * 与目标迁移（retarget + 目标索引重推）。
+	 */
+	static void rollbackPreReload(IMixinTransformer transformer, String dotClassName, List<String> innerNames,
+			MixinClassInfoSync.SyncToken syncToken, MixinReloadPolicy.Plan plan,
+			MixinRetarget.Result retarget, boolean overlayedSelf) {
+		MixinClassInfoSync.rollback(syncToken);
+		MixinBytecodeOverlay.clear(innerNames);
+		if (overlayedSelf && dotClassName != null) {
+			MixinBytecodeOverlay.clear(Collections.singletonList(dotClassName));
+		}
+		if (plan != null) {
+			MixinReloadPolicy.rollback(transformer, dotClassName, plan);
+		}
+		if (retarget != null) {
+			MixinRetarget.rollback(transformer, dotClassName, retarget);
+			MixinTargetPublisher.publishNow();
+		}
 	}
 
 	/**

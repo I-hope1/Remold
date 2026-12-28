@@ -614,8 +614,9 @@ final class MixinInnerClassHotSwap {
 		}
 		// 放行候选：清掉该合成类名下任何陈旧记录（"被拒 → 改回一致 → 放行"必须在同一会话内自愈）。
 		SyntheticAbortLedger.clear(name);
+		int liveCount = syntheticLive(live);
 		RemoldAgent.info("[Mixin] synthetic inner class " + name + " live{raw="
-			+ (syntheticLive(live) < 0 ? "unavailable" : String.valueOf(syntheticLive(live)))
+			+ (liveCount < 0 ? "unavailable" : String.valueOf(liveCount))
 			+ "} fieldTableChanged=false loaded=" + loadedFields + " fresh=" + freshFields + ".");
 		// ---- 闸 2：已加载的构造器必须都还在候选里（旧调用点才可能命中）。
 		java.util.Set<String> freshCtors = new java.util.HashSet<>();

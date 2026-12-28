@@ -623,7 +623,9 @@ public final class RemovedMemberReaders {
 	private static TypeInfo typeOf(Map<String, TypeInfo> world, String internalName) {
 		TypeInfo t = world.get(internalName);
 		if (t != null) return t;
-		return "java/lang/Object".equals(internalName) ? OBJECT : null;
+		if ("java/lang/Object".equals(internalName)) return OBJECT;
+		if (internalName != null && internalName.startsWith("[")) return OBJECT;
+		return null;
 	}
 
 	/**
@@ -885,13 +887,16 @@ public final class RemovedMemberReaders {
 				if (m.participatesInVirtualDispatch()) {
 					Resolved directAfter = resolve(postWorld, ref, false);
 					if (directAfter.state() == State.FOUND && isAccessKindMismatch(postWorld, directAfter.declaring(), m)) {
-						if (readerBytes == null
-						    || hasMatchingStaleInstruction(readerBytes, ref, false, m.isStatic())) {
-							Hit hit = new Hit(m, reader, ref.owner(), ref.kind(),
-								describeAccessMismatch(postWorld, directAfter.declaring(), m));
-							incompatibleAccess.add(hit);
+						Resolved directBefore = resolve(preWorld, ref, false);
+						if (directBefore.state() == State.FOUND && directBefore.declaring().equals(m.owner())) {
+							if (readerBytes == null
+							    || hasMatchingStaleInstruction(readerBytes, ref, false, m.isStatic())) {
+								Hit hit = new Hit(m, reader, ref.owner(), ref.kind(),
+									describeAccessMismatch(postWorld, directAfter.declaring(), m));
+								incompatibleAccess.add(hit);
+							}
+							continue;
 						}
-						continue;
 					}
 					classifyDispatch(preWorld, postWorld, ref, m, reader, where,
 					                 descendantsByOwner.computeIfAbsent(m.owner(),
@@ -1143,23 +1148,72 @@ public final class RemovedMemberReaders {
 			if (mn.instructions == null) continue;
 			for (org.objectweb.asm.tree.AbstractInsnNode insn : mn.instructions) {
 				int opcode = insn.getOpcode();
-				if (isField) {
-					if (insn instanceof org.objectweb.asm.tree.FieldInsnNode fn) {
-						if (fn.name.equals(ref.name()) && fn.desc.equals(ref.desc())
-						    && (fn.owner.equals(ref.owner()) || ref.owner().endsWith(fn.owner))) {
-							boolean insnIsStatic = (opcode == Opcodes.GETSTATIC || opcode == Opcodes.PUTSTATIC);
-							if (insnIsStatic == expectStatic) return true;
+				if (isField && insn instanceof org.objectweb.asm.tree.FieldInsnNode fn) {
+					if (fn.name.equals(ref.name()) && fn.desc.equals(ref.desc())
+					    && fn.owner.equals(ref.owner())) {
+						boolean insnIsStatic = (opcode == Opcodes.GETSTATIC || opcode == Opcodes.PUTSTATIC);
+						if (insnIsStatic == expectStatic) return true;
+					}
+				} else if (!isField && insn instanceof org.objectweb.asm.tree.MethodInsnNode mnInsn) {
+					if (mnInsn.name.equals(ref.name()) && mnInsn.desc.equals(ref.desc())
+					    && mnInsn.owner.equals(ref.owner())) {
+						boolean insnIsStatic = (opcode == Opcodes.INVOKESTATIC);
+						if (insnIsStatic == expectStatic) return true;
+					}
+				} else if (insn instanceof org.objectweb.asm.tree.InvokeDynamicInsnNode indy) {
+					if (indy.bsm != null && handleMatchesStale(indy.bsm, ref, isField, expectStatic)) {
+						return true;
+					}
+					if (indy.bsmArgs != null) {
+						for (Object arg : indy.bsmArgs) {
+							if (arg instanceof Handle h && handleMatchesStale(h, ref, isField, expectStatic)) {
+								return true;
+							} else if (arg instanceof ConstantDynamic condy
+							           && condyMatchesStale(condy, ref, isField, expectStatic)) {
+								return true;
+							}
 						}
 					}
-				} else {
-					if (insn instanceof org.objectweb.asm.tree.MethodInsnNode mnInsn) {
-						if (mnInsn.name.equals(ref.name()) && mnInsn.desc.equals(ref.desc())
-						    && (mnInsn.owner.equals(ref.owner()) || ref.owner().endsWith(mnInsn.owner))) {
-							boolean insnIsStatic = (opcode == Opcodes.INVOKESTATIC);
-							if (insnIsStatic == expectStatic) return true;
-						}
+				} else if (insn instanceof org.objectweb.asm.tree.LdcInsnNode ldc) {
+					if (ldc.cst instanceof Handle h && handleMatchesStale(h, ref, isField, expectStatic)) {
+						return true;
+					} else if (ldc.cst instanceof ConstantDynamic condy
+					           && condyMatchesStale(condy, ref, isField, expectStatic)) {
+						return true;
 					}
 				}
+			}
+		}
+		return false;
+	}
+
+	private static boolean handleMatchesStale(Handle h, Ref ref, boolean isField, boolean expectStatic) {
+		if (!h.getOwner().equals(ref.owner()) || !h.getName().equals(ref.name()) || !h.getDesc().equals(ref.desc())) {
+			return false;
+		}
+		int tag = h.getTag();
+		if (isField) {
+			if (tag == Opcodes.H_GETSTATIC || tag == Opcodes.H_PUTSTATIC) return expectStatic;
+			if (tag == Opcodes.H_GETFIELD || tag == Opcodes.H_PUTFIELD) return !expectStatic;
+			return false;
+		}
+		if (tag == Opcodes.H_INVOKESTATIC) return expectStatic;
+		if (tag == Opcodes.H_INVOKEVIRTUAL || tag == Opcodes.H_INVOKESPECIAL
+		    || tag == Opcodes.H_INVOKEINTERFACE || tag == Opcodes.H_NEWINVOKESPECIAL) {
+			return !expectStatic;
+		}
+		return false;
+	}
+
+	private static boolean condyMatchesStale(ConstantDynamic condy, Ref ref, boolean isField, boolean expectStatic) {
+		int count = condy.getBootstrapMethodArgumentCount();
+		for (int i = 0; i < count; i++) {
+			Object arg = condy.getBootstrapMethodArgument(i);
+			if (arg instanceof Handle h && handleMatchesStale(h, ref, isField, expectStatic)) {
+				return true;
+			} else if (arg instanceof ConstantDynamic nested
+			           && condyMatchesStale(nested, ref, isField, expectStatic)) {
+				return true;
 			}
 		}
 		return false;

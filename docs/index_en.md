@@ -74,6 +74,16 @@ Resolves the issue where newly added fields in existing live heap objects defaul
 | [`05-jvmti-heap.md`](initfix/05-jvmti-heap.md) | JVMTI full heap instance scanning engine (`LibTool`), tag isolation, and re-entrant concurrency safety |
 | [`06-decisions.md`](initfix/06-decisions.md) | InitFix ADRs, historical defect post-mortems, and mutation testing requirements for gate exemptions |
 | [`07-p05-probe-results.md`](initfix/07-p05-probe-results.md) | P0.5 pre-flight measurements: back-to-back schema redefinitions, stage-A companion linkage, million-instance heap scan |
+| [`08-test-audit.md`](initfix/08-test-audit.md) | Test-powers audit: samples environment-dependent, "nothing happened" and log-indirect assertions for no-op tests via mutation injection (audit record) |
+| [`09-hotswapinit-design.md`](initfix/09-hotswapinit-design.md) | `@RemoldInit` explicit escape hatch (T4): `remoldInit_<field>()` value-source contract, cycle interception and per-field isolation |
+| [`10-initializer-change-detection.md`](initfix/10-initializer-change-detection.md) | L0: detect changed initializer expressions on existing fields and warn without writing live instances |
+| [`11-barrier-and-enumeration-locality.md`](initfix/11-barrier-and-enumeration-locality.md) | Memory-access locality of instance backfill: counting-sort enumeration and bucket-window selection (2M/4M instances) |
+| [`11-source-bytecode-cache.md`](initfix/11-source-bytecode-cache.md) | `sourceBytecodeCache` lifecycle: per-class commit with rollback, i.e. the last baseline that actually took effect |
+| [`12-L1-existing-initializer-replay.md`](initfix/12-L1-existing-initializer-replay.md) | L1: conditional-CAS replay of old initial values for inherited fields written by anonymous-class double-brace initializers (parent allowlist, off by default) |
+| [`13-kotlin-apply-replay.md`](initfix/13-kotlin-apply-replay.md) | A-track: initial-value replay for Kotlin `object` / top-level `val` `apply {}` static holders (off by default) |
+| [`14-value-type-new-replay.md`](initfix/14-value-type-new-replay.md) | Value-type `new T(constant)` initial-value replay: replacing live holder instances while protecting runtime edits |
+| [`15-custom-migration-design.md`](initfix/15-custom-migration-design.md) | Custom Migration specification: `@RemoldMigration` / `@RemoldMigrationPrepare`, generation markers and circuit breaker |
+| [`16-follow-references-probe-results.md`](initfix/16-follow-references-probe-results.md) | Same-process readings for JVMTI `FollowReferences` vs Stage A + `Unsafe` (`ADR-MIG-1` evidence) |
 
 ### 2.3 Physical Offset Stability & Reflection Cache Eviction (Offset & Reflection Cache)
 Resolves physical offset drift on subclass fields when inserting fields into superclasses, unsafe memory corruptions, and reflection metadata cache staleness:
@@ -81,6 +91,7 @@ Resolves physical offset drift on subclass fields when inserting fields into sup
 | Document | Subject & Core Contents |
 | :--- | :--- |
 | [`01-offset-and-reflection-cache.md`](offset/01-offset-and-reflection-cache.md) | Layout predictor (`LayoutPredictor`), drift safety gate (`SuperclassDriftGate`), and reflection cache eviction SPI |
+| [`02-inherited-field-drift-fix.md`](offset/02-inherited-field-drift-fix.md) | Fix for inherited-field offset drift detection: descendant drift scan and `SuperclassDriftGate` fallback now cover the inheritance chain |
 
 ### 2.4 Ecosystem & Build Integration Specification (Ecosystem)
 Governs paradigms across mod environments (Minecraft Fabric/NeoForge/Forge vs. Mindustry/Arc) regarding loose classes vs. JAR packaging, BeforeRunTask orchestration, and stale artifact defense:
@@ -135,6 +146,8 @@ Covers agent build-trigger marker contracts and non-topological JVM/enum runtime
 | [`03-jbr-dcevm-jit-drain-tail-latency.md`](runtime/03-jbr-dcevm-jit-drain-tail-latency.md) | Fabric + DCEVM 4s tail-latency investigation: JIT drain safepoint measurements |
 | [`04-enum-constant-append-infeasibility.md`](runtime/04-enum-constant-append-infeasibility.md) | Empirical JBR 21 study showing why enum constant set changes are rejected rather than patched at runtime |
 | [`05-jbr-dcevm-shadowed-field-slot-pollution.md`](runtime/05-jbr-dcevm-shadowed-field-slot-pollution.md) | Upstream JBR DCEVM slot pollution for same-named shadowed fields: pure-JBR control runs, cohorts and a minimal repro |
+| [`06-anon-field-shape-drill.md`](runtime/06-anon-field-shape-drill.md) | Plain anonymous-class non-synthetic field shape matrix (add / change type / shrink × `reject`·`warn`) measured on JBR 21 |
+| [`07-two-phase-jit-readiness.md`](runtime/07-two-phase-jit-readiness.md) | Tier-4 JIT readiness probe for `twoPhaseProbe`: readiness latency, jitter sources and explicit FAIL semantics |
 
 ---
 

@@ -127,7 +127,7 @@ The following JVM system properties can be overridden as needed (the Gradle plug
 | `-Dremold.agent.diff_log` | `true` | Emit verbose structural bytecode diff debug logs (set `false` to disable; Gradle DSL: `diffLog`) |
 | `-Dremold.path.libtool` | auto-resolved | Explicit absolute path to the native `libtool` library (Gradle DSL: `libtoolPath`) |
 
-The remaining safety-gate switches (`layout_gate`, `anon_align`, `anon_strict`, `local_class_guard`, `offset_strict`, …) are documented in [`AGENTS.md`](AGENTS.md) and [`docs/status.md`](docs/status.md).
+The remaining safety-gate switches (`layout_gate`, `anon_align`, `anon_strict`, `local_class_guard`, `offset_strict`, …) are documented in [`docs/topology/06-runtime-and-perf.md`](docs/topology/06-runtime-and-perf.md) §4 and [`docs/status.md`](docs/status.md).
 
 ---
 
@@ -158,9 +158,9 @@ Implementation notes:
 | Topic | Document |
 |:--|:--|
 | Mixin hot-swap subsystem (8 parts: classloader authority / admission & overlay / re-weave & member alignment / reload structure contracts / synthetic gate / walkthrough / runtime diagnostics / decision ledger) | [`docs/mixin/01..08`](docs/mixin/01-invariants-and-classloader-authority.md) |
-| Anonymous-class topology alignment (admission, cascading pipeline, confidence tiers, layout gate, lambda capture bridge, enum-append boundary, orphan body retention, JIT drain latency) | [`docs/topology/01..12`](docs/topology/01-invariants-and-remapping.md) |
-| Changeset VCS and generational field ledger (per-generation `Changeset` chain, live Raw↔Raw alignment, per-generation `FieldLedger` / `REINIT_APPLIED` and post-revert CAS reconciliation) | [`docs/vcs/01..21`](docs/vcs/05-generational-field-ledger.md) |
-| InitFix safety gates, closure and ledger, two-phase design | [`docs/initfix/01..13`](docs/initfix/01-safety-gate.md) |
+| Anonymous-class topology alignment (admission, cascading pipeline, confidence tiers, layout gate, lambda capture bridge, enum-append boundary, orphan body retention, JIT drain latency) | [`docs/topology/01..08`](docs/topology/01-invariants-and-remapping.md) |
+| Changeset VCS and generational field ledger (per-generation `Changeset` chain, live Raw↔Raw alignment, per-generation `FieldLedger` / `REINIT_APPLIED` and post-revert CAS reconciliation) | [`docs/vcs/01..07`](docs/vcs/05-generational-field-ledger.md) |
+| InitFix safety gates, closure and ledger, two-phase design | [`docs/initfix/01..16`](docs/initfix/01-safety-gate.md) |
 | Physical offsets, inherited-field drift guard, and third-party cache eviction | [`docs/offset/01..02`](docs/offset/01-offset-and-reflection-cache.md) |
 | Per-feature implementation status, acceptance evidence, known risks (single source of truth) | [`docs/status.md`](docs/status.md) |
 
@@ -244,5 +244,5 @@ Building and testing require JDK 21+ (the CI matrix is in `.github/workflows/ci.
 The project uses a per-module licensing strategy:
 - **Core engine, Panama extension, API and build plugin** (`:api`, `:core`, `:panama`, `:gradle-plugin`, `:example`, `:tests`): **[Apache License 2.0](LICENSE)**; the `:core` engine does not reference, distribute or hold any Mindustry / Arc class or field name.
 - **Mindustry / Arc framework plugin** (`:plugin-arc`): **[GPL-3.0](plugin-arc/LICENSE)** (compiled against upstream GPL-3.0 Mindustry with `compileOnly`).
-- **Mixin and MC loader plugins** (`:plugin-mixin`, `:plugin-forge`, `:plugin-fabric`): **[GPL-3.0](plugin-mixin/LICENSE)** (SpongePowered Mixin, Fabric, ModLauncher and friends are all `compileOnly` and are not bundled into the artifacts).
+- **Mixin and MC loader / client toast plugins** (`:plugin-mixin`, `:plugin-forge`, `:plugin-fabric`, `:plugin-mc-toast`): **[GPL-3.0](plugin-mixin/LICENSE)** (SpongePowered Mixin, Fabric, ModLauncher and friends are all `compileOnly` and are not bundled into the artifacts; `:plugin-mc-toast` additionally declares GPL-3.0 in both of its POMs in `plugin-mc-toast/build.gradle` but does not ship a standalone `LICENSE` file in that module directory yet).
 - **Mod project templates** (`mindustry-mod-template`, `minecraft-fabric-template`): **[MIT License](mindustry-mod-template/LICENSE)**.

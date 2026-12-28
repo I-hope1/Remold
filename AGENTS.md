@@ -94,12 +94,12 @@ HotSwap / InitFix 核心开发规范。所有规则与不变量在本文件定�
 ## 7. 按需文档
 
 修改对应子系统前先读规格与索引（完整总目录见 [`docs/index.md`](docs/index.md) / [`docs/index_en.md`](docs/index_en.md)）：
-- **InitFix**：`docs/initfix/` — `01-safety-gate.md`（分层/效应/参数回溯）、`02-closure-and-ledger.md`（闭包/成环/台账）、`03-runtime-driver.md`（补丁驱动/`@RemoldReinit`）、`04-target-design.md`（两阶段/跨类拓扑）、`05-jvmti-heap.md`（JVMTI 批扫描）、`06-decisions.md`、`07-p05-probe-results.md`、`09-hotswapinit-design.md`、`12-L1-existing-initializer-replay.md`、`13-kotlin-apply-replay.md`。
+- **InitFix**：`docs/initfix/` — `01-safety-gate.md`（分层/效应/参数回溯）、`02-closure-and-ledger.md`（闭包/成环/台账）、`03-runtime-driver.md`（补丁驱动/`@RemoldReinit`）、`04-target-design.md`（两阶段/跨类拓扑）、`05-jvmti-heap.md`（JVMTI 批扫描）、`06-decisions.md`、`07-p05-probe-results.md`、`09-hotswapinit-design.md`、`12-L1-existing-initializer-replay.md`、`13-kotlin-apply-replay.md`、`14-value-type-new-replay.md`、`15-custom-migration-design.md`、`16-follow-references-probe-results.md`（`08`/`10`/`11` 见 `docs/index.md` §2.2）。
 - **匿名类拓扑对齐**：`docs/topology/` — `01`~`08`（不变量/准入/流水线/Tier/开关/LayoutGate/决策 ADR）。
 - **Lambda 对齐**：`docs/lambda/` — `01-capture-bridge.md`、`02-orphan-body-retention.md`、`03-publication-contract.md`。
 - **字节码 VCS / 台账**：`docs/vcs/` — `01-bytecode-changeset-vcs.md`、`03-live-raw-to-raw-alignment.md`、`05-generational-field-ledger.md`（及对应实测 `02`/`04`/`06`）。
 - **Agent 调度与运行时实测**：`docs/runtime/` — `01-build-trigger-mode.md`、`03-jbr-dcevm-jit-drain-tail-latency.md`、`04-enum-constant-append-infeasibility.md`、`05-jbr-dcevm-shadowed-field-slot-pollution.md`。
-- **偏移与缓存驱逐**：`docs/offset/01-offset-and-reflection-cache.md`。
+- **偏移与缓存驱逐**：`docs/offset/` — `01-offset-and-reflection-cache.md`（偏移预测与缓存驱逐 SPI）、`02-inherited-field-drift-fix.md`（继承字段漂移检测修复）。
 - **Mixin 子系统**：`docs/mixin/01`~`08`（类加载权威/覆盖层/重织入/结构突破/合成类闸门/运行诊断/决策台账）。
 
 ## 8. 排查纪律（证据与观测）

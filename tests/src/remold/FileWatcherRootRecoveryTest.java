@@ -1,0 +1,165 @@
+package remold;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.lang.reflect.Constructor;
+import java.nio.file.FileSystems;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardWatchEventKinds;
+import java.nio.file.WatchKey;
+import java.nio.file.WatchService;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Real WatchService events, no loaded classes or game required. Assert delivery into the
+ * actual debounce queues, not just the presence/aliveness of a watcher thread.
+ */
+class FileWatcherRootRecoveryTest {
+
+	@TempDir
+	Path tmp;
+
+	private Thread watcher;
+	private int previousClassDelay;
+	private int previousAssetDelay;
+
+	@BeforeEach
+	void setUp() {
+		previousClassDelay = RemoldAgent.getFileShakeMs();
+		previousAssetDelay = RemoldAgent.getAssetShakeMs();
+		RemoldAgent.resetBuildTriggerForTest();
+		// Keep events in the real queues for the duration of a test (no extraction/notification).
+		RemoldAgent.setFileShakeMs(120_000);
+		RemoldAgent.setAssetShakeMs(120_000);
+	}
+
+	@AfterEach
+	void tearDown() throws InterruptedException {
+		try {
+			if (watcher != null) {
+				watcher.interrupt();
+				watcher.join(5_000);
+				assertFalse(watcher.isAlive(), "watcher must stop even when waiting for a missing root");
+			}
+		} finally {
+			RemoldAgent.resetBuildTriggerForTest();
+			RemoldAgent.setFileShakeMs(previousClassDelay);
+			RemoldAgent.setAssetShakeMs(previousAssetDelay);
+		}
+	}
+
+	@Test
+	void reCreatedRootDeliversBufferedAndSubsequentAssets() throws Exception {
+		Path root = Files.createDirectory(tmp.resolve("classes"));
+		Path existing = Files.writeString(root.resolve("existing.txt"), "unchanged");
+		startWatcher(root, null);
+		awaitWatcherWaiting();
+
+		// Positive control: normal startup watches changes without treating old files as edits.
+		Path initial = root.resolve("control.txt");
+		long registrationDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+		do {
+			Files.writeString(initial, Long.toString(System.nanoTime()));
+			Thread.sleep(50);
+		} while (!queued(RemoldAgent.pendingAssetChanges, initial)
+		         && System.nanoTime() - registrationDeadline < 0);
+		assertTrue(queued(RemoldAgent.pendingAssetChanges, initial), "normal event was not delivered");
+		assertFalse(queued(RemoldAgent.pendingAssetChanges, existing));
+
+		deleteRootAndObserveInvalidation(root, existing, initial);
+		Files.createDirectory(root);
+		// The compiler can finish writing before the watcher has recovered its registration.
+		Path first = Files.writeString(root.resolve("after-clean.txt"), "second");
+		awaitQueued(RemoldAgent.pendingAssetChanges, first);
+
+		// A distinct later resource checks ongoing event delivery after the recovery scan.
+		awaitWatcherWaiting();
+		Path later = Files.writeString(root.resolve("later.txt"), "third");
+		awaitQueued(RemoldAgent.pendingAssetChanges, later);
+	}
+
+	@Test
+	void missingRootAtStartupEventuallyRegistersAndSweeps() throws Exception {
+		Path root = tmp.resolve("not-built-yet");
+		startWatcher(root, null);
+		awaitWatcherWaiting();
+
+		Path nested = Files.createDirectories(root.resolve("package"));
+		Path asset = Files.writeString(nested.resolve("first.txt"), "generated before registration");
+		awaitQueued(RemoldAgent.pendingAssetChanges, asset);
+	}
+
+	@Test
+	void recreatedDirectJarParentQueuesOnlyTheConfiguredTarget() throws Exception {
+		Path parent = Files.createDirectory(tmp.resolve("libs"));
+		Path target = parent.resolve("target.jar");
+		startWatcher(parent, target);
+		awaitWatcherWaiting();
+
+		deleteRootAndObserveInvalidation(parent);
+		Files.createDirectory(parent);
+		Path other = Files.writeString(parent.resolve("other.jar"), "not configured");
+		Path resource = Files.writeString(parent.resolve("unrelated.txt"), "not configured");
+		Files.writeString(target, "candidate jar");
+		awaitQueued(RemoldAgent.pendingJars, target);
+		awaitWatcherWaiting();
+
+		assertFalse(queued(RemoldAgent.pendingJars, other), "specific jar watcher must ignore other jars");
+		assertFalse(queued(RemoldAgent.pendingAssetChanges, resource), "specific jar watcher must ignore resources");
+	}
+
+	private void startWatcher(Path root, Path jar) throws Exception {
+		// Instantiate the same production watcher as restart(), without replacing global
+		// watch sources or interrupting unrelated watcher threads from other tests.
+		Class<?> type = Class.forName(FileWatcherService.class.getName() + "$WatcherThread");
+		Constructor<?> constructor = type.getDeclaredConstructor(Path.class, Path.class);
+		constructor.setAccessible(true);
+		watcher = (Thread) constructor.newInstance(root, jar);
+		watcher.setDaemon(true);
+		watcher.start();
+	}
+
+	private void awaitWatcherWaiting() throws InterruptedException {
+		await(() -> watcher.getState() == Thread.State.WAITING
+		            || watcher.getState() == Thread.State.TIMED_WAITING,
+			"watcher did not reach its event/retry wait");
+	}
+
+	/**
+	 * Wait for the real platform provider to invalidate a separately registered root key.
+	 * This avoids relying on a fixed clean duration (particularly on polling providers).
+	 */
+	private static void deleteRootAndObserveInvalidation(Path root, Path... children) throws Exception {
+		try (WatchService observer = FileSystems.getDefault().newWatchService()) {
+			WatchKey rootKey = root.register(observer, StandardWatchEventKinds.ENTRY_CREATE,
+			                                 StandardWatchEventKinds.ENTRY_MODIFY);
+			for (Path child : children) Files.delete(child);
+			Files.delete(root);
+			await(() -> !rootKey.isValid(), "platform did not invalidate the deleted root");
+		}
+	}
+
+	private static boolean queued(Set<Path> queue, Path p) {
+		synchronized (RemoldAgent.pendingChanges) {
+			return queue.contains(p);
+		}
+	}
+
+	private static void awaitQueued(Set<Path> queue, Path p) throws InterruptedException {
+		await(() -> queued(queue, p), "event not delivered: " + p);
+	}
+
+	private static void await(BooleanSupplier condition, String message) throws InterruptedException {
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+		while (!condition.getAsBoolean() && System.nanoTime() - deadline < 0) Thread.sleep(20);
+		assertTrue(condition.getAsBoolean(), message);
+	}
+}

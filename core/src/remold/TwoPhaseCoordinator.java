@@ -5,6 +5,7 @@ import remold.ref.InitFix;
 import remold.ref.StageASkeleton;
 
 import java.lang.instrument.ClassDefinition;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -121,26 +122,18 @@ final class TwoPhaseCoordinator {
 			Class<?> clazz = def.getDefinitionClass();
 			if (InitFix.isInitializationInFlight(clazz)) inFlightBeforeA.add(clazz.getName());
 		}
-		Set<String> withheldBeforeA = new LinkedHashSet<>(inFlightBeforeA);
-		for (AlignmentTransaction tx : transactions) {
-			boolean hit = inFlightBeforeA.contains(tx.hostName);
-			if (!hit) {
-				for (String target : tx.targetClasses) {
-					if (inFlightBeforeA.contains(target)) { hit = true; break; }
-				}
-			}
-			if (hit) {
-				withheldBeforeA.add(tx.hostName);
-				withheldBeforeA.addAll(tx.targetClasses);
-			}
-		}
+		Set<String> withheldBeforeA = connectedGroupNames(transactions, inFlightBeforeA);
 		if (!withheldBeforeA.isEmpty()) {
 			for (String name : withheldBeforeA) {
-				error("[HOTSWAP-2P] " + name + " is being initialized by another thread"
+				boolean direct = inFlightBeforeA.contains(name);
+				error("[HOTSWAP-2P] " + name
+				      + (direct ? " is being initialized by another thread" : " belongs to an initializing alignment group")
 				      + " (<clinit> in flight); it is withheld before stage A and stays on its current"
 				      + " version. RESTART is required for this class.");
 				skips.add(name, RoundSkips.verdict("INITIALISING-AT-STAGE-A",
-					"<clinit> in flight; class withheld before stage A", "restart required"));
+					direct ? "<clinit> in flight; class withheld before stage A"
+					       : "group member has <clinit> in flight; class withheld before stage A",
+					"restart required"));
 				// 从未执行过 redefine：只丢暂存补丁，不记"redefine failed"台账（discardPending 的语义）。
 				Class<?> c = loadedClassesMap.get(name);
 				if (c != null) {
@@ -150,7 +143,7 @@ final class TwoPhaseCoordinator {
 			}
 			List<AlignmentTransaction> kept = new ArrayList<>(transactions.size());
 			for (AlignmentTransaction tx : transactions) {
-				if (!withheldBeforeA.contains(tx.hostName)) kept.add(tx);
+				if (!groupContainsAny(tx, withheldBeforeA)) kept.add(tx);
 			}
 			transactions = kept;
 		}
@@ -244,14 +237,7 @@ final class TwoPhaseCoordinator {
 			}
 		}
 		if (!initialising.isEmpty()) {
-			Set<String> expandedInitialising = new LinkedHashSet<>(initialising);
-			for (AlignmentTransaction tx : transactions) {
-				if (groupContainsAny(tx, initialising)) {
-					tx.rollback(true);
-					if (tx.hostName != null) expandedInitialising.add(tx.hostName);
-					expandedInitialising.addAll(tx.targetClasses);
-				}
-			}
+			Set<String> expandedInitialising = rollbackConnectedGroups(transactions, initialising);
 			for (String name : expandedInitialising) {
 				boolean direct = initialising.contains(name);
 				skips.add(name, RoundSkips.verdict("INITIALISING-AT-STAGE-A",
@@ -308,14 +294,7 @@ final class TwoPhaseCoordinator {
 			// patch (mixed two-phase / single-phase batches).
 		}
 		if (!customMigrationAborted.isEmpty()) {
-			Set<String> expandedAborted = new LinkedHashSet<>(customMigrationAborted);
-			for (AlignmentTransaction tx : transactions) {
-				if (groupContainsAny(tx, customMigrationAborted)) {
-					tx.rollback(true);
-					if (tx.hostName != null) expandedAborted.add(tx.hostName);
-					expandedAborted.addAll(tx.targetClasses);
-				}
-			}
+			Set<String> expandedAborted = rollbackConnectedGroups(transactions, customMigrationAborted);
 			for (String abortedName : expandedAborted) {
 				boolean direct = customMigrationAborted.contains(abortedName);
 				// Restore logical pre-Stage-A baseline so Round 2 recovery diffs V1 -> V2 cleanly
@@ -592,19 +571,23 @@ final class TwoPhaseCoordinator {
 		}
 
 		// 宿主与匿名类必须同批生效；否则阶段 C 的基线已不一致，整组移出。
-		Set<String> abandoned = new HashSet<>();
+		Set<String> inconsistent = new HashSet<>();
+		Set<AlignmentTransaction> inconsistentTransactions = new HashSet<>();
 		for (AlignmentTransaction tx : transactions) {
 			if (stageAConsistent(tx.hostName, tx.targetClasses, ok, injectedClasses,
-			                     loadedClassesMap.keySet(), requested)) {
-				continue;
-			}
+			                     loadedClassesMap.keySet(), requested)) continue;
+			inconsistentTransactions.add(tx);
+			if (tx.hostName != null) inconsistent.add(tx.hostName);
+			inconsistent.addAll(tx.targetClasses);
+		}
+		Set<String> abandoned = connectedGroupNames(transactions, inconsistent);
+		for (AlignmentTransaction tx : transactions) {
+			if (!inconsistentTransactions.contains(tx) && !groupContainsAny(tx, abandoned)) continue;
 			error("[HOTSWAP-PARTIAL] Stage A: host " + tx.hostName
-			      + " and its anonymous classes were not redefined consistently;"
+			      + " belongs to an inconsistent alignment group;"
 			      + " rolling back pending injections and excluding the group from stage C."
 			      + " RESTART is required for those classes.");
 			tx.rollback(true);
-			abandoned.add(tx.hostName);
-			abandoned.addAll(tx.targetClasses);
 			skips.add(tx.hostName, RoundSkips.verdict("ROLLED-BACK-A",
 				"stage A host/anonymous mismatch", "restart required"));
 		}
@@ -785,43 +768,96 @@ final class TwoPhaseCoordinator {
 				successfulClasses.add(className);
 				if (DEBUG) log("[OK] " + className);
 			}
-			// 校验事务组的一致性（与 stageAConsistent 同口径：只校验本轮实际提交的类）
+			// 先判断全部组，再按重叠的关联组闭包提交/回滚，避免遍历次序决定结果。
+			Set<String> inconsistent = new HashSet<>();
+			Set<AlignmentTransaction> inconsistentTransactions = new HashSet<>();
+			Set<AlignmentTransaction> partialTransactions = new HashSet<>();
 			for (AlignmentTransaction tx : transactions) {
-				boolean hostOk     = !requested.contains(tx.hostName) || successfulClasses.contains(tx.hostName);
+				boolean hostOk = !requested.contains(tx.hostName) || successfulClasses.contains(tx.hostName);
 				boolean allAnonsOk = true;
 				for (String target : tx.targetClasses) {
 					if (requested.contains(target) && !successfulClasses.contains(target)) {
 						allAnonsOk = false;
+						break;
 					}
 				}
-				if (hostOk && allAnonsOk) {
+				if (!hostOk || !allAnonsOk) {
+					inconsistentTransactions.add(tx);
+					if (hostOk != allAnonsOk) partialTransactions.add(tx);
+					if (tx.hostName != null) inconsistent.add(tx.hostName);
+					inconsistent.addAll(tx.targetClasses);
+				}
+			}
+			Set<String> connected = connectedGroupNames(transactions, inconsistent);
+			for (AlignmentTransaction tx : transactions) {
+				boolean direct = inconsistentTransactions.contains(tx);
+				if (!direct && !groupContainsAny(tx, connected)) {
 					tx.commit();
-				} else {
-					if (hostOk != allAnonsOk) {
-						error("[HOTSWAP-PARTIAL] Host " + tx.hostName + " and its anonymous classes redefined inconsistently! Note: classes already applied in JVM cannot be un-redefined; rolling back pending injections and cache, and pinning old bytecode in pending to protect future class loading.");
-						error("[HOTSWAP-PARTIAL] Host " + tx.hostName
-						      + ": NOT requeued for retry — a retry would re-align against a baseline"
-						      + " that no longer matches the JVM's actual state. RESTART is required.");
-					}
-					tx.rollback(true);
-					// 记录整组（宿主 + 其匿名类），供调用方排除出"失败回队"。
-					// 原因：宿主可能已生效、而 cache/pending 被钉回旧版本，重试基线不一致。
-					rolledBackClasses.add(tx.hostName);
-					rolledBackClasses.addAll(tx.targetClasses);
-					// 摘要台账：这些类的运行态可能已经半生效（宿主成功、匿名类失败），
-					// 所以判决码不能写成"没生效"，必须说清"状态不一致，需重启"。
-					skips.add(tx.hostName, RoundSkips.verdict("ROLLED-BACK",
-						"host may already be live, its anonymous classes were not",
-						"restart required"));
-					skips.addGroup(tx.targetClasses, tx.hostName, RoundSkips.verdict("ROLLED-BACK",
-						"group inconsistent with its host", "restart required"));
+					continue;
 				}
+				if (!direct || partialTransactions.contains(tx)) {
+					error("[HOTSWAP-PARTIAL] Host " + tx.hostName
+					      + " belongs to an inconsistent alignment group. Classes already applied in JVM cannot be un-redefined;"
+					      + " rolling back pending injections and pinning old bytecode.");
+					error("[HOTSWAP-PARTIAL] Host " + tx.hostName
+					      + ": NOT requeued for retry — a retry would re-align against a baseline"
+					      + " that no longer matches the JVM's actual state. RESTART is required.");
+				}
+				tx.rollback(true);
+				// 全部关联成员不得回队；successful 仍保留 JVM 实际已提交的类。
+				rolledBackClasses.add(tx.hostName);
+				rolledBackClasses.addAll(tx.targetClasses);
+				skips.add(tx.hostName, RoundSkips.verdict("ROLLED-BACK",
+					direct ? "host may already be live, its anonymous classes were not" : "overlapping alignment group inconsistent",
+					"restart required"));
+				skips.addGroup(tx.targetClasses, tx.hostName, RoundSkips.verdict("ROLLED-BACK",
+					direct ? "group inconsistent with its host" : "group inconsistent with its connected members", "restart required"));
 			}
 		} finally {
 			exitInternalRedefine();
 		}
 		skips.report();
 		return new RedefineOutcome(successfulClasses, rolledBackClasses);
+	}
+
+	/**
+	 * An anonymous class may itself host another anonymous class, so alignment transactions
+	 * need not be disjoint. Traverse member -> transaction -> member once before making
+	 * any commit or rollback decision. The empty-seed normal path builds no index.
+	 */
+	private static Set<String> connectedGroupNames(Collection<AlignmentTransaction> transactions,
+	                                               Set<String> seeds) {
+		Set<String> expanded = new LinkedHashSet<>(seeds);
+		if (expanded.isEmpty()) return expanded;
+		Map<String, List<AlignmentTransaction>> byMember = new HashMap<>();
+		for (AlignmentTransaction tx : transactions) {
+			if (tx.hostName != null) byMember.computeIfAbsent(tx.hostName, k -> new ArrayList<>()).add(tx);
+			for (String target : tx.targetClasses) {
+				if (target != null) byMember.computeIfAbsent(target, k -> new ArrayList<>()).add(tx);
+			}
+		}
+		ArrayDeque<String> work = new ArrayDeque<>();
+		for (String seed : expanded) if (seed != null) work.addLast(seed);
+		Set<AlignmentTransaction> visited = new HashSet<>();
+		while (!work.isEmpty()) {
+			for (AlignmentTransaction tx : byMember.getOrDefault(work.removeFirst(), List.of())) {
+				if (!visited.add(tx)) continue;
+				if (tx.hostName != null && expanded.add(tx.hostName)) work.addLast(tx.hostName);
+				for (String target : tx.targetClasses) {
+					if (target != null && expanded.add(target)) work.addLast(target);
+				}
+			}
+		}
+		return expanded;
+	}
+
+	private static Set<String> rollbackConnectedGroups(Collection<AlignmentTransaction> transactions,
+	                                                   Set<String> aborted) {
+		Set<String> expanded = connectedGroupNames(transactions, aborted);
+		for (AlignmentTransaction tx : transactions) {
+			if (groupContainsAny(tx, expanded)) tx.rollback(true);
+		}
+		return expanded;
 	}
 
 	private static boolean groupContainsAny(AlignmentTransaction tx, Set<String> names) {

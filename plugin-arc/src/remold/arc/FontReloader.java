@@ -234,15 +234,20 @@ public final class FontReloader {
 	}
 
 	private static boolean reloadData(FontEntry entry, Path fontPath) {
+		FreeTypeFontGenerator previous = null;
+		FreeTypeFontGenerator created = null;
+		boolean generatorReplaced = false;
 		try {
 			FreeTypeFontParameter parameter = (FreeTypeFontParameter) parameterField.get(entry.data);
 			if (parameter == null) return false;
 
-			FreeTypeFontGenerator previous = (FreeTypeFontGenerator) generatorField.get(entry.data);
+			previous = (FreeTypeFontGenerator) generatorField.get(entry.data);
 			FreeTypeFontGenerator generator = previous;
 			if (fontPath != null) {
-				generator = new FreeTypeFontGenerator(new Fi(fontPath.toFile()));
+				created = new FreeTypeFontGenerator(new Fi(fontPath.toFile()));
+				generator = created;
 				generatorField.set(entry.data, generator);
+				generatorReplaced = true;
 			}
 			if (generator == null) return false;
 
@@ -260,6 +265,18 @@ public final class FontReloader {
 			}
 			return true;
 		} catch (Throwable t) {
+			if (generatorReplaced) {
+				try {
+					generatorField.set(entry.data, previous);
+				} catch (Throwable ignored) {
+				}
+			}
+			if (created != null) {
+				try {
+					created.dispose();
+				} catch (Throwable ignored) {
+				}
+			}
 			Log.err("[Remold-Arc] Failed to reload font data " + entry.data + " from " + fontPath, t);
 			return false;
 		}

@@ -126,10 +126,17 @@ public class GlTimerProfiler {
 
 	/** flush 出口：结束 GPU 计时，推进写指针 */
 	public static void onFlushExit() {
-		if (!isQuerying || !enabled || queryIds == null) return;
+		if (!isQuerying || queryIds == null) return;
 		try {
-			Core.gl30.glEndQuery(GL_TIME_ELAPSED);
-			writeIdx++;
+			GL30 gl = Core.gl30;
+			if (gl != null) {
+				gl.glEndQuery(GL_TIME_ELAPSED);
+				if (enabled) {
+					writeIdx++;
+				} else {
+					queryKeys[writeIdx & (RING - 1)] = null;
+				}
+			}
 		} catch (Throwable t) {
 			enabled = false;
 			RemoldAgent.error("[GlTimer] glEndQuery failed, disabling GPU profiler", t);
@@ -201,13 +208,26 @@ public class GlTimerProfiler {
 	 */
 	public static void dispose() {
 		if (queryIds == null) return;
-		tmpInt.clear();
-		tmpInt.limit(RING);
-		for (int id : queryIds) tmpInt.put(id);
-		tmpInt.flip();
-		Core.gl30.glDeleteQueries(RING, tmpInt);
-		queryIds = null;
-		initialized = false;
+		try {
+			GL30 gl = Core.gl30;
+			if (gl != null) {
+				if (isQuerying) {
+					gl.glEndQuery(GL_TIME_ELAPSED);
+				}
+				tmpInt.clear();
+				tmpInt.limit(RING);
+				for (int id : queryIds) tmpInt.put(id);
+				tmpInt.flip();
+				gl.glDeleteQueries(RING, tmpInt);
+			}
+		} finally {
+			queryIds = null;
+			initialized = false;
+			isQuerying = false;
+			writeIdx = 0;
+			readIdx = 0;
+			Arrays.fill(queryKeys, null);
+		}
 		info("[GlTimer] Disposed");
 	}
 }

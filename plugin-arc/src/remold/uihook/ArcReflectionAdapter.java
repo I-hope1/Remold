@@ -61,13 +61,13 @@ public class ArcReflectionAdapter {
 		if (cell == null) return false;
 		try {
 			return cell.isEndRow();
-		} catch (NoSuchFieldError | IllegalAccessError ignored) { }
+		} catch (LinkageError ignored) { }
 		if (f_endRow != null) {
 			try {
 				return f_endRow.getBoolean(cell);
 			} catch (Throwable ignored) { }
 		}
-		return cell.isEndRow();
+		return false;
 	}
 
 	public static void setEndRow(Cell<?> cell, boolean endRow) {
@@ -121,20 +121,19 @@ public class ArcReflectionAdapter {
 		if (table == null) return;
 		try {
 			int       maxCols = 0;
+			int       rowCols = 0;
 			Seq<Cell> cells   = table.getCells();
 			if (cells == null) return;
 
-			for (int i = 0; i < cells.size; ) {
-				Cell c       = cells.get(i);
-				int  rowCols = 0;
-				do {
-					rowCols += getColspan(c);
-					i++;
-					if (i >= cells.size) break;
-					c = cells.get(i);
-				} while (!isEndRow(c));
-				if (rowCols > maxCols) maxCols = rowCols;
+			for (int i = 0; i < cells.size; i++) {
+				Cell<?> c = cells.get(i);
+				rowCols += getColspan(c);
+				if (isEndRow(c)) {
+					if (rowCols > maxCols) maxCols = rowCols;
+					rowCols = 0;
+				}
 			}
+			if (rowCols > maxCols) maxCols = rowCols;
 
 			if (f_table_columns != null) {
 				f_table_columns.setInt(table, maxCols);

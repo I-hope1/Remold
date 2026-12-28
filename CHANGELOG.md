@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（IDEA 运行配置同步）**：`IdeaRunConfigGenerator` 合并 Loom 配置时先做 XML 反转义再按引号
+  分词，避免已有的 `&quot;` 被二次转义；含空白的参数写出时加引号；`--add-opens` 等成对选项按
+  “选项+值”判重，不再丢失后续的选项名。已被旧版本写坏的 `.idea/runConfigurations` 不会自动修复。
+
 - **Fixed（Lambda 捕获桥）**：常量折叠回溯局部槽时按实际 LOAD 的位置检查 STORE，拒绝读值之后
   的赋值；形参在方法入口已有定义，只有 STORE 到 LOAD 无控制流跳入才可作为常量来源。
   修复重复引用表达式中把后续或条件赋值当成实参初值的问题，保留已证明的直线常量及 DAG 折叠。

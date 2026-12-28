@@ -327,6 +327,34 @@ class RemoldPluginTest {
     }
 
     @org.junit.jupiter.api.Test
+    void syncLoomRunConfigsKeepsEscapedQuotesAndPairedOptions() throws Exception {
+        File root = new File(tempDir, "My Projects");
+        Files.createDirectories(root.toPath());
+        Project project = ProjectBuilder.builder().withProjectDir(root).build();
+        File ideaRunDir = new File(root, ".idea/runConfigurations");
+        Files.createDirectories(ideaRunDir.toPath());
+        File clientXml = new File(ideaRunDir, "Minecraft_Client.xml");
+        String quoted = "&quot;-Dfabric.dli.config=/a b/launch.cfg&quot;";
+        Files.writeString(clientXml.toPath(), "<component>\n  <configuration type=\"Application\">\n"
+                + "    <option name=\"VM_PARAMETERS\" value=\"" + quoted + "\"/>\n"
+                + "    <method v=\"2\"/>\n  </configuration>\n</component>\n");
+        RemoldResolvedConfig conf = resolvedConfig(project, Arrays.asList(
+                "--add-opens", "java.base/java.lang=ALL-UNNAMED",
+                "--add-opens", "java.base/java.util=ALL-UNNAMED",
+                "-Ddemo.name=a b"));
+
+        IdeaRunConfigGenerator.syncLoomRunConfigs(project, conf, ideaRunDir);
+        String first = Files.readString(clientXml.toPath());
+        IdeaRunConfigGenerator.syncLoomRunConfigs(project, conf, ideaRunDir);
+
+        Assertions.assertTrue(first.contains(quoted), "existing quoted argument must survive unchanged");
+        Assertions.assertFalse(first.contains("&amp;quot;"), "entities must not be escaped twice");
+        Assertions.assertEquals(2, first.split("--add-opens ", -1).length - 1, "each pair keeps its flag");
+        Assertions.assertTrue(first.contains("&quot;-Ddemo.name=a b&quot;"), "spaced argument must be quoted");
+        Assertions.assertEquals(first, Files.readString(clientXml.toPath()), "second sync must be a no-op");
+    }
+
+    @org.junit.jupiter.api.Test
     void resolveForAttachDoesNotRequireMainClassOrJar() throws Exception {
         Project project = ProjectBuilder.builder()
                 .withProjectDir(tempDir)

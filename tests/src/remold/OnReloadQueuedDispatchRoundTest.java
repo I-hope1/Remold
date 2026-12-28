@@ -81,21 +81,59 @@ class OnReloadQueuedDispatchRoundTest {
 			"a later single-class round must not be deduped against the previous batch's keys");
 	}
 
+	@Test
+	void inheritedStaticOnReloadRunsOnceWhenParentAndChildRedefinedInSameRound() throws Exception {
+		String parentInternal = "test/InheritedStaticReloadParent";
+		String parentDot = "test.InheritedStaticReloadParent";
+		String childInternal = "test/InheritedStaticReloadChild";
+		String childDot = "test.InheritedStaticReloadChild";
+		byte[] parentBytes = buildStaticReloadClass(parentInternal, "java/lang/Object", true);
+		byte[] childBytes = buildStaticReloadClass(childInternal, parentInternal, false);
+
+		ClassLoader cl = new ClassLoader(OnReloadQueuedDispatchRoundTest.class.getClassLoader()) {
+			@Override
+			protected Class<?> findClass(String name) throws ClassNotFoundException {
+				if (parentDot.equals(name)) return defineClass(name, parentBytes, 0, parentBytes.length);
+				if (childDot.equals(name)) return defineClass(name, childBytes, 0, childBytes.length);
+				return super.findClass(name);
+			}
+		};
+		Class<?> parent = Class.forName(parentDot, true, cl);
+		Class<?> child = Class.forName(childDot, true, cl);
+
+		List<Runnable> queue = new ArrayList<>();
+		RemoldAgent.setMainThreadDispatcher(queue::add);
+
+		RemoldAgent.processAnnotations(List.of(
+			new ClassDefinition(parent, parentBytes),
+			new ClassDefinition(child, childBytes)));
+		for (Runnable task : queue) task.run();
+
+		assertEquals(1, parent.getField("hits").getInt(null),
+			"inherited static @OnReload must execute once per round even when both parent and child are redefined");
+	}
+
 	private static byte[] buildHost() {
+		return buildStaticReloadClass(INTERNAL, "java/lang/Object", true);
+	}
+
+	private static byte[] buildStaticReloadClass(String internalName, String superInternal, boolean withOnReload) {
 		ClassWriter cw = new ClassWriter(0);
-		cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, INTERNAL, null, "java/lang/Object", null);
-		cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "hits", "I", null, 0).visitEnd();
-		MethodVisitor onReload =
-			cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "onReload", "()V", null, null);
-		onReload.visitAnnotation(Type.getDescriptor(OnReload.class), true).visitEnd();
-		onReload.visitCode();
-		onReload.visitFieldInsn(Opcodes.GETSTATIC, INTERNAL, "hits", "I");
-		onReload.visitInsn(Opcodes.ICONST_1);
-		onReload.visitInsn(Opcodes.IADD);
-		onReload.visitFieldInsn(Opcodes.PUTSTATIC, INTERNAL, "hits", "I");
-		onReload.visitInsn(Opcodes.RETURN);
-		onReload.visitMaxs(2, 0);
-		onReload.visitEnd();
+		cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, internalName, null, superInternal, null);
+		if (withOnReload) {
+			cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "hits", "I", null, 0).visitEnd();
+			MethodVisitor onReload =
+				cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "onReload", "()V", null, null);
+			onReload.visitAnnotation(Type.getDescriptor(OnReload.class), true).visitEnd();
+			onReload.visitCode();
+			onReload.visitFieldInsn(Opcodes.GETSTATIC, internalName, "hits", "I");
+			onReload.visitInsn(Opcodes.ICONST_1);
+			onReload.visitInsn(Opcodes.IADD);
+			onReload.visitFieldInsn(Opcodes.PUTSTATIC, internalName, "hits", "I");
+			onReload.visitInsn(Opcodes.RETURN);
+			onReload.visitMaxs(2, 0);
+			onReload.visitEnd();
+		}
 		cw.visitEnd();
 		return cw.toByteArray();
 	}

@@ -17,8 +17,25 @@ import remold.ClassDiffUtil.ClassDiff;
 import remold.RemoldAgent;
 import remold.annotation.RemoldReinit;
 
+import javax.tools.Diagnostic;
+import javax.tools.DiagnosticCollector;
+import javax.tools.FileObject;
+import javax.tools.ForwardingJavaFileManager;
+import javax.tools.JavaCompiler;
+import javax.tools.JavaFileManager;
+import javax.tools.JavaFileObject;
+import javax.tools.SimpleJavaFileObject;
+import javax.tools.StandardJavaFileManager;
+import javax.tools.ToolProvider;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.lang.instrument.ClassDefinition;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -43,10 +60,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class InitFixGuardFixesTest {
 
-	public record BoxVal(int x) {}
-
-	static class ValueReplayHost {
-		BoxVal box = new BoxVal(1);
+	private static final class ByteLoader extends ClassLoader {
+		ByteLoader() { super(InitFixGuardFixesTest.class.getClassLoader()); }
+		Class<?> define(String name, byte[] bytes) { return defineClass(name, bytes, 0, bytes.length); }
 	}
 
 	static class ReinitHost {
@@ -67,9 +83,7 @@ class InitFixGuardFixesTest {
 	@AfterEach
 	void restoreState() {
 		InitFix.endBatchBytecodeView();
-		InitFix.afterRedefineFailed(ValueReplayHost.class);
 		InitFix.afterRedefineFailed(ReinitHost.class);
-		InitFix.valueReplayAppliedClear(ValueReplayHost.class);
 		InitFix.reinitAppliedClear(ReinitHost.class);
 		RemoldAgent.INIT_FIX = prevInitFix;
 		if (prevValueReplayProp == null) {
@@ -82,39 +96,55 @@ class InitFixGuardFixesTest {
 	@Test
 	void batchPreScanDoesNotInvalidateAppliedValueReplayBeforeTransform() {
 		System.setProperty(InitFix.VALUE_REPLAY_PROPERTY, "true");
-		String hostInternal = Type.getInternalName(ValueReplayHost.class);
-		String boxInternal = Type.getInternalName(BoxVal.class);
-		byte[] v1 = valueReplayHostBytes(hostInternal, boxInternal, 1);
-		byte[] v2 = valueReplayHostBytes(hostInternal, boxInternal, 2);
-		ClassDiff diff = ClassDiffUtil.diff(v1, v2);
+		Map<String, byte[]> v1 = compile(Map.of(
+			"guardvr/Vec.java", "package guardvr; public record Vec(int x, int y) {}",
+			"guardvr/Host.java", "package guardvr; public class Host { public static Vec ORIGIN = new Vec(1, 2); }"));
+		Map<String, byte[]> v2 = compile(Map.of(
+			"guardvr/Vec.java", "package guardvr; public record Vec(int x, int y) {}",
+			"guardvr/Host.java", "package guardvr; public class Host { public static Vec ORIGIN = new Vec(10, 20); }"));
 
-		HierarchyTreeOracle oracle = new HierarchyTreeOracle(ValueReplayHost.class.getClassLoader(), diff.newClass);
-		ValueTypeReplay.DetailedPlan detailed = ValueTypeReplay.planDetailed(
-			diff, oracle::classBytes, name -> false, RemoldAgent.isEnhancedHotswapEnabled());
-		ValueTypeReplay.Field realField = detailed.plan().fields().get("box");
-		assertNotNull(realField, "premise: ValueTypeReplay must plan the BoxVal field");
+		byte[] vecBytes = v2.get("guardvr/Vec");
+		byte[] hostV1 = v1.get("guardvr/Host");
+		byte[] hostV2 = v2.get("guardvr/Host");
+		ByteLoader loader = new ByteLoader();
+		Class<?> host = loader.define("guardvr.Host", hostV1);
+		ClassDiff diff = ClassDiffUtil.diff(hostV1, hostV2);
 
-		// Simulate a previously applied record with the SAME newFingerprint but a DRIFTED ctorFingerprint.
-		// Per docs/initfix/14 §4, constructor/equals drift must invalidate the record WITHOUT replaying
-		// in this round.
-		ValueTypeReplay.Field driftedApplied = new ValueTypeReplay.Field(
-			realField.name(), realField.isStatic(), realField.desc(),
-			realField.oldFingerprint(), realField.newFingerprint(),
-			realField.ctorFingerprint() + "-drifted", realField.equalsFingerprint());
-		InitFix.valueReplayAppliedMarkWritten(ValueReplayHost.class, driftedApplied);
+		RemoldAgent.bytecodeCache.put("guardvr.Vec", vecBytes);
+		try {
+			HierarchyTreeOracle oracle = new HierarchyTreeOracle(loader, diff.newClass);
+			ValueTypeReplay.DetailedPlan detailed = ValueTypeReplay.planDetailed(
+				diff, oracle::classBytes, name -> false, RemoldAgent.isEnhancedHotswapEnabled());
+			ValueTypeReplay.Field realField = detailed.plan().fields().get("ORIGIN");
+			assertNotNull(realField,
+				"premise: ValueTypeReplay must plan ORIGIN (rejected=" + detailed.plan().rejected() + ")");
 
-		Map<ClassLoader, Map<String, byte[]>> view = new IdentityHashMap<>();
-		view.put(ValueReplayHost.class.getClassLoader(), Map.of(hostInternal, v2));
-		InitFix.beginBatchBytecodeView(view);
-		InitFix.transform(ValueReplayHost.class, v2, diff);
-		InitFix.setBatchDefinitions(List.of(new ClassDefinition(ValueReplayHost.class, v2)));
-		InitFix.finishBatchTransforms();
+			// Simulate a previously applied record with the SAME newFingerprint but a DRIFTED ctorFingerprint.
+			// Per docs/initfix/14 §4, constructor/equals drift must invalidate the record WITHOUT replaying
+			// in this round.
+			ValueTypeReplay.Field driftedApplied = new ValueTypeReplay.Field(
+				realField.name(), realField.isStatic(), realField.desc(),
+				realField.oldFingerprint(), realField.newFingerprint(),
+				realField.ctorFingerprint() + "-drifted", realField.equalsFingerprint());
+			InitFix.valueReplayAppliedMarkWritten(host, driftedApplied);
 
-		InitFix.PatchPlan pending = InitFix.pendingPlanForTest(ValueReplayHost.class);
-		assertTrue(pending == null || pending.valueReplayTasks().isEmpty(),
-			"constructor fingerprint drift must not replay in the same round after batch pre-scan");
-		assertNull(InitFix.valueReplaySkipReason(ValueReplayHost.class, realField),
-			"transformNow must still invalidate the drifted record for subsequent rounds");
+			Map<ClassLoader, Map<String, byte[]>> view = new IdentityHashMap<>();
+			view.put(loader, Map.of("guardvr.Host", hostV2));
+			InitFix.beginBatchBytecodeView(view);
+			InitFix.transform(host, hostV2, diff);
+			InitFix.setBatchDefinitions(List.of(new ClassDefinition(host, hostV2)));
+			InitFix.finishBatchTransforms();
+
+			InitFix.PatchPlan pending = InitFix.pendingPlanForTest(host);
+			assertTrue(pending == null || pending.valueReplayTasks().isEmpty(),
+				"constructor fingerprint drift must not replay in the same round after batch pre-scan");
+			assertNull(InitFix.valueReplaySkipReason(host, realField),
+				"transformNow must still invalidate the drifted record for subsequent rounds");
+		} finally {
+			RemoldAgent.bytecodeCache.remove("guardvr.Vec");
+			InitFix.afterRedefineFailed(host);
+			InitFix.valueReplayAppliedClear(host);
+		}
 	}
 
 	@Test
@@ -204,28 +234,6 @@ class InitFixGuardFixesTest {
 			InitFix.getLastReport(ReinitHost.class).instanceFields().get("x").status());
 	}
 
-	private static byte[] valueReplayHostBytes(String hostInternal, String boxInternal, int arg) {
-		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
-		cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, hostInternal, null, "java/lang/Object", null);
-		cw.visitField(Opcodes.ACC_PUBLIC, "box", "L" + boxInternal + ";", null, null).visitEnd();
-
-		MethodVisitor ctor = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
-		ctor.visitCode();
-		ctor.visitVarInsn(Opcodes.ALOAD, 0);
-		ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
-		ctor.visitVarInsn(Opcodes.ALOAD, 0);
-		ctor.visitTypeInsn(Opcodes.NEW, boxInternal);
-		ctor.visitInsn(Opcodes.DUP);
-		ctor.visitIntInsn(Opcodes.BIPUSH, arg);
-		ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, boxInternal, "<init>", "(I)V", false);
-		ctor.visitFieldInsn(Opcodes.PUTFIELD, hostInternal, "box", "L" + boxInternal + ";");
-		ctor.visitInsn(Opcodes.RETURN);
-		ctor.visitMaxs(0, 0);
-		ctor.visitEnd();
-		cw.visitEnd();
-		return cw.toByteArray();
-	}
-
 	private static byte[] reinitHostBytes(String hostInternal, int initValue, int marker) {
 		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
 		cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, hostInternal, null, "java/lang/Object", null);
@@ -254,5 +262,54 @@ class InitFixGuardFixesTest {
 		mv.visitEnd();
 		cw.visitEnd();
 		return cw.toByteArray();
+	}
+
+	private static Map<String, byte[]> compile(Map<String, String> sources) {
+		JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+		assertNotNull(compiler, "JDK compiler must be available in test runtime");
+		DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
+		Map<String, ByteArrayOutputStream> outputs = new LinkedHashMap<>();
+		StandardJavaFileManager std = compiler.getStandardFileManager(diagnostics, null, StandardCharsets.UTF_8);
+		JavaFileManager fm = new ForwardingJavaFileManager<>(std) {
+			@Override
+			public JavaFileObject getJavaFileForOutput(Location location, String className,
+			                                           JavaFileObject.Kind kind, FileObject sibling) {
+				ByteArrayOutputStream out = new ByteArrayOutputStream();
+				outputs.put(className.replace('.', '/'), out);
+				return new SimpleJavaFileObject(
+					URI.create("mem:///" + className.replace('.', '/') + kind.extension), kind) {
+					@Override
+					public OutputStream openOutputStream() {
+						return out;
+					}
+				};
+			}
+		};
+		List<JavaFileObject> units = new ArrayList<>();
+		for (Map.Entry<String, String> entry : sources.entrySet()) {
+			units.add(new SimpleJavaFileObject(URI.create("string:///" + entry.getKey()), JavaFileObject.Kind.SOURCE) {
+				@Override
+				public CharSequence getCharContent(boolean ignoreEncodingErrors) {
+					return entry.getValue();
+				}
+			});
+		}
+		boolean ok = Boolean.TRUE.equals(compiler.getTask(null, fm, diagnostics, List.of(), null, units).call());
+		try {
+			fm.close();
+		} catch (IOException ignored) {
+		}
+		if (!ok) {
+			StringBuilder sb = new StringBuilder("compilation failed:");
+			for (Diagnostic<? extends JavaFileObject> d : diagnostics.getDiagnostics()) {
+				sb.append('\n').append(d);
+			}
+			throw new AssertionError(sb.toString());
+		}
+		Map<String, byte[]> result = new LinkedHashMap<>();
+		for (Map.Entry<String, ByteArrayOutputStream> entry : outputs.entrySet()) {
+			result.put(entry.getKey(), entry.getValue().toByteArray());
+		}
+		return result;
 	}
 }

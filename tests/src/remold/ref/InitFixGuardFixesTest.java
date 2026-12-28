@@ -1,0 +1,258 @@
+package remold.ref;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.objectweb.asm.AnnotationVisitor;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.FieldVisitor;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FieldNode;
+import remold.ClassDiffUtil;
+import remold.ClassDiffUtil.ClassDiff;
+import remold.RemoldAgent;
+import remold.RemoldReinit;
+
+import java.lang.instrument.ClassDefinition;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Regression tests for three {@link InitFix} guard and state-lifecycle bugs:
+ * <ol>
+ *   <li>Batch pre-scan ({@code valueReplayPlannedFields}) must be read-only and must not invalidate
+ *       {@code VALUE_REPLAY_APPLIED} before {@code transformNow} runs (docs/initfix/14 §4).</li>
+ *   <li>{@link InitFix#unextractableReinitFields} must reject multi-root-constructor fields whose
+ *       initializer expressions differ, and must accept static {@code ConstantValue} fields even
+ *       without a {@code <clinit>}.</li>
+ *   <li>{@code supersedePending} must revoke {@code REINIT_APPLIED} for unapplied
+ *       {@code @RemoldReinit} fields so the superseding round does not skip them as unchanged.</li>
+ * </ol>
+ */
+class InitFixGuardFixesTest {
+
+	public record BoxVal(int x) {}
+
+	static class ValueReplayHost {
+		BoxVal box = new BoxVal(1);
+	}
+
+	static class ReinitHost {
+		@RemoldReinit
+		int x = 1;
+	}
+
+	private boolean prevInitFix;
+	private String prevValueReplayProp;
+
+	@BeforeEach
+	void saveAndEnable() {
+		prevInitFix = RemoldAgent.INIT_FIX;
+		prevValueReplayProp = System.getProperty(InitFix.VALUE_REPLAY_PROPERTY);
+		RemoldAgent.INIT_FIX = true;
+	}
+
+	@AfterEach
+	void restoreState() {
+		InitFix.endBatchBytecodeView();
+		InitFix.afterRedefineFailed(ValueReplayHost.class);
+		InitFix.afterRedefineFailed(ReinitHost.class);
+		InitFix.valueReplayAppliedClear(ValueReplayHost.class);
+		InitFix.reinitAppliedClear(ReinitHost.class);
+		RemoldAgent.INIT_FIX = prevInitFix;
+		if (prevValueReplayProp == null) {
+			System.clearProperty(InitFix.VALUE_REPLAY_PROPERTY);
+		} else {
+			System.setProperty(InitFix.VALUE_REPLAY_PROPERTY, prevValueReplayProp);
+		}
+	}
+
+	@Test
+	void batchPreScanDoesNotInvalidateAppliedValueReplayBeforeTransform() {
+		System.setProperty(InitFix.VALUE_REPLAY_PROPERTY, "true");
+		String hostInternal = Type.getInternalName(ValueReplayHost.class);
+		String boxInternal = Type.getInternalName(BoxVal.class);
+		byte[] v1 = valueReplayHostBytes(hostInternal, boxInternal, 1);
+		byte[] v2 = valueReplayHostBytes(hostInternal, boxInternal, 2);
+		ClassDiff diff = ClassDiffUtil.diff(v1, v2);
+
+		HierarchyTreeOracle oracle = new HierarchyTreeOracle(ValueReplayHost.class.getClassLoader(), diff.newClass);
+		ValueTypeReplay.DetailedPlan detailed = ValueTypeReplay.planDetailed(
+			diff, oracle::classBytes, name -> false, RemoldAgent.isEnhancedHotswapEnabled());
+		ValueTypeReplay.Field realField = detailed.plan().fields().get("box");
+		assertNotNull(realField, "premise: ValueTypeReplay must plan the BoxVal field");
+
+		// Simulate a previously applied record with the SAME newFingerprint but a DRIFTED ctorFingerprint.
+		// Per docs/initfix/14 §4, constructor/equals drift must invalidate the record WITHOUT replaying
+		// in this round.
+		ValueTypeReplay.Field driftedApplied = new ValueTypeReplay.Field(
+			realField.name(), realField.isStatic(), realField.desc(),
+			realField.oldFingerprint(), realField.newFingerprint(),
+			realField.ctorFingerprint() + "-drifted", realField.equalsFingerprint());
+		InitFix.valueReplayAppliedMarkWritten(ValueReplayHost.class, driftedApplied);
+
+		Map<ClassLoader, Map<String, byte[]>> view = new IdentityHashMap<>();
+		view.put(ValueReplayHost.class.getClassLoader(), Map.of(hostInternal, v2));
+		InitFix.beginBatchBytecodeView(view);
+		InitFix.transform(ValueReplayHost.class, v2, diff);
+		InitFix.setBatchDefinitions(List.of(new ClassDefinition(ValueReplayHost.class, v2)));
+		InitFix.finishBatchTransforms();
+
+		InitFix.PatchPlan pending = InitFix.pendingPlanForTest(ValueReplayHost.class);
+		assertTrue(pending == null || pending.valueReplayTasks().isEmpty(),
+			"constructor fingerprint drift must not replay in the same round after batch pre-scan");
+		assertNull(InitFix.valueReplaySkipReason(ValueReplayHost.class, realField),
+			"transformNow must still invalidate the drifted record for subsequent rounds");
+	}
+
+	@Test
+	void unextractableReinitFieldsRejectsDifferingRootConstructorInitializers() {
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "test/MultiRootDiff", null, "java/lang/Object", null);
+		cw.visitField(Opcodes.ACC_PUBLIC, "x", "I", null, null).visitEnd();
+
+		// Root constructor 1: this.x = 1
+		MethodVisitor c1 = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+		c1.visitCode();
+		c1.visitVarInsn(Opcodes.ALOAD, 0);
+		c1.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+		c1.visitVarInsn(Opcodes.ALOAD, 0);
+		c1.visitInsn(Opcodes.ICONST_1);
+		c1.visitFieldInsn(Opcodes.PUTFIELD, "test/MultiRootDiff", "x", "I");
+		c1.visitInsn(Opcodes.RETURN);
+		c1.visitMaxs(0, 0);
+		c1.visitEnd();
+
+		// Root constructor 2: this.x = 2
+		MethodVisitor c2 = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "(I)V", null, null);
+		c2.visitCode();
+		c2.visitVarInsn(Opcodes.ALOAD, 0);
+		c2.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+		c2.visitVarInsn(Opcodes.ALOAD, 0);
+		c2.visitInsn(Opcodes.ICONST_2);
+		c2.visitFieldInsn(Opcodes.PUTFIELD, "test/MultiRootDiff", "x", "I");
+		c2.visitInsn(Opcodes.RETURN);
+		c2.visitMaxs(0, 0);
+		c2.visitEnd();
+		cw.visitEnd();
+
+		ClassNode cn = new ClassNode();
+		new ClassReader(cw.toByteArray()).accept(cn, 0);
+
+		Map<String, String> unextractable = InitFix.unextractableReinitFields(null, cn, Set.of("x"));
+		assertTrue(unextractable.containsKey("x"),
+			"differing initializers across root constructors must be rejected by unextractableReinitFields");
+		assertTrue(unextractable.get("x").contains("different initialization expressions"),
+			"unexpected reason: " + unextractable.get("x"));
+	}
+
+	@Test
+	void unextractableReinitFieldsAcceptsStaticConstantValueWithoutClinit() {
+		ClassNode cn = new ClassNode();
+		cn.version = Opcodes.V17;
+		cn.access = Opcodes.ACC_PUBLIC;
+		cn.name = "test/StaticConstOnly";
+		cn.superName = "java/lang/Object";
+		cn.fields.add(new FieldNode(
+			Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+			"CONST", "I", null, 42));
+		cn.fields.add(new FieldNode(
+			Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+			"RUNTIME_STATIC", "I", null, null));
+
+		Map<String, String> constOnly = InitFix.unextractableReinitFields(null, cn, Set.of("CONST"));
+		assertTrue(constOnly.isEmpty(),
+			"static ConstantValue field must be extractable without <clinit>, got: " + constOnly);
+
+		Map<String, String> mixed = InitFix.unextractableReinitFields(null, cn, Set.of("CONST", "RUNTIME_STATIC"));
+		assertFalse(mixed.containsKey("CONST"), "ConstantValue field must remain accepted");
+		assertEquals("no <clinit> found in class", mixed.get("RUNTIME_STATIC"));
+	}
+
+	@Test
+	void supersedePendingRevokesReinitAppliedForUnappliedReinitFields() {
+		String hostInternal = Type.getInternalName(ReinitHost.class);
+		byte[] v1 = reinitHostBytes(hostInternal, 1, 10);
+		byte[] v2 = reinitHostBytes(hostInternal, 2, 10);
+		byte[] v3 = reinitHostBytes(hostInternal, 2, 20);
+
+		// Round 1: @RemoldReinit field x changes 1 -> 2. Pending patch is created (and REINIT_APPLIED
+		// is pre-recorded during emitPatch), but applyPatch is never executed.
+		InitFix.transform(ReinitHost.class, v2, ClassDiffUtil.diff(v1, v2));
+		assertNotNull(InitFix.pendingPlanForTest(ReinitHost.class), "premise: round 1 creates a pending patch");
+		assertEquals(InitFix.FieldStatus.ACCEPTED,
+			InitFix.getLastReport(ReinitHost.class).instanceFields().get("x").status());
+
+		// Round 2: another edit arrives before round 1 is applied; x=2 is unchanged relative to v2.
+		// supersedePending must revoke REINIT_APPLIED for x so round 2 does not drop the unapplied reset.
+		InitFix.transform(ReinitHost.class, v3, ClassDiffUtil.diff(v2, v3));
+		assertNotNull(InitFix.pendingPlanForTest(ReinitHost.class),
+			"superseded unapplied @RemoldReinit field must still be scheduled in the superseding round");
+		assertEquals(InitFix.FieldStatus.ACCEPTED,
+			InitFix.getLastReport(ReinitHost.class).instanceFields().get("x").status());
+	}
+
+	private static byte[] valueReplayHostBytes(String hostInternal, String boxInternal, int arg) {
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, hostInternal, null, "java/lang/Object", null);
+		cw.visitField(Opcodes.ACC_PUBLIC, "box", "L" + boxInternal + ";", null, null).visitEnd();
+
+		MethodVisitor ctor = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+		ctor.visitCode();
+		ctor.visitVarInsn(Opcodes.ALOAD, 0);
+		ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+		ctor.visitVarInsn(Opcodes.ALOAD, 0);
+		ctor.visitTypeInsn(Opcodes.NEW, boxInternal);
+		ctor.visitInsn(Opcodes.DUP);
+		ctor.visitIntInsn(Opcodes.BIPUSH, arg);
+		ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, boxInternal, "<init>", "(I)V", false);
+		ctor.visitFieldInsn(Opcodes.PUTFIELD, hostInternal, "box", "L" + boxInternal + ";");
+		ctor.visitInsn(Opcodes.RETURN);
+		ctor.visitMaxs(0, 0);
+		ctor.visitEnd();
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+
+	private static byte[] reinitHostBytes(String hostInternal, int initValue, int marker) {
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, hostInternal, null, "java/lang/Object", null);
+
+		FieldVisitor fv = cw.visitField(Opcodes.ACC_PUBLIC, "x", "I", null, null);
+		AnnotationVisitor av = fv.visitAnnotation(Type.getDescriptor(RemoldReinit.class), true);
+		av.visitEnd();
+		fv.visitEnd();
+
+		MethodVisitor ctor = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+		ctor.visitCode();
+		ctor.visitVarInsn(Opcodes.ALOAD, 0);
+		ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+		ctor.visitVarInsn(Opcodes.ALOAD, 0);
+		ctor.visitIntInsn(Opcodes.BIPUSH, initValue);
+		ctor.visitFieldInsn(Opcodes.PUTFIELD, hostInternal, "x", "I");
+		ctor.visitInsn(Opcodes.RETURN);
+		ctor.visitMaxs(0, 0);
+		ctor.visitEnd();
+
+		MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "marker", "()I", null, null);
+		mv.visitCode();
+		mv.visitIntInsn(Opcodes.BIPUSH, marker);
+		mv.visitInsn(Opcodes.IRETURN);
+		mv.visitMaxs(0, 0);
+		mv.visitEnd();
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+}

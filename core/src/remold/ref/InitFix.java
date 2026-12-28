@@ -796,6 +796,11 @@ public class InitFix {
 	 *         非 {@code null} 表示不触发的原因（英文，供日志）
 	 */
 	static String valueReplaySkipReason(Class<?> host, ValueTypeReplay.Field field) {
+		return valueReplaySkipReason(host, field, true);
+	}
+
+	private static String valueReplaySkipReason(Class<?> host, ValueTypeReplay.Field field,
+	                                            boolean invalidateOnDrift) {
 		if (host == null || field == null) return null;
 		ValueReplayApplied applied = valueReplayAppliedGet(host, field.name());
 		if (applied == null) return null;
@@ -804,7 +809,11 @@ public class InitFix {
 		boolean equalsChanged = !applied.equalsFingerprint().equals(field.equalsFingerprint());
 		if (ctorChanged || equalsChanged) {
 			// 构造链 / equals 指纹变化：记录失效，但本轮不写（§4 交互规则）。
-			valueReplayAppliedRemove(host, field.name());
+			// 批次预扫描（valueReplayPlannedFields）必须只读探查，不能提前删记录，
+			// 否则紧接着的 transformNow 会看到 applied == null 而在本轮误触发重放。
+			if (invalidateOnDrift) {
+				valueReplayAppliedRemove(host, field.name());
+			}
 			return "constructor or equals fingerprint changed; the applied record is invalidated"
 			       + " and the field is not replayed";
 		}
@@ -2190,6 +2199,11 @@ public class InitFix {
 							unextractable.put(f, "field is only initialized in delegating constructors");
 						} else if (rootCtorCount > 1 && fromRootCount < rootCtorCount) {
 							unextractable.put(f, "field is only initialized in " + fromRootCount + " of " + rootCtorCount + " root constructors");
+						} else {
+							String mismatch = fingerprintMismatchReason(extracts);
+							if (mismatch != null) {
+								unextractable.put(f, mismatch);
+							}
 						}
 					}
 				}
@@ -2198,31 +2212,41 @@ public class InitFix {
 
 		// 检查静态字段
 		if (!staticFields.isEmpty()) {
-			MethodNode clinit = null;
-			for (MethodNode m : classNode.methods) {
-				if ("<clinit>".equals(m.name)) {
-					clinit = m;
-					break;
-				}
+			// 编译期 ConstantValue 常量（FieldNode.value != null）在 analyzePatch 里直接由 LDC + PUTSTATIC
+			// 提取，无需依赖 <clinit> 赋值。
+			Set<String> clinitStaticFields = new LinkedHashSet<>();
+			for (String f : staticFields) {
+				FieldNode fn = fieldNodes.get(f);
+				if (fn != null && fn.value != null) continue;
+				clinitStaticFields.add(f);
 			}
-			if (clinit == null) {
-				for (String f : staticFields) {
-					unextractable.put(f, "no <clinit> found in class");
-				}
-			} else {
-				Set<String> privateMethods = new HashSet<>();
-				for (MethodNode mn : classNode.methods) {
-					if ((mn.access & Opcodes.ACC_PRIVATE) != 0) {
-						privateMethods.add(mn.name + mn.desc);
+			if (!clinitStaticFields.isEmpty()) {
+				MethodNode clinit = null;
+				for (MethodNode m : classNode.methods) {
+					if ("<clinit>".equals(m.name)) {
+						clinit = m;
+						break;
 					}
 				}
-				Map<String, String> staticReasons = new LinkedHashMap<>();
-				Map<String, FieldExtract> perField = InitFixSliceExtractor.extractFieldInits(
-					host, classNode.name, clinit, staticFields, true, privateMethods,
-					Map.of(), Map.of(), true, null, staticReasons, oracle);
-				for (String f : staticFields) {
-					if (!perField.containsKey(f)) {
-						unextractable.put(f, staticReasons.getOrDefault(f, "no field initializer found in <clinit>"));
+				if (clinit == null) {
+					for (String f : clinitStaticFields) {
+						unextractable.put(f, "no <clinit> found in class");
+					}
+				} else {
+					Set<String> privateMethods = new HashSet<>();
+					for (MethodNode mn : classNode.methods) {
+						if ((mn.access & Opcodes.ACC_PRIVATE) != 0) {
+							privateMethods.add(mn.name + mn.desc);
+						}
+					}
+					Map<String, String> staticReasons = new LinkedHashMap<>();
+					Map<String, FieldExtract> perField = InitFixSliceExtractor.extractFieldInits(
+						host, classNode.name, clinit, clinitStaticFields, true, privateMethods,
+						Map.of(), Map.of(), true, null, staticReasons, oracle);
+					for (String f : clinitStaticFields) {
+						if (!perField.containsKey(f)) {
+							unextractable.put(f, staticReasons.getOrDefault(f, "no field initializer found in <clinit>"));
+						}
 					}
 				}
 			}
@@ -2321,7 +2345,8 @@ public class InitFix {
 	 */
 	private static ValueReplayRound planValueReplay(Class<?> host, ClassDiff diff,
 	                                                Set<String> claimedFields,
-	                                                Set<String> applyTargetClasses) {
+	                                                Set<String> applyTargetClasses,
+	                                                boolean commitSideEffects) {
 		if (host == null || !valueReplayEnabled()) return ValueReplayRound.EMPTY;
 		if (diff == null || diff.oldClass == null || diff.newClass == null) return ValueReplayRound.EMPTY;
 		HierarchyTreeOracle oracle = new HierarchyTreeOracle(host.getClassLoader(), diff.newClass);
@@ -2339,14 +2364,16 @@ public class InitFix {
 		}
 		// A field handed off to another channel (@RemoldReinit / added / type-changed / L1 / ledger)
 		// must not keep an applied record that decides a later round after that channel is removed.
-		for (String claimed : claimedFields) valueReplayAppliedRemove(host, claimed);
+		if (commitSideEffects) {
+			for (String claimed : claimedFields) valueReplayAppliedRemove(host, claimed);
+		}
 		Map<String, ValueTypeReplay.Field> planned = new LinkedHashMap<>();
 		Map<String, ValueTypeReplay.Carved> carved = new LinkedHashMap<>();
 		for (Map.Entry<String, ValueTypeReplay.Field> entry : detailed.plan().fields().entrySet()) {
 			String fieldName = entry.getKey();
 			// 优先级：注解 / 新增 / 类型变化 / L1 / A 档 / 台账字段先被其它通道认领，值类型重放让位。
 			if (claimedFields.contains(fieldName)) continue;
-			String skip = valueReplaySkipReason(host, entry.getValue());
+			String skip = valueReplaySkipReason(host, entry.getValue(), commitSideEffects);
 			if (skip != null) {
 				log("Value-type replay stays idle for " + diff.newClass.name + "." + fieldName + ": " + skip);
 				continue;
@@ -2361,7 +2388,9 @@ public class InitFix {
 		for (Map.Entry<String, ValueTypeReplay.Reason> entry : detailed.plan().rejected().entrySet()) {
 			// Analysis-time rejection means the field was NOT written this round. Keeping the
 			// previous applied record would falsely skip a later round that changes the value back.
-			valueReplayAppliedRemove(host, entry.getKey());
+			if (commitSideEffects) {
+				valueReplayAppliedRemove(host, entry.getKey());
+			}
 			if (claimedFields.contains(entry.getKey())) continue;
 			rejected.put(entry.getKey(), entry.getValue());
 			String detail = detailed.plan().details().get(entry.getKey());
@@ -2394,7 +2423,7 @@ public class InitFix {
 		for (ApplyInitializerReplay.ReplayField replay : ApplyInitializerReplay.plan(host, diff).fields().values()) {
 			if (replay != null && replay.targetClass() != null) applyTargetClasses.add(replay.targetClass());
 		}
-		return planValueReplay(host, diff, claimed, applyTargetClasses).planned().keySet();
+		return planValueReplay(host, diff, claimed, applyTargetClasses, false).planned().keySet();
 	}
 
 	/** 拒绝原因统一带 §6 判决码（英文，进 PatchReport 与 transform 的 warn 出口）。 */
@@ -2521,6 +2550,12 @@ public class InitFix {
 			replaced = PENDING.remove(host);
 		}
 		if (replaced == null) return;
+		// emitPatch 在分析期提前登记了 REINIT_APPLIED；挂起补丁被新一轮替换说明它从未真正应用，
+		// 必须撤销对应记录，否则紧接着的下一轮分析会把该 @RemoldReinit 字段误判为
+		// "unchanged-initializer (skipped)" 从而永久丢弃重置。
+		for (String reinitField : replaced.plan().reinitFields().keySet()) {
+			reinitAppliedRemove(host, reinitField);
+		}
 		List<String> fields = new ArrayList<>();
 		for (FieldPatchTask task : replaced.plan().allTasks()) {
 			if (task.replay()) continue;
@@ -2634,7 +2669,7 @@ public class InitFix {
 		for (ApplyInitializerReplay.ReplayField replay : applyFields.values()) {
 			if (replay != null && replay.targetClass() != null) applyTargetClasses.add(replay.targetClass());
 		}
-		ValueReplayRound valueReplay = planValueReplay(host, diff, valueReplayClaimed, applyTargetClasses);
+		ValueReplayRound valueReplay = planValueReplay(host, diff, valueReplayClaimed, applyTargetClasses, true);
 
 		boolean hasReinit = preScannedReinit != null ? !preScannedReinit.isEmpty() : hasReinitAnnotation(newBytes);
 		if (addedStaticFields.isEmpty() && addedInstanceFields.isEmpty()

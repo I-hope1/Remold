@@ -3,6 +3,7 @@ package remold.migration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Decoupled migration outcome report (Invariant 3: holds only strings, numbers, and enums;
@@ -162,7 +163,7 @@ public final class MigrationReport {
 
 		private Builder(String className, Status status) {
 			this.className = className == null ? "" : className;
-			this.status = status;
+			this.status = Objects.requireNonNull(status, "status must not be null");
 		}
 
 		public Builder severity(FailureSeverity severity) {

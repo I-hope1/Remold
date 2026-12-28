@@ -70,6 +70,22 @@ public final class MigrationResult {
 		}
 
 		@Override
+		public boolean equals(Object o) {
+			if (this == o) return true;
+			if (!(o instanceof FieldWrite)) return false;
+			FieldWrite that = (FieldWrite) o;
+			return rawBits == that.rawBits
+				&& Objects.equals(fieldName, that.fieldName)
+				&& kind == that.kind
+				&& Objects.equals(refValue, that.refValue);
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(fieldName, kind, rawBits, refValue);
+		}
+
+		@Override
 		public String toString() {
 			return fieldName + ":" + kind + "=" + (kind == FieldKind.REFERENCE ? refValue : rawBits);
 		}
@@ -178,11 +194,11 @@ public final class MigrationResult {
 		if (this == o) return true;
 		if (!(o instanceof MigrationResult)) return false;
 		MigrationResult that = (MigrationResult) o;
-		return Objects.equals(writes.keySet(), that.writes.keySet());
+		return Objects.equals(writes, that.writes);
 	}
 
 	@Override
 	public int hashCode() {
-		return writes.keySet().hashCode();
+		return writes.hashCode();
 	}
 }

@@ -450,7 +450,7 @@ public final class McToastPresenter {
 				Object v = displayTimeMultiplierMethod.invoke(toastManager);
 				if (v instanceof Number) {
 					double d = ((Number) v).doubleValue();
-					return d > 0.0d ? d : 1.0d;
+					return Double.isFinite(d) && d > 0.0d ? d : 1.0d;
 				}
 			} catch (Throwable ignored) {
 				// 保持默认值 1.0
@@ -671,6 +671,21 @@ public final class McToastPresenter {
 				}
 				return null;
 			}
+			return defaultReturnValue(method.getReturnType());
+		}
+
+		private static Object defaultReturnValue(Class<?> returnType) {
+			if (returnType == null || !returnType.isPrimitive() || returnType == void.class) {
+				return null;
+			}
+			if (returnType == boolean.class) return Boolean.FALSE;
+			if (returnType == int.class) return 0;
+			if (returnType == long.class) return 0L;
+			if (returnType == float.class) return 0.0f;
+			if (returnType == double.class) return 0.0d;
+			if (returnType == short.class) return (short) 0;
+			if (returnType == byte.class) return (byte) 0;
+			if (returnType == char.class) return '\0';
 			return null;
 		}
 

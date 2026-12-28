@@ -135,6 +135,7 @@ public final class ModJarInspector {
 	 */
 	static String modIdFromLooseResources(ClassLoader cl) throws IOException {
 		String id = firstLooseModId(cl, "fabric.mod.json", ModJarInspector::extractModIdFromJsonString);
+		if (id == null) id = firstLooseModId(cl, "quilt.mod.json", ModJarInspector::extractModIdFromJsonString);
 		if (id == null) id = firstLooseModId(cl, "META-INF/neoforge.mods.toml", ModJarInspector::extractModIdFromTomlString);
 		if (id == null) id = firstLooseModId(cl, "META-INF/mods.toml", ModJarInspector::extractModIdFromTomlString);
 		return id;
@@ -262,9 +263,14 @@ public final class ModJarInspector {
 	 */
 	static Path quarantine(Path jarPath) {
 		try {
-			Path target = jarPath.resolveSibling(jarPath.getFileName() + QUARANTINE_SUFFIX);
+			String baseName = jarPath.getFileName() + QUARANTINE_SUFFIX;
+			Path target = jarPath.resolveSibling(baseName);
 			if (Files.exists(target)) {
-				target = jarPath.resolveSibling(jarPath.getFileName() + QUARANTINE_SUFFIX + "." + System.currentTimeMillis());
+				long ts = System.currentTimeMillis();
+				target = jarPath.resolveSibling(baseName + "." + ts);
+				for (int attempt = 1; Files.exists(target); attempt++) {
+					target = jarPath.resolveSibling(baseName + "." + ts + "-" + attempt);
+				}
 			}
 			Files.move(jarPath, target);
 			return target;

@@ -125,7 +125,7 @@ public final class ForgeEventBusRefresher implements HotswapBatchListener {
 				if (m.getDeclaringClass() == targetClass) {
 					registeredMethods.add(m);
 				}
-			} else if (!(key instanceof Class<?>) && key.getClass() == targetClass) {
+			} else if (!(key instanceof Class<?>) && targetClass.isInstance(key)) {
 				if (isRegisteredInstanceEntry(entry.getValue())) {
 					registeredInstances.add(key);
 				}
@@ -152,21 +152,24 @@ public final class ForgeEventBusRefresher implements HotswapBatchListener {
 
 		// 3. 实例订阅刷新 / 最后实例监听器移除时仅注销
 		if (!registeredInstances.isEmpty()) {
-			boolean hasInstanceMethods = hasSubscribeEventMethod(targetClass, false);
 			for (Object instance : registeredInstances) {
-				refreshInstance(bus, targetClass, instance, hasInstanceMethods, unregisterMethod, registerMethod);
+				boolean hasInstanceMethods = hasSubscribeEventMethod(instance.getClass(), false);
+				refreshInstance(bus, instance.getClass(), instance, hasInstanceMethods, unregisterMethod, registerMethod);
 			}
 		}
 
 		// 4. 此前因零实例监听方法被主动注销的存活实例：若重新加回实例 @SubscribeEvent 则恢复注册
 		List<Object> priorInstances = snapshotRemovedInstances(bus, targetClass);
-		if (!priorInstances.isEmpty() && hasSubscribeEventMethod(targetClass, false)) {
+		if (!priorInstances.isEmpty()) {
 			for (Object instance : priorInstances) {
+				if (!hasSubscribeEventMethod(instance.getClass(), false)) {
+					continue;
+				}
 				if (listeners.containsKey(instance)) {
 					clearRemovedInstance(bus, instance);
 					continue;
 				}
-				reRegisterPreviouslyRemovedInstance(bus, targetClass, instance, registerMethod);
+				reRegisterPreviouslyRemovedInstance(bus, instance.getClass(), instance, registerMethod);
 			}
 		}
 	}
@@ -406,7 +409,7 @@ public final class ForgeEventBusRefresher implements HotswapBatchListener {
 			Map<Object, Boolean> set = removedInstancesByBus.get(bus);
 			if (set == null || set.isEmpty()) return result;
 			for (Object obj : set.keySet()) {
-				if (obj != null && obj.getClass() == targetClass) {
+				if (obj != null && targetClass.isInstance(obj)) {
 					result.add(obj);
 				}
 			}

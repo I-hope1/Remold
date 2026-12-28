@@ -5,7 +5,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Predicate;
@@ -219,21 +218,63 @@ public final class IdeaRunConfigGenerator {
                 replaceTokens(tokens, value -> value.startsWith(prefix), quotePortable(arg, rootDir));
                 continue;
             }
-            List<String> originals = new ArrayList<>();
-            originals.add(arg);
-            // "--add-opens <value>" is one setting: the flag alone being present proves nothing.
-            if (PAIRED_OPTIONS.contains(arg) && i + 1 < args.size()) {
-                originals.add(args.get(++i));
+            PairedOption wanted = pairedOption(args, i);
+            if (wanted != null) {
+                // Both --flag=value and --flag value denote the same setting.
+                String key = makePortable(wanted.key(), rootDir);
+                if (!deduplicatePairedOption(tokens, key, rootDir)) {
+                    for (int j = 0; j < wanted.width(); j++) {
+                        tokens.add(quotePortable(args.get(i + j), rootDir));
+                    }
+                }
+                i += wanted.width() - 1;
+                continue;
             }
-            List<String> wanted = new ArrayList<>(originals.size());
-            for (String original : originals) wanted.add(makePortable(original, rootDir));
-            List<String> present = new ArrayList<>(tokens.size());
-            for (String token : tokens) present.add(makePortable(unquote(token), rootDir));
-            if (Collections.indexOfSubList(present, wanted) < 0) {
-                for (String original : originals) tokens.add(quotePortable(original, rootDir));
+            String portableArg = makePortable(arg, rootDir);
+            if (tokens.stream().noneMatch(token -> makePortable(unquote(token), rootDir).equals(portableArg))) {
+                tokens.add(quotePortable(arg, rootDir));
             }
         }
         return tokens;
+    }
+
+    private record PairedOption(String key, int width) {}
+
+    /** A canonical comparison key, without changing how the option is spelled on disk. */
+    private static PairedOption pairedOption(List<String> args, int i) {
+        String arg = args.get(i);
+        int equals = arg.indexOf('=');
+        if (equals >= 0 && PAIRED_OPTIONS.contains(arg.substring(0, equals))) {
+            return new PairedOption(arg, 1);
+        }
+        // Do not consume the next flag as a value for an incomplete option.
+        if (PAIRED_OPTIONS.contains(arg) && i + 1 < args.size() && !args.get(i + 1).startsWith("-")) {
+            return new PairedOption(arg + "=" + args.get(i + 1), 2);
+        }
+        return null;
+    }
+
+    private static boolean deduplicatePairedOption(List<String> tokens, String key, File rootDir) {
+        List<String> decoded = new ArrayList<>(tokens.size());
+        for (String token : tokens) decoded.add(unquote(token));
+        boolean found = false;
+        for (int i = 0; i < decoded.size();) {
+            PairedOption present = pairedOption(decoded, i);
+            if (present == null) {
+                i++;
+            } else if (makePortable(present.key(), rootDir).equals(key)) {
+                if (found) {
+                    tokens.subList(i, i + present.width()).clear();
+                    decoded.subList(i, i + present.width()).clear();
+                } else {
+                    found = true;
+                    i += present.width();
+                }
+            } else {
+                i += present.width();
+            }
+        }
+        return found;
     }
 
     private static boolean isRemoldAgent(String arg) {

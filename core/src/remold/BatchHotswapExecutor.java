@@ -1560,8 +1560,8 @@ final class BatchHotswapExecutor {
 	 * 谁派发谁创建，随任务一起捕获，执行时只读自己那一份。
 	 */
 	static final class ReloadRound {
-		/** 本轮已经跑过的实现键：{@code internalOwner#name#desc}。 */
-		final Set<String> invoked = ConcurrentHashMap.newKeySet();
+		/** 本轮已经跑过的实现键：定义类加载器身份 + {@code internalOwner#name#desc}。 */
+		final Set<ReloadImplementationKey> invoked = ConcurrentHashMap.newKeySet();
 
 		/**
 		 * 本轮"某个实例的某个实例方法"已经跑过 {@code @OnReload}。用 {@link IdentityHashMap} 按对象
@@ -1624,12 +1624,26 @@ final class BatchHotswapExecutor {
 		return false;
 	}
 
-	/** 一个方法的"实现"键：{@code owner#name#desc}（owner 用内部名，避免点/斜杠两种写法分裂）。 */
-	private static String implementationKey(Class<?> owner, Method m) {
+	/** 同名类在不同定义类加载器中是不同的实现；类加载器必须按身份比较。 */
+	private record ReloadImplementationKey(ClassLoader loader, String signature) {
+		@Override
+		public boolean equals(Object other) {
+			return other instanceof ReloadImplementationKey key
+			       && loader == key.loader && signature.equals(key.signature);
+		}
+
+		@Override
+		public int hashCode() {
+			return 31 * System.identityHashCode(loader) + signature.hashCode();
+		}
+	}
+
+	/** 一个方法的"实现"键：定义类加载器身份 + {@code owner#name#desc}。 */
+	private static ReloadImplementationKey implementationKey(Class<?> owner, Method m) {
 		// 用 MethodType 拿 JVM 描述符：这里的 Type 是 java.lang.reflect.Type（同一文件里有 reflector 用），
 		// 直接用 ASM 的 Type.getMethodDescriptor 会被遮蔽。
 		String desc = MethodType.methodType(m.getReturnType(), m.getParameterTypes()).toMethodDescriptorString();
-		return Names.internal(owner.getName()) + "#" + m.getName() + "#" + desc;
+		return new ReloadImplementationKey(owner.getClassLoader(), Names.internal(owner.getName()) + "#" + m.getName() + "#" + desc);
 	}
 
 	/** 跨类的实例回调键：{@code name+desc}。父类/子类同名覆写共用它，用于"同一实例只跑一次"。 */
@@ -1658,7 +1672,7 @@ final class BatchHotswapExecutor {
 	 * （Kotlin 的 {@code object} 转发器调 {@code Foo.reload()}，{@code companion object} 的转发器调
 	 * {@code Foo$Companion.reload()}）。有其它指令（算术、字段写、分支）就不是转发器，绝不按名字猜。</p>
 	 */
-	private static String forwarderTargetKey(Class<?> clazz, Method m) {
+	private static ReloadImplementationKey forwarderTargetKey(Class<?> clazz, Method m) {
 		if (m.getParameterCount() != 0) return null;
 		byte[] bytes = RemoldAgent.getRuntimeBytecode(clazz.getName());
 		if (bytes == null) return null;
@@ -1696,7 +1710,7 @@ final class BatchHotswapExecutor {
 				}
 			}
 			if (invokes != 1 || calleeOwner == null) return null;
-			return calleeOwner + "#" + m.getName() + "#" + desc;
+			return new ReloadImplementationKey(clazz.getClassLoader(), calleeOwner + "#" + m.getName() + "#" + desc);
 		}
 		return null;
 	}
@@ -1745,8 +1759,8 @@ final class BatchHotswapExecutor {
 			// @JvmStatic 转发器：方法体只是"取单例/伴生对象 → 调同名同描述符的方法"。它的目标才是实现，
 			// 两边共用一个实现键，因此只执行一次（见 ReloadRound.invoked 的注释）。
 			Class<?> declaringClass = m.getDeclaringClass();
-			String forwardKey = forwarderTargetKey(declaringClass, m);
-			String ownKey = implementationKey(declaringClass, m);
+			ReloadImplementationKey forwardKey = forwarderTargetKey(declaringClass, m);
+			ReloadImplementationKey ownKey = implementationKey(declaringClass, m);
 			if (forwardKey != null && !round.invoked.add(forwardKey)) {
 				if (DEBUG) log("[Reload] Skipping @OnReload static forwarder " + m.getName()
 				               + " on " + clazz.getName() + ": its target already ran this round");

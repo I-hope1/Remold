@@ -199,6 +199,9 @@ final class InitFixSliceExtractor {
 
 			int stackSize = frame.getStackSize();
 			if (isStatic ? stackSize < 1 : stackSize < 2) {
+				perFieldCollected.remove(f.name);
+				perFieldProtected.remove(f.name);
+				refusedFields.add(f.name);
 				InitFixSafetyGate.recordReason(outReasons, f.name,
 				 "unexpected stack shape at the write site in " + method.name + method.desc);
 				continue;
@@ -244,6 +247,9 @@ final class InitFixSliceExtractor {
 
 			if (unsafeReason != null) {
 				Diag.warn("Field '" + f.name + "' initialization skipped: " + unsafeReason);
+				perFieldCollected.remove(f.name);
+				perFieldProtected.remove(f.name);
+				refusedFields.add(f.name);
 				InitFixSafetyGate.recordReason(outReasons, f.name,
 				 InitFix.UNEXPRESSIBLE_INIT_PREFIX + " in " + method.name + method.desc
 				 + ": " + unsafeReason);

@@ -1,6 +1,7 @@
 package remold.ref;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
@@ -13,6 +14,7 @@ class StageBInstanceCacheTest {
 
 	private static final class Dummy { }
 
+	@BeforeEach
 	@AfterEach
 	void cleanUp() {
 		StageBInstanceCache.clear();

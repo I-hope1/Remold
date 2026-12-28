@@ -216,7 +216,10 @@ final class MixinBytecodeOverlay {
 			if (!(configsObject instanceof List)) {
 				return false;
 			}
-			List<?> configs = (List<?>) configsObject;
+			List<?> configs;
+			synchronized (configsObject) {
+				configs = new ArrayList<>((List<?>) configsObject);
+			}
 			boolean patched = false;
 			for (Object config : configs) {
 				Field field = findField(config.getClass(), "service");

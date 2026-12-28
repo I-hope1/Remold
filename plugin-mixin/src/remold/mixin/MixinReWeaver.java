@@ -149,7 +149,8 @@ public final class MixinReWeaver {
 	}
 
 	private static boolean isIllegalClassLoadError(Throwable t) {
-		for (Throwable cur = t; cur != null; cur = cur.getCause()) {
+		java.util.Set<Throwable> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+		for (Throwable cur = t; cur != null && seen.add(cur); cur = cur.getCause()) {
 			if ("IllegalClassLoadError".equals(cur.getClass().getSimpleName())) {
 				return true;
 			}

@@ -114,6 +114,9 @@ public class AssetReloaderTest {
 		assertEquals("block/boom", SoundReloader.soundName(Paths.get("mods/example/sounds/block/boom.wav")));
 		assertNull(SoundReloader.soundName(Paths.get("music/game1.ogg")));
 		assertNull(SoundReloader.soundName(null));
+		// U+0130 lowercases into two chars, so any index taken from the folded copy shifts the key.
+		assertEquals("shoot", SoundReloader.soundName(
+			Paths.get("").toAbsolutePath().resolve("m\u0130nd").resolve("sounds").resolve("shoot.ogg")));
 	}
 
 	@Test
@@ -123,6 +126,9 @@ public class AssetReloaderTest {
 		assertEquals("boss/boss1", MusicReloader.musicName(Paths.get("mods/example/music/boss/boss1.mp3")));
 		assertNull(MusicReloader.musicName(Paths.get("sounds/shoot.ogg")));
 		assertNull(MusicReloader.musicName(null));
+		// U+0130 lowercases into two chars, so any index taken from the folded copy shifts the key.
+		assertEquals("game1", MusicReloader.musicName(
+			Paths.get("").toAbsolutePath().resolve("m\u0130nd").resolve("music").resolve("game1.ogg")));
 	}
 
 	@Test

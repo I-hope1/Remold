@@ -1,7 +1,6 @@
 package remold;
 
 import org.junit.jupiter.api.Test;
-import remold.util.RoundSkips;
 
 import java.lang.instrument.ClassDefinition;
 import java.lang.instrument.Instrumentation;
@@ -153,7 +152,7 @@ class RemoldAgentSafetyGuardsTest {
 		oldEffectiveBytes.put("java.lang.String", new byte[]{ 0 });
 		Map<String, Path> retryCandidates = new LinkedHashMap<>();
 		retryCandidates.put("java.lang.String", Path.of("String.class"));
-		RoundSkips skips = new RoundSkips();
+		RemoldAgent.RoundSkips skips = new RemoldAgent.RoundSkips();
 
 		int dropped = RemoldAgent.abortRoundForAnnotationDefault(
 			"pkg.ChangedAnn", "value: 1 -> 2",

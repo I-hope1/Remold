@@ -135,7 +135,7 @@ flowchart TD
 
 ### 4.4 运行时残留制品隔离契约 (`plugin-fabric`)
 为了防止开发者曾经手动运行过 `jar` 任务或从旧配置残留了 JAR：
-1. **元数据提取**：监控路径装配完成时（`HotswapPlugin.onWatchPathsChanged`），从监听路径中的 `fabric.mod.json` 或 `META-INF/neoforge.mods.toml` / `META-INF/mods.toml` 读取当前开发项目的唯一标识符（`id` / `modId`）；
+1. **元数据提取**：监控路径装配完成时（`HotswapPlugin.onWatchPathsChanged`），从监听路径中的 `fabric.mod.json` 或 `META-INF/neoforge.mods.toml` / `META-INF/mods.toml` 读取当前开发项目的唯一标识符（`id` / `modId`）；监听路径里没有元数据时，只从 agent classpath 上的**散装目录**兜底读取，依赖 JAR 自带的元数据不参与判定；
 2. **零文件锁极速探测**：通过 `java.util.zip.ZipFile`（短连接即开即关，不产生 Windows 文件锁）极速遍历 `run/mods/*.jar` 的根目录元数据；
 3. **就地隔离（不是只报警）**：一旦发现 `run/mods/` 中存在同名 `modId` 的静态 JAR，把它重命名为
    `<name>.jar.remold-disabled`（**只改名、不删除**，改回原名即可恢复），并打印高可见度黄色警告说明改了什么、为什么、怎么恢复。

@@ -929,26 +929,38 @@ public final class AnonClassAligner {
 			}
 		}
 		if (matchedNewToOld != null && !matchedNewToOld.isEmpty()) {
+			Map<String, String> hostRenames  = HOST_RENAMES.get();
+			Map<String, String> effectiveMap = renameMap;
+			if (hostRenames != null && !hostRenames.isEmpty()) {
+				// 与实际字节重写（byteMap = renameMap + HOST_RENAMES）保持一致：
+				// 外层匿名类被对齐回旧槽位（如 Host$4 -> Host$3）时，内层嵌套类的 this$0 原始描述符仍指向
+				// 编译期宿主 LHost$4;，需带上 HOST_RENAMES 才能准确反映改写后的最终字段布局。
+				effectiveMap = new LinkedHashMap<>(renameMap);
+				effectiveMap.putAll(hostRenames);
+			}
 			org.objectweb.asm.commons.Remapper remapper =
-			 new org.objectweb.asm.commons.SimpleRemapper(renameMap);
+			 new org.objectweb.asm.commons.SimpleRemapper(effectiveMap);
 			for (Map.Entry<AnonInfo, AnonInfo> e : matchedNewToOld.entrySet()) {
 				verifyFieldLayoutAfterRename(remapper, hostSlash, e.getKey(), e.getValue());
 			}
 		}
 	}
 
-	/** 改名后布局校验：新字段描述符经最终 renameMap 改写后，必须等于旧字段描述符。 */
+	/** 改名后布局校验：新字段描述符经最终 renameMap（含宿主链改名）改写后，必须等于旧字段描述符。 */
 	private static void verifyFieldLayoutAfterRename(org.objectweb.asm.commons.Remapper remapper,
 	                                                 String hostSlash, AnonInfo n, AnonInfo o) {
-		Map<String, String> newByName = new HashMap<>();
+		Map<String, String> rawNewByName = new HashMap<>();
+		Map<String, String> newByName    = new HashMap<>();
 		for (LayoutGate.FieldInfo fi : n.rawFieldInfos) {
+			rawNewByName.put(fi.name(), fi.desc());
 			newByName.put(fi.name(), remapper.mapDesc(fi.desc()));
 		}
 		for (LayoutGate.FieldInfo fi : o.rawFieldInfos) {
 			String rewritten = newByName.get(fi.name());
 			if (rewritten != null && !rewritten.equals(fi.desc())) {
+				String rawNew = rawNewByName.get(fi.name());
 				throw new AlignmentRejectedException(hostSlash,
-				 "post-rename field layout mismatch on field '" + fi.name() + "': new '" + fi.desc()
+				 "post-rename field layout mismatch on field '" + fi.name() + "': new '" + rawNew
 				 + "' rewrites to '" + rewritten + "' but old is '" + fi.desc()
 				 + "' — the field's anonymous-class type does not survive renaming, so this host group"
 				 + " cannot be redefined safely. The host group is rejected; hot-swap again or restart"

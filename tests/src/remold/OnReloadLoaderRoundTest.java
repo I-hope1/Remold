@@ -56,7 +56,7 @@ class OnReloadLoaderRoundTest {
     private static void round(ClassDefinition... defs) {
         List<Runnable> queue = new ArrayList<>();
         RemoldAgent.setMainThreadDispatcher(queue::add);
-        RemoldAgent.processAnnotations(List.of(defs));
+        RemoldAgent.processAnnotations(java.util.Arrays.asList(defs));
         assertEquals(defs.length, queue.size());
         queue.forEach(Runnable::run);
     }

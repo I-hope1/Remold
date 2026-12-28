@@ -4,6 +4,10 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.gradle.api.Project;
@@ -29,19 +33,8 @@ public final class IdeaRunConfigGenerator {
             ideaRunDir.mkdirs();
         }
 
-        StringBuilder jvmArgsBuilder = new StringBuilder();
-        for (String arg : conf.getJvmArgs()) {
-            if (jvmArgsBuilder.length() > 0) jvmArgsBuilder.append(' ');
-            jvmArgsBuilder.append(makePortable(arg, rootDir));
-        }
-        String portableJvmArgs = jvmArgsBuilder.toString();
-
-        StringBuilder appArgsBuilder = new StringBuilder();
-        for (String arg : conf.getAppArgs()) {
-            if (appArgsBuilder.length() > 0) appArgsBuilder.append(' ');
-            appArgsBuilder.append(makePortable(arg, rootDir));
-        }
-        String portableAppArgs = appArgsBuilder.toString();
+        String portableJvmArgs = joinPortable(conf.getJvmArgs(), rootDir);
+        String portableAppArgs = joinPortable(conf.getAppArgs(), rootDir);
 
         String jrePath = conf.getExecutableHome() != null ? conf.getExecutableHome().replace('\\', '/') : "";
         boolean hasCustomJre = !jrePath.isEmpty();
@@ -167,9 +160,11 @@ public final class IdeaRunConfigGenerator {
                 }
 
                 if (match != null) {
-                    String existing = match.group(1);
-                    String updated = mergeJvmArgs(rootDir, conf, existing);
-                    if (!updated.equals(existing)) {
+                    // The attribute text is XML-escaped: merge the decoded value, escape once on write.
+                    List<String> existing = tokenize(xmlUnescape(match.group(1)));
+                    List<String> merged = mergeJvmArgs(rootDir, conf, existing);
+                    if (!merged.equals(existing)) {
+                        String updated = String.join(" ", merged);
                         content = content.replace(match.group(0),
                                 "<option name=\"" + optionName + "\" value=\"" + xmlEscape(updated) + "\"/>");
                         modified = true;
@@ -198,38 +193,172 @@ public final class IdeaRunConfigGenerator {
         }
     }
 
-    /** Merge the Remold JVM arguments into an IDE VM-options string, staying duplicate-free. */
-    private static String mergeJvmArgs(File rootDir, RemoldResolvedConfig conf, String existing) {
-        Pattern agentRegex = Pattern.compile("(?:^|\\s)-javaagent:[^\\s=]+remold-agent\\.jar[^\\s]*");
-        String updated = existing;
-        for (String arg : conf.getJvmArgs()) {
-            String portableArg = makePortable(arg, rootDir);
-            if (arg.startsWith("-javaagent:") && arg.contains("remold-agent.jar")) {
-                Matcher am = agentRegex.matcher(updated);
-                if (am.find()) {
-                    updated = am.replaceAll(Matcher.quoteReplacement(" " + portableArg)).trim();
-                } else if (!updated.contains(portableArg)) {
-                    updated = !updated.trim().isEmpty() ? updated + " " + portableArg : portableArg;
+    private static final String[] SINGLE_VALUE_PREFIXES = {
+            "-Dremold.plugin.jars=", "-Dremold.plugins=", "-Dremold.build_mode=", "-Dfabric.classPathGroups="
+    };
+
+    private static final Set<String> PAIRED_OPTIONS = Set.of(
+            "--add-opens", "--add-exports", "--add-reads", "--add-modules", "--patch-module");
+
+    /**
+     * Merge the Remold JVM arguments into the tokens of an IDE VM-options string, staying duplicate-free.
+     * Tokens that are not replaced keep their original quoting.
+     */
+    private static List<String> mergeJvmArgs(File rootDir, RemoldResolvedConfig conf, List<String> existing) {
+        List<String> tokens = new ArrayList<>(existing);
+        List<String> args = conf.getJvmArgs();
+        for (int i = 0; i < args.size(); i++) {
+            String arg = args.get(i);
+            if (isRemoldAgent(arg)) {
+                replaceTokens(tokens, IdeaRunConfigGenerator::isRemoldAgent, quotePortable(arg, rootDir));
+                continue;
+            }
+            String prefix = singleValuePrefix(arg);
+            if (prefix != null) {
+                replaceTokens(tokens, value -> value.startsWith(prefix), quotePortable(arg, rootDir));
+                continue;
+            }
+            PairedOption wanted = pairedOption(args, i);
+            if (wanted != null) {
+                // Both --flag=value and --flag value denote the same setting.
+                String key = makePortable(wanted.key(), rootDir);
+                if (!deduplicatePairedOption(tokens, key, rootDir)) {
+                    for (int j = 0; j < wanted.width(); j++) {
+                        tokens.add(quotePortable(args.get(i + j), rootDir));
+                    }
                 }
-            } else if (arg.startsWith("-Dremold.plugin.jars=")) {
-                updated = replaceOption(updated, "-Dremold\\.plugin\\.jars=[^\\s]*", portableArg);
-            } else if (arg.startsWith("-Dremold.plugins=")) {
-                updated = replaceOption(updated, "-Dremold\\.plugins=[^\\s]*", portableArg);
-            } else if (arg.startsWith("-Dremold.build_mode=")) {
-                updated = replaceOption(updated, "-Dremold\\.build_mode=[^\\s]*", portableArg);
-            } else if (arg.startsWith("-Dfabric.classPathGroups=")) {
-                updated = replaceOption(updated, "-Dfabric\\.classPathGroups=[^\\s]*", portableArg);
-            } else if (!updated.contains(portableArg) && !updated.contains(arg)) {
-                updated = !updated.trim().isEmpty() ? updated + " " + portableArg : portableArg;
+                i += wanted.width() - 1;
+                continue;
+            }
+            String portableArg = makePortable(arg, rootDir);
+            if (tokens.stream().noneMatch(token -> makePortable(unquote(token), rootDir).equals(portableArg))) {
+                tokens.add(quotePortable(arg, rootDir));
             }
         }
-        return updated;
+        return tokens;
     }
 
-    private static String replaceOption(String current, String optionRegex, String value) {
-        Matcher matcher = Pattern.compile("(?:^|\\s)" + optionRegex).matcher(current);
-        String updated = matcher.find() ? matcher.replaceAll("").trim() : current;
-        return !updated.trim().isEmpty() ? updated + " " + value : value;
+    private record PairedOption(String key, int width) {}
+
+    /** A canonical comparison key, without changing how the option is spelled on disk. */
+    private static PairedOption pairedOption(List<String> args, int i) {
+        String arg = args.get(i);
+        int equals = arg.indexOf('=');
+        if (equals >= 0 && PAIRED_OPTIONS.contains(arg.substring(0, equals))) {
+            return new PairedOption(arg, 1);
+        }
+        // Do not consume the next flag as a value for an incomplete option.
+        if (PAIRED_OPTIONS.contains(arg) && i + 1 < args.size() && !args.get(i + 1).startsWith("-")) {
+            return new PairedOption(arg + "=" + args.get(i + 1), 2);
+        }
+        return null;
+    }
+
+    private static boolean deduplicatePairedOption(List<String> tokens, String key, File rootDir) {
+        List<String> decoded = new ArrayList<>(tokens.size());
+        for (String token : tokens) decoded.add(unquote(token));
+        boolean found = false;
+        for (int i = 0; i < decoded.size();) {
+            PairedOption present = pairedOption(decoded, i);
+            if (present == null) {
+                i++;
+            } else if (makePortable(present.key(), rootDir).equals(key)) {
+                if (found) {
+                    tokens.subList(i, i + present.width()).clear();
+                    decoded.subList(i, i + present.width()).clear();
+                } else {
+                    found = true;
+                    i += present.width();
+                }
+            } else {
+                i += present.width();
+            }
+        }
+        return found;
+    }
+
+    private static boolean isRemoldAgent(String arg) {
+        return arg.startsWith("-javaagent:") && arg.contains("remold-agent.jar");
+    }
+
+    private static String singleValuePrefix(String arg) {
+        for (String prefix : SINGLE_VALUE_PREFIXES) {
+            if (arg.startsWith(prefix)) return prefix;
+        }
+        return null;
+    }
+
+    /** Replace the first matching token in place (or append), dropping any further matches. */
+    private static void replaceTokens(List<String> tokens, Predicate<String> matches, String replacement) {
+        int at = -1;
+        for (int i = 0; i < tokens.size(); i++) {
+            if (!matches.test(unquote(tokens.get(i)))) continue;
+            if (at < 0) {
+                at = i;
+                tokens.set(i, replacement);
+            } else {
+                tokens.remove(i--);
+            }
+        }
+        if (at < 0) tokens.add(replacement);
+    }
+
+    private static String joinPortable(List<String> args, File rootDir) {
+        List<String> quoted = new ArrayList<>(args.size());
+        for (String arg : args) quoted.add(quotePortable(arg, rootDir));
+        return String.join(" ", quoted);
+    }
+
+    /**
+     * Portable form of {@code arg}, quoted according to the original text: whitespace hidden behind
+     * {@code $PROJECT_DIR$} reappears once the IDE expands the macro.
+     */
+    private static String quotePortable(String arg, File rootDir) {
+        String portable = makePortable(arg, rootDir);
+        boolean hasSpace = arg.chars().anyMatch(Character::isWhitespace);
+        return hasSpace && quoteArg(portable).equals(portable) ? "\"" + portable + "\"" : quoteArg(portable);
+    }
+
+    /** Quote an argument for an IDEA parameters string, which splits on unquoted whitespace. */
+    static String quoteArg(String arg) {
+        boolean needsQuotes = arg.isEmpty()
+                || arg.indexOf('"') >= 0
+                || arg.chars().anyMatch(Character::isWhitespace);
+        return needsQuotes ? "\"" + arg.replace("\"", "\\\"") + "\"" : arg;
+    }
+
+    /** Split a parameters string on unquoted whitespace, keeping each token's raw text. */
+    static List<String> tokenize(String params) {
+        List<String> tokens = new ArrayList<>();
+        Matcher matcher = TOKEN.matcher(params);
+        while (matcher.find()) tokens.add(matcher.group());
+        return tokens;
+    }
+
+    private static String unquote(String token) {
+        return UNESCAPED_QUOTE.matcher(token).replaceAll("").replace("\\\"", "\"");
+    }
+
+    private static final Pattern TOKEN = Pattern.compile(
+            "(?:\\\\\"|\"(?:\\\\\"|[^\"])*\"?|[^\\s\"])+");
+    private static final Pattern UNESCAPED_QUOTE = Pattern.compile("(?<!\\\\)\"");
+    private static final Pattern XML_ENTITY = Pattern.compile("&(quot|apos|lt|gt|amp|#[0-9]+|#x[0-9a-fA-F]+);");
+
+    static String xmlUnescape(String s) {
+        return XML_ENTITY.matcher(s).replaceAll(result -> {
+            String name = result.group(1);
+            String decoded = switch (name) {
+                case "quot" -> "\"";
+                case "apos" -> "'";
+                case "lt" -> "<";
+                case "gt" -> ">";
+                case "amp" -> "&";
+                default -> Character.toString(name.startsWith("#x")
+                        ? Integer.parseInt(name.substring(2), 16)
+                        : Integer.parseInt(name.substring(1)));
+            };
+            return Matcher.quoteReplacement(decoded);
+        });
     }
 
     public static String xmlEscape(String s) {

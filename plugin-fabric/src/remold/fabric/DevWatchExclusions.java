@@ -20,7 +20,11 @@ public final class DevWatchExclusions {
 	/** 该路径是否属于"开发期不应监听"的目录（当前仅 Minecraft 的 {@code mods} 段，{@code run/mods} 已包含在内）。 */
 	public static boolean isIgnored(Path path) {
 		if (path == null) return false;
-		String norm = path.toString().replace('\\', '/');
-		return norm.contains("/mods/");
+		for (Path part : path) {
+			if ("mods".equals(part.toString())) {
+				return true;
+			}
+		}
+		return false;
 	}
 }

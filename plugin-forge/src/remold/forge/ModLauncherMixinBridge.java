@@ -119,6 +119,7 @@ public final class ModLauncherMixinBridge implements BytecodeTransformerBridge {
 			} catch (Throwable t) {
 				resolverFailed = true;
 				reportOnce("<resolver>", "[Forge/NeoForge] Unable to resolve Mixin transformer across ClassLoader", t);
+				reportOpensHintOnce(t);
 			}
 		}
 

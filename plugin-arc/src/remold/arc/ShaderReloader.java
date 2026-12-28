@@ -198,6 +198,8 @@ public final class ShaderReloader {
 	}
 
 	private static boolean recompile(Shader target, String vertName, String fragName) {
+		Shader fresh = null;
+		boolean transferred = false;
 		try {
 			Fi vert = Shaders.getShaderFi(vertName + ".vert");
 			Fi frag = Shaders.getShaderFi(fragName + ".frag");
@@ -206,15 +208,22 @@ public final class ShaderReloader {
 				return false;
 			}
 
-			Shader fresh = new Shader(vert.readString(), frag.readString());
+			fresh = new Shader(vert.readString(), frag.readString());
 			int oldProgram = programField.getInt(target);
 			int oldVertex = vertexHandleField.getInt(target);
 			int oldFragment = fragmentHandleField.getInt(target);
 
 			copyState(fresh, target);
+			transferred = true;
 			disposeOld(oldProgram, oldVertex, oldFragment);
 			return true;
 		} catch (Throwable t) {
+			if (fresh != null && !transferred) {
+				try {
+					fresh.dispose();
+				} catch (Throwable ignored) {
+				}
+			}
 			Log.err("[Remold-Arc] Failed to compile shader " + vertName + ".vert / " + fragName + ".frag", t);
 			return false;
 		}
@@ -242,8 +251,11 @@ public final class ShaderReloader {
 	private static void copyIntMap(Field field, Shader from, Shader to) throws IllegalAccessException {
 		ObjectIntMap source = (ObjectIntMap) field.get(from);
 		ObjectIntMap destination = (ObjectIntMap) field.get(to);
+		if (destination == null) return;
 		destination.clear();
-		destination.putAll(source);
+		if (source != null) {
+			destination.putAll(source);
+		}
 	}
 
 	private static void setSource(Field field, Shader from, Shader to) {

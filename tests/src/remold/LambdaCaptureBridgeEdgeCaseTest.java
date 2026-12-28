@@ -1,6 +1,7 @@
 package remold;
 
 import org.junit.jupiter.api.Test;
+import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
@@ -14,6 +15,8 @@ import org.objectweb.asm.tree.LineNumberNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -185,6 +188,58 @@ class LambdaCaptureBridgeEdgeCaseTest {
 
 		assertNull(LambdaCaptureBridge.planBridge(oldInfo, newInfo, cn),
 			"final field written at multiple PUTFIELD sites in <init> must not be treated as unconditionally equal to param");
+	}
+
+	@Test
+	void foldSlotRejectsFutureParameterStore() throws IOException {
+		MethodNode host = compiledHost("futureParameterStore");
+		assertNull(planAddedIntCapture(host, 2, 2, false),
+			"the later assignment to input must not replace its earlier argument value");
+	}
+
+	@Test
+	void foldSlotRejectsConditionalParameterStore() throws IOException {
+		MethodNode host = compiledHost("conditionalParameterStore");
+		assertNull(planAddedIntCapture(host, 3, 3, false),
+			"the sole explicit store need not execute on paths reaching the load");
+	}
+
+	@Test
+	void foldSlotAcceptsDominatingStraightLineParameterStore() throws IOException {
+		MethodNode host = compiledHost("dominatingParameterStore");
+		LambdaCaptureBridge.ParamSource[] plan = planAddedIntCapture(host, 2, 2, false);
+		assertNotNull(plan, "a proven constant assignment before both loads remains foldable");
+		assertEquals(LambdaCaptureBridge.ParamSource.CONST, plan[1].kind);
+		assertEquals(10, plan[1].constant);
+	}
+
+	// These fixtures are compiled by the test toolchain, not hand-assembled.
+	private static Runnable futureParameterStore(String tag, int input) {
+		int added = input + input;
+		input = 5;
+		return () -> System.out.println(tag + added);
+	}
+
+	private static Runnable conditionalParameterStore(String tag, int input, boolean change) {
+		if (change) input = 5;
+		int added = input + input;
+		return () -> System.out.println(tag + added);
+	}
+
+	private static Runnable dominatingParameterStore(String tag, int input) {
+		input = 5;
+		int added = input + input;
+		return () -> System.out.println(tag + added);
+	}
+
+	private static MethodNode compiledHost(String name) throws IOException {
+		try (InputStream in = LambdaCaptureBridgeEdgeCaseTest.class
+			.getResourceAsStream("LambdaCaptureBridgeEdgeCaseTest.class")) {
+			assertNotNull(in);
+			ClassNode cn = new ClassNode();
+			new ClassReader(in).accept(cn, 0);
+			return cn.methods.stream().filter(m -> m.name.equals(name)).findFirst().orElseThrow();
+		}
 	}
 
 	// ------------------------------------------------------------------ fixtures

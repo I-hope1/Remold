@@ -124,7 +124,12 @@ import static remold.MountManager.*;
  */
 public class RemoldAgent {
 	//region Configuration Fields
-	public static boolean      DEBUG              = Boolean.parseBoolean(System.getenv("remold.agent.debug"));
+	/**
+	 * 调试日志开关：与其它开关一致认系统属性（{@code -Dremold.agent.debug=true}），
+	 * 并保留历史的环境变量写法（{@code remold.agent.debug} / {@code REMOLD_AGENT_DEBUG}）。
+	 * 此前只读环境变量，脚本里写的 {@code -Dremold.agent.debug=...} 会被静默忽略。
+	 */
+	public static boolean      DEBUG              = debugProp();
 	public static boolean      UCP_APPEND         = Boolean.parseBoolean(System.getProperty("remold.agent.ucp_append", "true"));
 	/**
 	 * Class/jar 文件监控防抖时间窗口（毫秒）。
@@ -1700,6 +1705,18 @@ public class RemoldAgent {
 		String v = System.getProperty(primary);
 		if (v == null && alias != null) v = System.getProperty(alias);
 		return v == null ? def : Boolean.parseBoolean(v.trim());
+	}
+
+	/**
+	 * 调试开关：系统属性优先，其次环境变量（兼容历史 {@code env remold.agent.debug=true} 写法）。
+	 *
+	 * <p><b>注意</b>：与 {@link #boolProp} 一样在类初始化期被调用，不得打日志。</p>
+	 */
+	static boolean debugProp() {
+		String v = System.getProperty("remold.agent.debug");
+		if (v == null) v = System.getenv("remold.agent.debug");
+		if (v == null) v = System.getenv("REMOLD_AGENT_DEBUG");
+		return v != null && Boolean.parseBoolean(v.trim());
 	}
 
 	static int intProp(String primary, String alias, int def) {

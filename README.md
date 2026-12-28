@@ -127,7 +127,7 @@ apply from: "https://raw.githubusercontent.com/I-hope1/Remold/v${remoldRef}/remo
 | `-Dremold.agent.diff_log` | `true` | 打印字节码成员/指令级结构差异调试日志（设为 `false` 可关闭；Gradle DSL：`diffLog`） |
 | `-Dremold.path.libtool` | 自动解析 | 指定本地 `libtool` 原生库绝对路径（用于跳过内嵌释放；Gradle DSL：`libtoolPath`） |
 
-其余安全门开关（`layout_gate`、`anon_align`、`anon_strict`、`local_class_guard`、`offset_strict` 等）见 [`AGENTS.md`](AGENTS.md) 与 [`docs/status.md`](docs/status.md)。
+其余安全门开关（`layout_gate`、`anon_layout_gate`、`anon_align`、`anon_strict`、`local_class_guard`、`offset_strict` 等）见 [`docs/topology/06-runtime-and-perf.md`](docs/topology/06-runtime-and-perf.md) §4 与 [`docs/status.md`](docs/status.md)。
 
 ---
 
@@ -158,9 +158,9 @@ apply from: "https://raw.githubusercontent.com/I-hope1/Remold/v${remoldRef}/remo
 | 主题 | 文档 |
 |:--|:--|
 | Mixin 热更子系统（8 篇：类加载器权威 / 准入与覆盖层 / 重织入与成员对齐 / 结构契约 / 合成类闸门 / 走查 / 运行期诊断 / 决策台账） | [`docs/mixin/01..08`](docs/mixin/01-invariants-and-classloader-authority.md) |
-| 匿名类拓扑对齐（准入、层级交错流水线、置信梯队、布局门、Lambda 捕获桥、枚举扩展边界、孤儿体保留、JIT 清空尾延迟） | [`docs/topology/01..12`](docs/topology/01-invariants-and-remapping.md) |
-| 变更集 VCS 与代际字段台账（逐代 `Changeset` 链、活体 Raw↔Raw 对齐、按代 `FieldLedger` / `REINIT_APPLIED` 与回退后 CAS 对账） | [`docs/vcs/01..21`](docs/vcs/05-generational-field-ledger.md) |
-| InitFix 安全门、闭包与台账、两阶段设计 | [`docs/initfix/01..13`](docs/initfix/01-safety-gate.md) |
+| 匿名类拓扑对齐（准入、层级交错流水线、置信梯队、布局门、Lambda 捕获桥、枚举扩展边界、孤儿体保留、JIT 清空尾延迟） | [`docs/topology/01..08`](docs/topology/01-invariants-and-remapping.md) |
+| 变更集 VCS 与代际字段台账（逐代 `Changeset` 链、活体 Raw↔Raw 对齐、按代 `FieldLedger` / `REINIT_APPLIED` 与回退后 CAS 对账） | [`docs/vcs/01..07`](docs/vcs/05-generational-field-ledger.md) |
+| InitFix 安全门、闭包与台账、两阶段设计 | [`docs/initfix/01..16`](docs/initfix/01-safety-gate.md) |
 | 物理偏移、继承字段漂移防护与第三方缓存驱逐 | [`docs/offset/01..02`](docs/offset/01-offset-and-reflection-cache.md) |
 | 逐项实现状态、验收证据、已知风险（唯一真相源） | [`docs/status.md`](docs/status.md) |
 
@@ -244,5 +244,5 @@ public class PlayerService {
 本项目采用分模块的多许可证策略：
 - **核心引擎、Panama 扩展、API 与构建插件**（`:api`、`:core`、`:panama`、`:gradle-plugin`、`:example`、`:tests`）：采用 **[Apache License 2.0](LICENSE)** 协议开源；核心引擎 `:core` 不引用、不分发、也不持有任何 Mindustry / Arc 类名或字段名。
 - **Mindustry / Arc 框架插件**（`:plugin-arc`）：采用 **[GPL-3.0](plugin-arc/LICENSE)** 协议开源（编译期 `compileOnly` 链接上游 GPL-3.0 的 Mindustry）。
-- **Mixin 与 MC 加载器插件**（`:plugin-mixin`、`:plugin-forge`、`:plugin-fabric`）：采用 **[GPL-3.0](plugin-mixin/LICENSE)** 协议开源（对 SpongePowered Mixin、Fabric、ModLauncher 等上游依赖均为 `compileOnly`，不随产物打包分发）。
+- **Mixin / MC 加载器 / 客户端提示插件**（`:plugin-mixin`、`:plugin-forge`、`:plugin-fabric`、`:plugin-mc-toast`）：采用 **[GPL-3.0](plugin-mixin/LICENSE)** 协议开源（对 SpongePowered Mixin、Fabric、ModLauncher 等上游依赖均为 `compileOnly`，不随产物打包分发；`:plugin-mc-toast` 另在 `plugin-mc-toast/build.gradle` 的两份 POM 中声明 GPL-3.0，该模块目录内尚未附独立 `LICENSE` 文件）。
 - **模组工程模板**（`mindustry-mod-template`、`minecraft-fabric-template`）：采用 **[MIT License](mindustry-mod-template/LICENSE)** 协议开源。

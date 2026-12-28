@@ -74,6 +74,16 @@ flowchart TD
 | [`05-jvmti-heap.md`](initfix/05-jvmti-heap.md) | JVMTI 全堆实例标记检索底座（`LibTool`）、Tag 隔离与并发重入保护 |
 | [`06-decisions.md`](initfix/06-decisions.md) | InitFix 架构决策记录（ADR）、历史缺陷复盘与例外放宽变异检查要求 |
 | [`07-p05-probe-results.md`](initfix/07-p05-probe-results.md) | P0.5 前置验证的实测方法与原始数据（连续 Schema Redefine、阶段 A 伴生类链接、百万级堆遍历） |
+| [`08-test-audit.md`](initfix/08-test-audit.md) | 测试判定力审计：抽查依赖环境 / 断言“没发生” / 靠日志间接判定的用例，以变异注入核查是否空转（审计记录） |
+| [`09-hotswapinit-design.md`](initfix/09-hotswapinit-design.md) | `@RemoldInit` 显式逃生口（T4）：`remoldInit_<field>()` 值来源约定、成环拦截与字段级隔离 |
+| [`10-initializer-change-detection.md`](initfix/10-initializer-change-detection.md) | L0：已有字段初始化表达式变化检测，只告警、不写存量实例 |
+| [`11-barrier-and-enumeration-locality.md`](initfix/11-barrier-and-enumeration-locality.md) | 实例补丁回填的访存局部性实测：计数排序枚举与桶窗口选型（2M/4M 实例） |
+| [`11-source-bytecode-cache.md`](initfix/11-source-bytecode-cache.md) | `sourceBytecodeCache` 生命周期：按类提交、失败可回滚的“最近一次实际生效基线” |
+| [`12-L1-existing-initializer-replay.md`](initfix/12-L1-existing-initializer-replay.md) | L1：匿名类双括号写继承字段的旧初值条件 CAS 重放（父类白名单，默认关闭） |
+| [`13-kotlin-apply-replay.md`](initfix/13-kotlin-apply-replay.md) | A 档：Kotlin `object` / 顶层 `val` 的 `apply {}` 静态持有者初值重放（默认关闭） |
+| [`14-value-type-new-replay.md`](initfix/14-value-type-new-replay.md) | 值类型 `new T(常量)` 初值重放：存量持有实例替换与运行期改动保护 |
+| [`15-custom-migration-design.md`](initfix/15-custom-migration-design.md) | Custom Migration（显式业务迁移）规格：`@RemoldMigration` / `@RemoldMigrationPrepare`、世代标记与熔断 |
+| [`16-follow-references-probe-results.md`](initfix/16-follow-references-probe-results.md) | JVMTI `FollowReferences` 与 Stage A + `Unsafe` 的同进程实测读数（`ADR-MIG-1` 证据） |
 
 ### 2.3 物理偏移稳定性与反射缓存驱逐 (Offset & Reflection Cache)
 解决父类插入新字段导致子孙类字段物理偏移漂移、`Unsafe` 错位踩踏破坏内存，以及 Jackson/Gson/Arc 反射元数据缓存滞后问题：
@@ -81,6 +91,7 @@ flowchart TD
 | 文档 | 主题与核心内容 |
 | :--- | :--- |
 | [`01-offset-and-reflection-cache.md`](offset/01-offset-and-reflection-cache.md) | 物理偏移量预测器（`LayoutPredictor`）、漂移安全门（`SuperclassDriftGate`）与反射/序列化缓存驱逐 SPI |
+| [`02-inherited-field-drift-fix.md`](offset/02-inherited-field-drift-fix.md) | 继承字段偏移漂移检测修复：子孙漂移扫描与 `SuperclassDriftGate` 兜底覆盖继承链 |
 
 ### 2.4 模组生态与构建集成规范 (Ecosystem & Build Integration)
 解决不同模组开发框架（Minecraft Fabric/NeoForge/Forge 与 Mindustry/Arc）在散装类与制品打包、启动前任务调度及残留制品防御上的范式差异：
@@ -135,6 +146,8 @@ flowchart TD
 | [`03-jbr-dcevm-jit-drain-tail-latency.md`](runtime/03-jbr-dcevm-jit-drain-tail-latency.md) | Fabric + DCEVM 4 秒尾延迟调查：JIT drain safepoint 实测与退避定位 |
 | [`04-enum-constant-append-infeasibility.md`](runtime/04-enum-constant-append-infeasibility.md) | 枚举常量集合变更不做运行期修复的 JBR 21 实测记录与否决证据 |
 | [`05-jbr-dcevm-shadowed-field-slot-pollution.md`](runtime/05-jbr-dcevm-shadowed-field-slot-pollution.md) | 上游 JBR DCEVM 同名遮蔽字段的槽位污染：纯 JBR 对照实测、对照分组与最小 repro |
+| [`06-anon-field-shape-drill.md`](runtime/06-anon-field-shape-drill.md) | 普通匿名类非合成字段形态矩阵（新增 / 改类型 / 缩容 × `reject`·`warn`）JBR 21 实测 |
+| [`07-two-phase-jit-readiness.md`](runtime/07-two-phase-jit-readiness.md) | `twoPhaseProbe` 的 tier-4 JIT 前置就绪探测：就绪延迟、抖动来源与显式 FAIL 口径 |
 
 ---
 

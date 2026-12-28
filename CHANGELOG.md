@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（调试开关）**：`RemoldAgent.DEBUG` 此前只读环境变量 `remold.agent.debug`，脚本里写的
+  `-Dremold.agent.debug=...` 被静默忽略（`tests/adversarial/initfix-batch/run.sh` 即此写法）。
+  现改为系统属性优先，环境变量（`remold.agent.debug` / `REMOLD_AGENT_DEBUG`）回退，与其它开关一致。
+
 - **Fixed（嵌套匿名类事务）**：同一匿名类也可能是另一组匿名类的宿主；两阶段重定义守卫、
   Stage A / B 中止及逐类降级提交现在按重叠事务的完整关联组传播失败，不再让更深的匿名类
   单独进入后续阶段或提交 pending 对齐字节；无关事务仍正常提交。

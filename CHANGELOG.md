@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（嵌套匿名类事务）**：同一匿名类也可能是另一组匿名类的宿主；两阶段重定义守卫、
+  Stage A / B 中止及逐类降级提交现在按重叠事务的完整关联组传播失败，不再让更深的匿名类
+  单独进入后续阶段或提交 pending 对齐字节；无关事务仍正常提交。
+
 - **Fixed（IDEA 运行配置同步）**：`IdeaRunConfigGenerator` 合并 Loom 配置时先做 XML 反转义再按引号
   分词，避免已有的 `&quot;` 被二次转义；含空白的参数写出时加引号；`--add-opens` 等成对选项按
   “选项+值”判重，不再丢失后续的选项名。已被旧版本写坏的 `.idea/runConfigurations` 不会自动修复。

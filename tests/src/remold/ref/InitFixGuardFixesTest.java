@@ -15,7 +15,7 @@ import org.objectweb.asm.tree.FieldNode;
 import remold.ClassDiffUtil;
 import remold.ClassDiffUtil.ClassDiff;
 import remold.RemoldAgent;
-import remold.RemoldReinit;
+import remold.annotation.RemoldReinit;
 
 import java.lang.instrument.ClassDefinition;
 import java.util.IdentityHashMap;

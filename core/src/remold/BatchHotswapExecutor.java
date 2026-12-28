@@ -412,8 +412,6 @@ final class BatchHotswapExecutor {
 				 // 破坏对齐结果的可确定性。
 				 Set.copyOf(AnnotationTransformer.pendingAlignedClasses.keySet()));
 			} catch (Throwable t) {
-				AnonClassAligner.clearEnclosingAliases();
-				AnonClassAligner.clearHostRenames();
 				// docs/topology/04-tiers-and-rejection.md §4：以「宿主类 + 其下属全部匿名类」为原子单元整体拒绝。
 				//
 				// 这里**必须** continue 而不能让异常冒泡：冒泡会让整个 processChanges 中断，
@@ -422,6 +420,9 @@ final class BatchHotswapExecutor {
 				// 因此正确做法是连宿主一起移出本批，其余宿主照常处理。
 				rejectHostGroup(newBatchBytes, classToPath, hostName, skips, t);
 				continue;
+			} finally {
+				AnonClassAligner.clearEnclosingAliases();
+				AnonClassAligner.clearHostRenames();
 			}
 
 			// 门：改名的目标必须真有落地字节。对齐器可能在"拒绝猜配对"的同时仍给新匿名类分配了全新槽位，
@@ -441,8 +442,6 @@ final class BatchHotswapExecutor {
 					"aligned host would reference anonymous class(es) with no bytes to install: " + missingTargets));
 				continue;
 			}
-			AnonClassAligner.clearEnclosingAliases();
-			AnonClassAligner.clearHostRenames();
 			if (res.alignedHostBytes != null) {
 				newBatchBytes.put(hostName, res.alignedHostBytes);
 			}
@@ -1101,7 +1100,7 @@ final class BatchHotswapExecutor {
 		                             retryCandidates);
 		// 兜底：任何**已经拿到跳过裁决**的类都不许再进 redefine。级联失效发生在批次里多处（拒绝门、对齐失败、
 		// 匿名类族连坐），逐处摘不够——探针实测过"宿主被踢出、匿名类仍单独换上新体"这种半生效。
-		pruneSkippedDefinitions(definitions, skips);
+		pruneSkippedDefinitions(definitions, transactions, skips);
 		if (TWO_PHASE) {
 			for (ClassDefinition definition : definitions) {
 				Class<?> cls = definition.getDefinitionClass();
@@ -1745,8 +1744,9 @@ final class BatchHotswapExecutor {
 			}
 			// @JvmStatic 转发器：方法体只是"取单例/伴生对象 → 调同名同描述符的方法"。它的目标才是实现，
 			// 两边共用一个实现键，因此只执行一次（见 ReloadRound.invoked 的注释）。
-			String forwardKey = forwarderTargetKey(clazz, m);
-			String ownKey = implementationKey(clazz, m);
+			Class<?> declaringClass = m.getDeclaringClass();
+			String forwardKey = forwarderTargetKey(declaringClass, m);
+			String ownKey = implementationKey(declaringClass, m);
 			if (forwardKey != null && !round.invoked.add(forwardKey)) {
 				if (DEBUG) log("[Reload] Skipping @OnReload static forwarder " + m.getName()
 				               + " on " + clazz.getName() + ": its target already ran this round");
@@ -2497,7 +2497,7 @@ final class BatchHotswapExecutor {
 		// 被踢宿主的匿名类族：它们的构造器/方法签名依赖宿主的新形态，宿主不更新时它们也不能单独更新。
 		// 注意只对真正被踢出的宿主级联，绝不把存活宿主误放进 droppedHosts。
 		for (String dropped : droppedHosts) {
-			dropFamily(survivors, newBatchBytes, classToPath, skips, dropped, retryCandidates);
+			dropFamily(survivors, newBatchBytes, classToPath, transactions, skips, dropped, retryCandidates);
 		}
 		definitions.clear();
 		definitions.addAll(survivors);
@@ -2514,10 +2514,10 @@ final class BatchHotswapExecutor {
 		return !LayoutGate.checkChangedFields(diff.changedFields).compatible();
 	}
 
-	/** 把 {@code host} 名下的匿名类族（{@code host$...}）一起移出本批，并记录原因。 */
-	private static void dropFamily(List<ClassDefinition> definitions, Map<String, byte[]> newBatchBytes,
-	                               Map<String, Path> classToPath, RoundSkips skips, String hostName,
-	                               Map<String, Path> retryCandidates) {
+	/** 把 {@code host} 名下的匿名类族（{@code host$...}）一起移出本批，并记录原因与清理暂存状态。 */
+	static void dropFamily(List<ClassDefinition> definitions, Map<String, byte[]> newBatchBytes,
+	                       Map<String, Path> classToPath, Map<String, AlignmentTransaction> transactions,
+	                       RoundSkips skips, String hostName, Map<String, Path> retryCandidates) {
 		String prefix = hostName + "$";
 		Set<String> family = new LinkedHashSet<>();
 		for (String key : new ArrayList<>(newBatchBytes.keySet())) {
@@ -2534,8 +2534,15 @@ final class BatchHotswapExecutor {
 			skips.add(dot, RoundSkips.verdict("BATCH-CASCADE-FAMILY",
 				"the host " + hostName + " was dropped from this batch",
 				"restart to adopt this class"));
+			AlignmentTransaction tx = transactions == null ? null : transactions.remove(dot);
+			if (tx != null) tx.rollback(true);
 			dropBatchClass(newBatchBytes, classToPath, dot);
-			definitions.removeIf(def -> def.getDefinitionClass().getName().equals(dot));
+			definitions.removeIf(def -> {
+				if (!def.getDefinitionClass().getName().equals(dot)) return false;
+				InitFix.discardPending(def.getDefinitionClass());
+				CustomMigrationCoordinator.discardPending(def.getDefinitionClass());
+				return true;
+			});
 			// BUG-16：级联移出的族同样不会因重试而成功，必须从回队表移除。
 			pruneRetryCandidates(retryCandidates, dot);
 		}
@@ -2554,13 +2561,23 @@ final class BatchHotswapExecutor {
 	}
 
 
-	/** 把已经登记了跳过裁决的类从 redefine 列表里摘掉（最后一道自检，不做判定、只做一致性）。 */
-	private static void pruneSkippedDefinitions(List<ClassDefinition> definitions, RoundSkips skips) {
+	/** 把已经登记了跳过裁决的类从 redefine 列表里摘掉，并清理其对齐事务与暂存补丁（最后一道自检，不做判定、只做一致性）。 */
+	static void pruneSkippedDefinitions(List<ClassDefinition> definitions,
+	                                    Map<String, AlignmentTransaction> transactions,
+	                                    RoundSkips skips) {
 		if (definitions.isEmpty() || skips == null) return;
 		int before = definitions.size();
 		definitions.removeIf(def -> {
-			String name = def.getDefinitionClass().getName();
-			return skips.contains(name) || skips.contains(Names.external(name)) || skips.contains(Names.internal(name));
+			Class<?> cls = def.getDefinitionClass();
+			String name = cls.getName();
+			boolean skip = skips.contains(name) || skips.contains(Names.external(name)) || skips.contains(Names.internal(name));
+			if (skip) {
+				AlignmentTransaction tx = transactions == null ? null : transactions.remove(name);
+				if (tx != null) tx.rollback(true);
+				InitFix.discardPending(cls);
+				CustomMigrationCoordinator.discardPending(cls);
+			}
+			return skip;
 		});
 		if (definitions.size() != before) {
 			warn("[BATCH-PRUNE] " + (before - definitions.size())

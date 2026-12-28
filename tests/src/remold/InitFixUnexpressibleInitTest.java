@@ -4,6 +4,11 @@ import org.junit.jupiter.api.Test;
 import remold.ClassDiffUtil.ClassDiff;
 import remold.ref.InitFix;
 
+import java.lang.instrument.ClassDefinition;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -176,6 +181,77 @@ class InitFixUnexpressibleInitTest {
 			setter.visitMaxs(2, 2);
 			setter.visitEnd();
 		}
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+
+	@Test
+	void dropFamilyAndPruneSkippedDiscardPendingInitFixAndTransactions() throws Exception {
+		String hostDot = "remold.drop.CascadeHost";
+		String childInternal = "remold/drop/CascadeHost$1";
+		String childDot = "remold.drop.CascadeHost$1";
+		byte[] v1 = buildInitializedBean(childInternal, false);
+		byte[] v2 = buildInitializedBean(childInternal, true);
+
+		ClassLoader loader = new ClassLoader(InitFixUnexpressibleInitTest.class.getClassLoader()) {
+			@Override
+			protected Class<?> findClass(String name) throws ClassNotFoundException {
+				if (childDot.equals(name)) return defineClass(name, v2, 0, v2.length);
+				return super.findClass(name);
+			}
+		};
+		Class<?> child = Class.forName(childDot, true, loader);
+		ClassDiff diff = ClassDiffUtil.diff(v1, v2);
+
+		// 1) dropFamily must discard pending InitFix patch and roll back / remove AlignmentTransaction
+		InitFix.transform(child, v2, diff);
+		assertTrue(InitFix.requiresTwoPhase(child), "setup: InitFix should have a pending patch for added initialized field");
+		List<ClassDefinition> defs = new ArrayList<>(List.of(new ClassDefinition(child, v2)));
+		Map<String, byte[]> batchBytes = new LinkedHashMap<>(Map.of(childDot, v2));
+		Map<String, Path> classToPath = new HashMap<>();
+		Map<String, RemoldAgent.AlignmentTransaction> txs = new LinkedHashMap<>();
+		txs.put(childDot, new RemoldAgent.AlignmentTransaction(childDot));
+		RemoldAgent.RoundSkips skips = new RemoldAgent.RoundSkips();
+		Map<String, Path> retryCandidates = new HashMap<>();
+
+		BatchHotswapExecutor.dropFamily(defs, batchBytes, classToPath, txs, skips, hostDot, retryCandidates);
+
+		assertTrue(defs.isEmpty(), "dropFamily must remove child definition");
+		assertFalse(txs.containsKey(childDot), "dropFamily must remove child AlignmentTransaction");
+		assertFalse(InitFix.requiresTwoPhase(child), "dropFamily must discard pending InitFix patch for dropped child");
+
+		// 2) pruneSkippedDefinitions must also discard pending InitFix patch and remove AlignmentTransaction
+		InitFix.transform(child, v2, diff);
+		assertTrue(InitFix.requiresTwoPhase(child), "setup: InitFix should have a pending patch before prune");
+		defs.add(new ClassDefinition(child, v2));
+		txs.put(childDot, new RemoldAgent.AlignmentTransaction(childDot));
+
+		BatchHotswapExecutor.pruneSkippedDefinitions(defs, txs, skips);
+
+		assertTrue(defs.isEmpty(), "pruneSkippedDefinitions must remove skipped definition");
+		assertFalse(txs.containsKey(childDot), "pruneSkippedDefinitions must remove skipped AlignmentTransaction");
+		assertFalse(InitFix.requiresTwoPhase(child), "pruneSkippedDefinitions must discard pending InitFix patch");
+	}
+
+	private static byte[] buildInitializedBean(String internalName, boolean withCount) {
+		org.objectweb.asm.ClassWriter cw = new org.objectweb.asm.ClassWriter(0);
+		cw.visit(org.objectweb.asm.Opcodes.V17, org.objectweb.asm.Opcodes.ACC_PUBLIC,
+			internalName, null, "java/lang/Object", null);
+		if (withCount) {
+			cw.visitField(org.objectweb.asm.Opcodes.ACC_PRIVATE, "count", "I", null, null).visitEnd();
+		}
+		org.objectweb.asm.MethodVisitor init = cw.visitMethod(org.objectweb.asm.Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+		init.visitCode();
+		init.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 0);
+		init.visitMethodInsn(org.objectweb.asm.Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+		if (withCount) {
+			init.visitVarInsn(org.objectweb.asm.Opcodes.ALOAD, 0);
+			init.visitIntInsn(org.objectweb.asm.Opcodes.BIPUSH, 42);
+			init.visitFieldInsn(org.objectweb.asm.Opcodes.PUTFIELD, internalName, "count", "I");
+		}
+		init.visitInsn(org.objectweb.asm.Opcodes.RETURN);
+		init.visitMaxs(2, 1);
+		init.visitEnd();
 		cw.visitEnd();
 		return cw.toByteArray();
 	}

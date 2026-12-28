@@ -293,7 +293,7 @@ final class InitFixRuntimeDriver {
 			return "the holder's static field " + replay.dest() + " is null";
 		}
 		try {
-			Class<?> target = Class.forName(replay.targetClass().replace('/', '.'), false,
+			Class<?> target = Class.forName(Names.external(replay.targetClass()), false,
 			 host.getClassLoader());
 			if (!target.isInstance(value)) {
 				return "the holder's static field " + replay.dest() + " holds "
@@ -585,7 +585,7 @@ final class InitFixRuntimeDriver {
 			if (hasInstanceDependencies) {
 				runDependentInstanceTasks(host, alive, instanceTasks,
 				 failedFields, skippedFields, failureReasons,
-				 union(staticFailures, staticSkips, Set.of()));
+				 union(staticFailures, staticSkips, failedProducerEvals));
 			} else {
 				runIndependentInstanceTasks(host, alive, instanceTasks, fusedGroups,
 				 failedFields, skippedFields, failureReasons);
@@ -1200,7 +1200,9 @@ final class InitFixRuntimeDriver {
 		boolean[] active = new boolean[indices.length];
 		int activeCount = 0;
 		for (int j = 0; j < indices.length; j++) {
-			String fieldName = tasks[indices[j]].fieldName();
+			BoundInstanceTask task = tasks[indices[j]];
+			if (task == null) continue;
+			String fieldName = task.fieldName();
 			if (budget.exhausted(fieldName)) {
 				budget.recordGiveUp(fieldName, skippedFields, failureReasons);
 			} else {
@@ -1268,6 +1270,7 @@ final class InitFixRuntimeDriver {
 		for (int j = 0; j < indices.length; j++) {
 			if (!active[j]) continue;
 			BoundInstanceTask task = tasks[indices[j]];
+			if (task == null) continue;
 			if (task.batchHandle() != null) {
 				runBatchInstanceTaskFrom(host, targets, startPos, task, budget, errOut,
 				 failedFields, skippedFields, failureReasons);

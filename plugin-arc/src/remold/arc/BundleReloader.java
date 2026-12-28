@@ -9,6 +9,7 @@ import arc.util.io.PropertiesUtils;
 import mindustry.Vars;
 import mindustry.ctype.UnlockableContent;
 
+import java.io.Reader;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -49,7 +50,11 @@ public final class BundleReloader {
 			List<CachedLocalization> localization = snapshotLocalization();
 
 			int beforeSize = properties.size;
-			PropertiesUtils.load(properties, fi.reader("UTF-8"));
+			// fi.reader 打开的是独立文件流，PropertiesUtils.load 不会关闭它；
+			// 不关就每次多语言重载泄一个句柄（Windows 上还会占住文件）。
+			try (Reader reader = fi.reader("UTF-8")) {
+				PropertiesUtils.load(properties, reader);
+			}
 			int afterSize = properties.size;
 
 			int refreshed = applyLocalization(localization);

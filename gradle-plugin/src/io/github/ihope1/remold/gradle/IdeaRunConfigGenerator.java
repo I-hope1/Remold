@@ -366,7 +366,11 @@ public final class IdeaRunConfigGenerator {
         return s.replace("&", "&amp;")
                 .replace("\"", "&quot;")
                 .replace("<", "&lt;")
-                .replace(">", "&gt;");
+                .replace(">", "&gt;")
+                // XML attribute normalization rewrites literal tabs/newlines to spaces.
+                .replace("\t", "&#9;")
+                .replace("\n", "&#10;")
+                .replace("\r", "&#13;");
     }
 
     /** JVM/program arguments may contain literal backslashes, not just file paths. */

@@ -46,6 +46,33 @@ class IdeaRunConfigLiteralArgsTest {
     }
 
     @Test
+    void generatedOptionsPreserveAttributeWhitespace() throws Exception {
+        String jvm = "-Ddemo.label=line1\nline2\tend";
+        String app = "first\r\nsecond\tthird";
+        Path xml = IdeaRunConfigGenerator.generate(root.toFile(), "Example",
+                conf(List.of(jvm), List.of(app)), false, false).toPath();
+        assertEquals("\"" + jvm + "\"", option(xml, "VM_PARAMETERS"));
+        assertEquals("\"" + app + "\"", option(xml, "PROGRAM_PARAMETERS"));
+    }
+
+    @Test
+    void loomSyncPreservesWhitespaceAndIsIdempotent() throws Exception {
+        Path dir = Files.createDirectories(root.resolve(".idea/runConfigurations"));
+        Path xml = dir.resolve("Minecraft_Client.xml");
+        Files.writeString(xml, "<component><configuration type=\"Application\">"
+                + "<option name=\"VM_PARAMETERS\" value=\"-Ddemo.flag=old\"/>"
+                + "<method v=\"2\"/></configuration></component>");
+        assertEquals("-Ddemo.flag=old", option(xml, "VM_PARAMETERS"));
+        String multiline = "-Ddemo.label=one\t two\nthree";
+        var conf = conf(List.of(multiline), List.of());
+        IdeaRunConfigGenerator.syncLoomRunConfigs(root.toFile(), conf, dir.toFile());
+        assertEquals("-Ddemo.flag=old \"" + multiline + "\"", option(xml, "VM_PARAMETERS"));
+        String once = Files.readString(xml);
+        IdeaRunConfigGenerator.syncLoomRunConfigs(root.toFile(), conf, dir.toFile());
+        assertEquals(once, Files.readString(xml));
+    }
+
+    @Test
     void distinctLiteralOptionsAreNotDeduplicated() throws Exception {
         Path dir = Files.createDirectories(root.resolve(".idea/runConfigurations"));
         Path xml = dir.resolve("Minecraft_Client.xml");

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（IDEA 运行配置参数中的空白字符）**：JVM 与程序参数中的换行、制表符和回车此前直接写入 XML 属性，被 XML 解析器归一化为空格；现在写为数字字符引用，保持原参数内容以及 Loom 同步的幂等性。
+
 - **Fixed（LongObjectMap 无效扩容）**：映射达到负载阈值时，更新已有键、命中 `computeIfAbsent` 或计算返回 null 此前也会重排槽位并扩容；现在只在实际插入新值时做容量检查，保留正常插入的扩容及墓碑处理。
 
 - **Fixed（派生缓存超大项淘汰）**：单个派生结果估算大小超过整个缓存字节预算时，先前仍入缓存并触发 LRU，最终连自身都被淘汰且冲掉可复用条目。现在直接返回派生值、不接纳超大项；正常可接纳项仍按双预算 LRU 淘汰。

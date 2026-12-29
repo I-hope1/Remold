@@ -16,11 +16,16 @@ import org.gradle.api.Project
 buildscript {
     // Constants must live inside the buildscript block: its receiver is ScriptHandler, and a
     // reference to a script-level val does not resolve from inside it (same limitation as Groovy).
-    val shimVersion = "0.2.8"
-    val explicitJar = (project.findProperty("remold.pluginJar") ?: System.getenv("REMOLD_PLUGIN_JAR"))?.toString()
-    val version = (project.findProperty("remold.version")
-        ?: project.findProperty("remoldVersion")
-        ?: shimVersion).toString()
+    val shimVersion = "0.3.0"
+    val explicitJar = sequenceOf(
+        project.findProperty("remold.pluginJar")?.toString(),
+        System.getenv("REMOLD_PLUGIN_JAR")
+    ).mapNotNull { it?.trim()?.takeIf { s -> s.isNotEmpty() } }.firstOrNull()
+    val version = sequenceOf(
+        project.findProperty("remold.version")?.toString(),
+        project.findProperty("remoldVersion")?.toString(),
+        shimVersion
+    ).mapNotNull { it?.trim()?.takeIf { s -> s.isNotEmpty() } }.first().removePrefix("v")
 
     if (explicitJar != null) {
         dependencies {

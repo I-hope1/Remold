@@ -290,10 +290,22 @@ public class RemoldAgent {
 	static final         Set<Path>           activeWatchJars = new CopyOnWriteArraySet<>();
 
 	/** 构建模式：gradle（默认仅监控 build/classes）、idea（仅监控 out/production）、auto（两者均监控并时间戳仲裁） */
-	public static volatile String BUILD_MODE = System.getProperty("remold.build_mode", "auto");
+	public static volatile String BUILD_MODE = normalizeBuildMode(System.getProperty("remold.build_mode"));
 
 	public static void setBuildMode(String mode) {
-		BUILD_MODE = mode != null ? mode.toLowerCase(Locale.ROOT) : "auto";
+		BUILD_MODE = normalizeBuildMode(mode);
+	}
+
+	/**
+	 * 把构建模式规范化为唯一形态（trim + {@link Locale#ROOT} 小写），{@code null} 或空白回落 {@code auto}。
+	 *
+	 * @param mode 原始模式字符串，可为 {@code null}
+	 * @return 规范化后的模式，永不为 {@code null}
+	 */
+	private static String normalizeBuildMode(String mode) {
+		if (mode == null) return "auto";
+		String trimmed = mode.trim();
+		return trimmed.isEmpty() ? "auto" : trimmed.toLowerCase(Locale.ROOT);
 	}
 
 	public static String getBuildMode() {

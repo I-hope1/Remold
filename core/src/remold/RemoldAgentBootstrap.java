@@ -525,6 +525,19 @@ final class RemoldAgentBootstrap {
 		return explicit;
 	}
 
+	/**
+	 * 构造插件名/类名的匹配键：trim 后按 {@link Locale#ROOT} 小写。
+	 *
+	 * <p>禁止走默认 Locale：土耳其语等 Locale 会把 {@code I} 折成无点 {@code ı}，与配置里的
+	 * 小写字面量（{@code initfix} / {@code mixin} 等）失配，导致显式配置的插件被静默跳过。</p>
+	 *
+	 * @param raw 原始插件名或插件类名；{@code null} 视为空串
+	 * @return Locale 无关的小写匹配键，永不为 {@code null}
+	 */
+	static String pluginMatchKey(String raw) {
+		return raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
+	}
+
 	private static void loadConfiguredPlugins() {
 		if (inst == null) return;
 		if (!PLUGINS_LOADED.compareAndSet(false, true)) return;
@@ -536,7 +549,7 @@ final class RemoldAgentBootstrap {
 		if (pluginsProp != null && !pluginsProp.trim().isEmpty() && !pluginsProp.trim().equals("*") && !pluginsProp.trim().equalsIgnoreCase("all")) {
 			requestedPlugins = new HashSet<>();
 			for (String name : pluginsProp.split("[,;]")) {
-				String trimmed = name.trim().toLowerCase();
+				String trimmed = pluginMatchKey(name);
 				if (!trimmed.isEmpty()) requestedPlugins.add(trimmed);
 			}
 		}
@@ -613,8 +626,8 @@ final class RemoldAgentBootstrap {
 				Class<?> cls = Class.forName(className, true, ClassLoader.getSystemClassLoader());
 				if (HotswapPlugin.class.isAssignableFrom(cls)) {
 					HotswapPlugin p = (HotswapPlugin) cls.getDeclaredConstructor().newInstance();
-					String pluginName = p.getName() != null ? p.getName().trim().toLowerCase() : "";
-					String classLower = className.toLowerCase();
+					String pluginName = pluginMatchKey(p.getName());
+					String classLower = pluginMatchKey(className);
 					if (requestedPlugins == null || requestedPlugins.contains(pluginName) || requestedPlugins.contains(classLower)) {
 						registerPlugin(p);
 						info("[Plugin] Automatically loaded and registered plugin: " + p.getName() + " (" + className + ")");
@@ -631,8 +644,8 @@ final class RemoldAgentBootstrap {
 		try {
 			ServiceLoader<HotswapPlugin> loader = ServiceLoader.load(HotswapPlugin.class, ClassLoader.getSystemClassLoader());
 			for (HotswapPlugin p : loader) {
-				String pluginName = p.getName() != null ? p.getName().trim().toLowerCase() : "";
-				String classLower = p.getClass().getName().toLowerCase();
+				String pluginName = pluginMatchKey(p.getName());
+				String classLower = pluginMatchKey(p.getClass().getName());
 				if (requestedPlugins == null || requestedPlugins.contains(pluginName) || requestedPlugins.contains(classLower)) {
 					registerPlugin(p);
 				}

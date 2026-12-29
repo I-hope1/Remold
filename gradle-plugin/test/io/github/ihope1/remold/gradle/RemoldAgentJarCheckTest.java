@@ -36,6 +36,13 @@ class RemoldAgentJarCheckTest {
         return TestAgentJars.write(tempDir, name, version, entryClass, withMarker);
     }
 
+    /** A jar whose {@code Agent-Class} and {@code Premain-Class} are set independently. */
+    private File writeAgentJar(String version, String agentClass, String premainClass, boolean withMarker)
+            throws IOException {
+        String name = "remold-agent-" + version + "-" + System.nanoTime() + ".jar";
+        return TestAgentJars.write(tempDir, name, version, agentClass, premainClass, withMarker);
+    }
+
     @Test
     void currentShapeJarPasses() throws Exception {
         File jar = writeAgentJar("0.2.8", RemoldAgentJarCheck.EXPECTED_ENTRY_CLASS, true);
@@ -112,5 +119,36 @@ class RemoldAgentJarCheckTest {
         results.add("bad=" + RemoldAgentJarCheck.problems(bad).isEmpty());
         Assertions.assertEquals(List.of("good=true", "bad=false"), results,
                 "the check must depend on the jar contents, not on its file name (both are remold-agent-0.2.8-*.jar)");
+    }
+
+    @Test
+    void premainClassIsValidatedTooBecauseJavaagentReadsIt() throws Exception {
+        File jar = writeAgentJar("0.2.8", RemoldAgentJarCheck.EXPECTED_ENTRY_CLASS,
+                RemoldAgentJarCheck.LEGACY_ENTRY_CLASS, true);
+        List<String> problems = RemoldAgentJarCheck.problems(jar);
+
+        String joined = String.join("\n", problems);
+        Assertions.assertEquals(1, problems.size(), "only the stale Premain-Class should fail: " + problems);
+        Assertions.assertTrue(joined.contains("Premain-Class"), "the report must name Premain-Class: " + joined);
+        Assertions.assertTrue(joined.contains(RemoldAgentJarCheck.LEGACY_ENTRY_CLASS),
+                "the report must name the stale entry point: " + joined);
+    }
+
+    @Test
+    void agentClassOnlyJarIsRejectedBecauseThePluginLaunchesWithJavaagent() throws Exception {
+        File jar = writeAgentJar("0.2.8", RemoldAgentJarCheck.EXPECTED_ENTRY_CLASS, null, true);
+        List<String> problems = RemoldAgentJarCheck.problems(jar);
+
+        Assertions.assertEquals(1, problems.size(), "a missing Premain-Class is one problem: " + problems);
+        Assertions.assertTrue(problems.get(0).contains("Premain-Class"), problems.get(0));
+    }
+
+    @Test
+    void blankAgentClassDoesNotMaskAValidPremainClass() throws Exception {
+        File jar = writeAgentJar("0.2.8", "  ", RemoldAgentJarCheck.EXPECTED_ENTRY_CLASS, true);
+        List<String> problems = RemoldAgentJarCheck.problems(jar);
+
+        Assertions.assertTrue(problems.isEmpty(),
+                "a blank Agent-Class must fall back to the valid Premain-Class, but got: " + problems);
     }
 }

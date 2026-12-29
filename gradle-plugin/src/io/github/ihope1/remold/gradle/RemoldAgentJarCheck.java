@@ -70,6 +70,22 @@ public final class RemoldAgentJarCheck {
     private RemoldAgentJarCheck() {
     }
 
+    private static void checkEntryPoint(JarFile jar, List<String> problems, String attribute,
+            String entryClass) {
+        String entryPath = entryClass.replace('.', '/') + ".class";
+        if (jar.getJarEntry(entryPath) == null) {
+            problems.add("manifest " + attribute + " " + entryClass + " is not inside the jar (expected "
+                    + entryPath + ")");
+        }
+        if (!EXPECTED_ENTRY_CLASS.equals(entryClass)) {
+            String hint = LEGACY_ENTRY_CLASS.equals(entryClass)
+                    ? " (legacy pre-trampoline entry point: this build expects " + EXPECTED_ENTRY_CLASS + ")"
+                    : "";
+            problems.add("manifest " + attribute + " is " + entryClass + ", expected "
+                    + EXPECTED_ENTRY_CLASS + hint);
+        }
+    }
+
     /**
      * Inspects {@code agentJar} and returns the human-readable problems found, or an empty list when
      * the jar looks like a current agent build.
@@ -91,24 +107,23 @@ public final class RemoldAgentJarCheck {
             Attributes attrs = manifest.getMainAttributes();
             String agentClass = attrs.getValue("Agent-Class");
             String premainClass = attrs.getValue("Premain-Class");
-            String entryClass = agentClass != null ? agentClass : premainClass;
-            if (entryClass == null || entryClass.trim().isEmpty()) {
+            String trimmedAgent = agentClass != null ? agentClass.trim() : "";
+            String trimmedPremain = premainClass != null ? premainClass.trim() : "";
+            if (trimmedAgent.isEmpty() && trimmedPremain.isEmpty()) {
                 problems.add("manifest declares neither Agent-Class nor Premain-Class, so nothing can be"
                         + " launched from this jar");
             } else {
-                entryClass = entryClass.trim();
-                String entryPath = entryClass.replace('.', '/') + ".class";
-                if (jar.getJarEntry(entryPath) == null) {
-                    problems.add("manifest entry point " + entryClass + " is not inside the jar (expected "
-                            + entryPath + ")");
+                // -javaagent reads Premain-Class and attach reads Agent-Class: both declared attributes must
+                // be launchable, and a blank attribute must not mask the other one.
+                if (!trimmedAgent.isEmpty()) {
+                    checkEntryPoint(jar, problems, "Agent-Class", trimmedAgent);
                 }
-                if (!EXPECTED_ENTRY_CLASS.equals(entryClass)) {
-                    String hint = LEGACY_ENTRY_CLASS.equals(entryClass)
-                            ? " (legacy pre-trampoline entry point: this build expects "
-                                + EXPECTED_ENTRY_CLASS + ")"
-                            : "";
-                    problems.add("manifest entry point is " + entryClass + ", expected "
-                            + EXPECTED_ENTRY_CLASS + hint);
+                if (!trimmedPremain.isEmpty()) {
+                    checkEntryPoint(jar, problems, "Premain-Class", trimmedPremain);
+                }
+                if (trimmedPremain.isEmpty()) {
+                    problems.add("manifest declares no Premain-Class: the plugin launches the agent with"
+                            + " -javaagent, which only reads Premain-Class");
                 }
             }
             for (Map.Entry<String, String> required : REQUIRED_CLASSES.entrySet()) {

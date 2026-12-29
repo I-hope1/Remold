@@ -629,6 +629,10 @@ final class AgentWatchCoordinator {
 				classDue = DEBOUNCE.isClassDue(now)
 					&& (!pendingChanges.isEmpty() || !pendingJars.isEmpty());
 				assetDue = DEBOUNCE.isAssetDue(now) && !pendingAssetChanges.isEmpty();
+				// 手动热更在清防抖状态与取队列之间会收走新到的事件，留下"已到期但队列为空"的标记。
+				// 不清掉它，nextDelayNanos 恒为 0，调度器会无间隔地重复挂载本方法。
+				if (!classDue && DEBOUNCE.isClassDue(now)) DEBOUNCE.clearClass();
+				if (!assetDue && DEBOUNCE.isAssetDue(now)) DEBOUNCE.clearAsset();
 				if (assetDue) {
 					assets = new HashSet<>(pendingAssetChanges);
 					pendingAssetChanges.clear();
@@ -648,10 +652,11 @@ final class AgentWatchCoordinator {
 				rescheduleDebounce();
 			}
 			if (classDue) {
+				Set<Path> jarAssets = new HashSet<>();
 				if (jars != null) {
 					for (Path jar : jars) {
 						try {
-							JarExtractor.extract(jar);
+							jarAssets.addAll(JarExtractor.extract(jar));
 						} catch (Throwable t) {
 							error("[HOTSWAP] Jar extraction failed for " + jar + "; remaining jars and class batch will still be processed: " + t);
 						}
@@ -661,12 +666,16 @@ final class AgentWatchCoordinator {
 				synchronized (pendingChanges) {
 					changes = new HashSet<>(pendingChanges);
 					pendingChanges.clear();
+					// 解压出的资源没有经过 onAsset，不会再挂调度，必须随本批取走。
+					// 只取本次解压的条目：仍在静默窗口里的散文件资源不提前 drain。
+					pendingAssetChanges.removeAll(jarAssets);
 					// 解压期间若又有新的 jar 事件，留给下一批，不要把 Class 流标记为已处理。
 					if (pendingJars.isEmpty()) {
 						DEBOUNCE.clearClass();
 					}
 					rescheduleDebounceLocked();
 				}
+				notifyAssetChanges(jarAssets);
 				runClassBatch(changes);
 			}
 		} finally {

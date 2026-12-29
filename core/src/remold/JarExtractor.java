@@ -8,6 +8,7 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -56,8 +57,11 @@ final class JarExtractor {
 	 * 将 jar/zip 内所有 .class 解压到固定临时目录（基于 jar 路径 hash 保持稳定），
 	 * 每次更新前先清空旧内容，避免 tmpdir 无限膨胀。
 	 * 解压结果批量加入 {@code pendingChanges}，并维护 {@link #tmpToJar()} 映射。
+	 *
+	 * @return 本次加入 {@code pendingAssetChanges} 的资源路径。它们不经过防抖状态机，
+	 *         防抖批次的调用方须自行取走并通知
 	 */
-	static void extract(Path jarPath) {
+	static List<Path> extract(Path jarPath) {
 		try {
 			// 固定路径：<tmpdir>/remold-hotswap/<stem>-<jarPathHash>
 			String stem = jarPath.getFileName().toString().replaceAll("[^a-zA-Z0-9_-]", "_");
@@ -113,7 +117,7 @@ final class JarExtractor {
 
 			if (extracted.isEmpty() && extractedAssets.isEmpty()) {
 				if (DEBUG) log("[JAR] No relevant entries in: " + jarPath);
-				return;
+				return Collections.emptyList();
 			}
 			if (!extracted.isEmpty()) {
 				info("[JAR] Extracted " + extracted.size() + " classes from " + jarPath.getFileName() + " → " + tmpDir);
@@ -126,8 +130,10 @@ final class JarExtractor {
 				if (!extracted.isEmpty()) pendingChanges.addAll(extracted);
 				if (!extractedAssets.isEmpty()) pendingAssetChanges.addAll(extractedAssets);
 			}
+			return extractedAssets;
 		} catch (IOException e) {
 			error("Failed to extract jar/zip: " + jarPath, e);
+			return Collections.emptyList();
 		}
 	}
 

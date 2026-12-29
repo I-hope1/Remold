@@ -5,7 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.UUID;
 
 import org.gradle.api.logging.Logger;
 
@@ -28,8 +28,6 @@ public final class BuildTriggerWriter {
 
     /** Marker format version line; must match the agent-side parser. */
     static final String MAGIC = "remold-build-trigger v1";
-
-    private static final AtomicLong SEQUENCE = new AtomicLong();
 
     private BuildTriggerWriter() {
     }
@@ -57,14 +55,14 @@ public final class BuildTriggerWriter {
             if (dir != null) {
                 Files.createDirectories(dir.toPath());
             }
-            long seq = SEQUENCE.incrementAndGet();
-            String buildId = taskName + "-" + endMillis + "-" + Long.toHexString(seq);
+            String buildId = taskName + "-" + endMillis + "-" + UUID.randomUUID();
             String content = MAGIC
                     + "\nbuild_end_millis=" + endMillis
                     + "\nbuild_id=" + buildId
                     + "\ntask=" + taskName
                     + "\n";
-            tmp = new File(dir, markerFile.getName() + ".tmp-" + seq);
+            tmp = File.createTempFile(markerFile.getName() + ".tmp-", null,
+                    markerFile.getAbsoluteFile().getParentFile());
             Files.write(tmp.toPath(), content.getBytes(StandardCharsets.UTF_8));
             try {
                 Files.move(tmp.toPath(), markerFile.toPath(),

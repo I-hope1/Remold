@@ -158,6 +158,15 @@ final class FileWatcherService {
 	private static final class TriggerWatcher extends Thread {
 		private final Path target;
 
+		private void processMarker() {
+			if (isInterrupted()) return;
+			try {
+				RemoldAgent.handleBuildTriggerFile(target);
+			} catch (Throwable t) {
+				error("[BUILD-TRIGGER] Failed to process marker: " + target, t);
+			}
+		}
+
 		TriggerWatcher(Path target) throws IOException {
 			super("HotSwap-BuildTrigger-" + target.getFileName());
 			this.target = target;
@@ -166,6 +175,7 @@ final class FileWatcherService {
 		@Override
 		public void run() {
 			boolean warned = false;
+			boolean recovering = false;
 			while (!Thread.currentThread().isInterrupted()) {
 				WatchService watchService = null;
 				boolean retry = false;
@@ -190,6 +200,8 @@ final class FileWatcherService {
 						dir.register(watchService, kinds);
 					}
 					warned = false;
+					// clean 后构建可能在重试间隔内完成。先注册再补读，重叠事件由 build_id 去重。
+					if (recovering && Files.isRegularFile(target)) processMarker();
 
 					while (!Thread.currentThread().isInterrupted()) {
 						WatchKey key;
@@ -204,14 +216,12 @@ final class FileWatcherService {
 						}
 						Path watchedDir = (Path) key.watchable();
 						for (WatchEvent<?> event : key.pollEvents()) {
-							if (event.kind() == StandardWatchEventKinds.OVERFLOW) continue;
-							Path full = watchedDir.resolve((Path) event.context()).toAbsolutePath().normalize();
-							if (!full.equals(target)) continue;
-							try {
-								RemoldAgent.handleBuildTriggerFile(full);
-							} catch (Throwable t) {
-								error("[BUILD-TRIGGER] Failed to process marker: " + full, t);
+							if (event.kind() == StandardWatchEventKinds.OVERFLOW) {
+								if (Files.isRegularFile(target)) processMarker();
+								continue;
 							}
+							Path full = watchedDir.resolve((Path) event.context()).toAbsolutePath().normalize();
+							if (full.equals(target)) processMarker();
 						}
 						if (!key.reset()) {
 							retry = true;
@@ -235,6 +245,7 @@ final class FileWatcherService {
 						}
 					}
 				}
+				recovering = true;
 				try {
 					Thread.sleep(1000L);
 				} catch (InterruptedException e) {

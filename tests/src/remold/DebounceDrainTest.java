@@ -17,9 +17,13 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -155,6 +159,66 @@ class DebounceDrainTest {
 			assertEquals(-1L, RemoldAgent.DEBOUNCE.nextDelayNanos(System.nanoTime()));
 		} finally {
 			RemoldAgent.removeTransformerBridge(bridge);
+		}
+	}
+
+	@Test
+	void manualRefreshFromAssetCallbackCannotOvertakeTheCurrentBatch() throws Exception {
+		verifyCallbackOrder(true);
+	}
+
+	@Test
+	void manualRefreshFromAssetCallbackCannotOvertakeADueBatch() throws Exception {
+		verifyCallbackOrder(false);
+	}
+
+	private void verifyCallbackOrder(boolean manual) throws Exception {
+		RemoldAgent.DEBOUNCE.setWindows(60_000, 60_000);
+		Path asset = tmp.resolve("refresh.png");
+		Path first = Files.write(tmp.resolve("First.class"), classBytes("watch/First", 1));
+		Path second = Files.write(tmp.resolve("Second.class"), classBytes("watch/Second", 2));
+		List<String> delivered = new CopyOnWriteArrayList<>();
+		CountDownLatch finished = new CountDownLatch(2);
+		HotswapPlugin refresh = new HotswapPlugin() {
+			@Override
+			public String getName() {
+				return "refresh-on-asset";
+			}
+
+			@Override
+			public void onAssetsChanged(Set<Path> assets) {
+				if (!assets.contains(asset)) return;
+				RemoldAgent.handleFileChange(second);
+				RemoldAgent.triggerHotswap();
+			}
+		};
+		BytecodeTransformerBridge bridge = (loader, name, target, bytes) -> {
+			delivered.add(name);
+			finished.countDown();
+			throw new BytecodeTransformerBridge.Abort("fixture stops at batch input");
+		};
+		RemoldAgent.registerPlugin(refresh);
+		RemoldAgent.addTransformerBridge(bridge);
+		try {
+			RemoldAgent.handleFileChange(first);
+			RemoldAgent.handleAssetChange(asset);
+			assertEquals(Set.of(first), RemoldAgent.pendingChanges);
+			assertTrue(RemoldAgent.DEBOUNCE.nextDelayNanos(System.nanoTime()) > 0);
+			if (manual) {
+				RemoldAgent.triggerHotswap();
+			} else {
+				synchronized (RemoldAgent.pendingChanges) {
+					long now = System.nanoTime();
+					RemoldAgent.DEBOUNCE.markClassDueNow(now);
+					RemoldAgent.DEBOUNCE.onAsset(now - TimeUnit.MINUTES.toNanos(2));
+				}
+				AgentWatchCoordinator.triggerDueHotswap();
+			}
+			assertTrue(finished.await(5, TimeUnit.SECONDS), "manual refresh must beat the 60s fallback");
+			assertEquals(List.of("watch.First", "watch.Second"), delivered);
+		} finally {
+			RemoldAgent.removeTransformerBridge(bridge);
+			RemoldAgent.unregisterPlugin(refresh);
 		}
 	}
 

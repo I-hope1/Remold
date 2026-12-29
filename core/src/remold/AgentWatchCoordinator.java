@@ -611,44 +611,90 @@ final class AgentWatchCoordinator {
 	 * 或 {@link RemoldAgent#processChanges}（后者硬性要求持有 {@code HOTSWAP_LOCK}）。</p>
 	 */
 	static void triggerDueHotswap() {
-		if (inst == null) {
-			return;
-		}
+		dispatchBatch(false);
+	}
+
+	static void triggerHotswap() {
+		dispatchBatch(true);
+	}
+
+	// 由 HOTSWAP_LOCK 保护。init 可以持锁发起首批，批内插件回调只能请求后续批次。
+	private static boolean batchActive;
+	private static boolean refreshRequested;
+
+	private static void dispatchBatch(boolean manual) {
+		if (inst == null) return;
 		HOTSWAP_LOCK.lock();
 		try {
-			// 门闩在 drain 之前：未就绪时一条变更都不许被取走，否则"留在队列里"是空话。
-			if (!startupGateAllowsBatch()) {
+			if (batchActive) {
+				// 空刷新不能提前取走回调返回后才入队的文件。
+				if (manual && !refreshRequested) {
+					synchronized (pendingChanges) {
+						refreshRequested = !pendingChanges.isEmpty() || !pendingJars.isEmpty()
+						                   || !pendingAssetChanges.isEmpty();
+					}
+				}
 				return;
 			}
-			Set<Path> assets = new HashSet<>();
-			Set<Path> changes = new HashSet<>();
-			Set<Path> jars = new HashSet<>();
-			synchronized (pendingChanges) {
-				long now = System.nanoTime();
-				if (DEBOUNCE.isAssetDue(now)) {
-					assets.addAll(pendingAssetChanges);
-					pendingAssetChanges.clear();
-					DEBOUNCE.clearAsset();
+			batchActive = true;
+			try {
+				if (manual) {
+					// 快照必须在锁内取：排队等待期间 getAllLoadedClasses() 的结果会过期。
+					triggerHotswapWith(inst.getAllLoadedClasses());
+				} else {
+					runDueBatch();
 				}
-				// 队列和 marker 的粘性到期标记一起取走。插件回调及解压期间的新事件走下一轮静默窗口。
-				if (DEBOUNCE.isClassDue(now)) {
-					changes.addAll(pendingChanges);
-					pendingChanges.clear();
-					jars.addAll(pendingJars);
-					pendingJars.clear();
-					DEBOUNCE.clearClass();
+			} finally {
+				batchActive = false;
+				if (refreshRequested) {
+					refreshRequested = false;
+					RemoldAgent.scheduler.execute(AgentWatchCoordinator::runDeferredRefresh);
 				}
-				rescheduleDebounceLocked();
-			}
-			notifyAssetChanges(assets);
-			if (!changes.isEmpty() || !jars.isEmpty()) {
-				Set<Path> jarAssets = new HashSet<>();
-				extractJars(jars, changes, jarAssets);
-				notifyAssetChanges(jarAssets);
-				runClassBatch(changes);
 			}
 		} finally {
 			HOTSWAP_LOCK.unlock();
+		}
+	}
+
+	private static void runDeferredRefresh() {
+		try {
+			triggerHotswap();
+		} catch (Throwable t) {
+			error("[HOTSWAP] Deferred manual refresh failed", t);
+		}
+	}
+
+	private static void runDueBatch() {
+		// 门闩在 drain 之前：未就绪时一条变更都不许被取走，否则"留在队列里"是空话。
+		if (!startupGateAllowsBatch()) {
+			return;
+		}
+		Set<Path> assets = new HashSet<>();
+		Set<Path> changes = new HashSet<>();
+		Set<Path> jars = new HashSet<>();
+		synchronized (pendingChanges) {
+			long now = System.nanoTime();
+			if (DEBOUNCE.isAssetDue(now)) {
+				assets.addAll(pendingAssetChanges);
+				pendingAssetChanges.clear();
+				DEBOUNCE.clearAsset();
+			}
+			// 队列和 marker 的粘性到期标记一起取走。插件回调及解压期间的新事件走下一轮静默窗口。
+			if (DEBOUNCE.isClassDue(now)) {
+				changes.addAll(pendingChanges);
+				pendingChanges.clear();
+				jars.addAll(pendingJars);
+				pendingJars.clear();
+				DEBOUNCE.clearClass();
+			}
+			rescheduleDebounceLocked();
+		}
+		notifyAssetChanges(assets);
+		if (!changes.isEmpty() || !jars.isEmpty()) {
+			Set<Path> jarAssets = new HashSet<>();
+			extractJars(jars, changes, jarAssets);
+			notifyAssetChanges(jarAssets);
+			runClassBatch(changes);
 		}
 	}
 
@@ -761,18 +807,6 @@ final class AgentWatchCoordinator {
 			} catch (Throwable t) {
 				error("[HOTSWAP] Jar extraction failed for " + jar + "; remaining jars and class batch will still be processed: " + t);
 			}
-		}
-	}
-
-	/** 对外api，触发热更新 */
-	static void triggerHotswap() {
-		if (inst == null) return;
-		HOTSWAP_LOCK.lock();
-		try {
-			// 快照必须在锁内取：排队等待期间 getAllLoadedClasses() 的结果会过期
-			triggerHotswapWith(inst.getAllLoadedClasses());
-		} finally {
-			HOTSWAP_LOCK.unlock();
 		}
 	}
 }

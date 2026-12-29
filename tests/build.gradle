@@ -1053,6 +1053,10 @@ dcevmProbe("twoPhaseProbe", "TwoPhaseProbe",
 // "真的坏了"与"这一轮没测到"，任何其它退出码（被 kill、崩溃）另记为 PROBE-ERROR 而不是 P0.5 判定。
 // 载体源码里的同一声明见 tests/src/TwoPhaseProbe.java 的 EXIT_PASS / EXIT_FAIL / EXIT_INCONCLUSIVE。
 tasks.named("twoPhaseProbe", JavaExec) {
+	// The probe tracks C.loop's own compilation ID across RedefineClasses. Keep the
+	// method-handle adapter from absorbing the loop while C2 warms up. Calls inside
+	// the loop (including B.make and the allocation under test) can still inline.
+	jvmArgs "-XX:CompileCommand=dontinline,jit.C::loop"
 	ignoreExitValue = true
 	doLast {
 		def outcome = executionResult

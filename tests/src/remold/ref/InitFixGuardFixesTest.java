@@ -92,10 +92,8 @@ class InitFixGuardFixesTest {
 		InitFix.endBatchBytecodeView();
 		InitFix.afterRedefineFailed(ReinitHost.class);
 		InitFix.reinitAppliedClear(ReinitHost.class);
-		InitFix.afterRedefineFailed(StaticReinitHost.class);
+		InitFix.discardPending(StaticReinitHost.class);
 		InitFix.reinitAppliedClear(StaticReinitHost.class);
-		InitFix.ledgerRemove(StaticReinitHost.class, "s");
-		InitFix.ledgerRemove(StaticReinitHost.class, "kept");
 		StaticReinitHost.s = 1;
 		StaticReinitHost.kept = 10;
 		RemoldAgent.INIT_FIX = prevInitFix;

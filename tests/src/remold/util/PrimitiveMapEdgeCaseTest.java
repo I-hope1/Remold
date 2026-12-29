@@ -70,6 +70,59 @@ public class PrimitiveMapEdgeCaseTest {
 		assertEquals("twenty", map.get(20L));
 	}
 
+	private static LongObjectMap<String> mapAtThreshold() {
+		LongObjectMap<String> map = new LongObjectMap<>(4);
+		map.put(1L, "one");
+		map.put(2L, "two");
+		map.put(3L, "three");
+		assertEquals(4, map.capacity());
+		assertEquals(3, map.size());
+		return map;
+	}
+
+	@Test
+	void longObjectMapReplacementDoesNotMoveCursorOrGrow() {
+		LongObjectMap<String> map = mapAtThreshold();
+		int first = map.nextEntry(-1);
+		long key = map.keyAt(first);
+		assertEquals(map.get(key), map.valueAt(first));
+		map.put(key, "replacement");
+		assertEquals(4, map.capacity());
+		assertEquals(first, map.nextEntry(-1));
+		assertEquals(key, map.keyAt(first));
+		assertEquals("replacement", map.valueAt(first));
+		assertEquals("replacement", map.get(key));
+		assertEquals(3, map.size());
+	}
+
+	@Test
+	void longObjectMapComputeHitDoesNotRehashOrInvokeMapping() {
+		LongObjectMap<String> map = mapAtThreshold();
+		assertEquals("two", map.computeIfAbsent(2L, k -> {
+			throw new AssertionError("mapping must not run for existing key");
+		}));
+		assertEquals(4, map.capacity());
+		assertEquals("one", map.get(1L));
+		assertEquals("three", map.get(3L));
+		assertEquals(3, map.size());
+	}
+
+	@Test
+	void longObjectMapNullMappingDoesNotGrowButRealInsertionDoes() {
+		LongObjectMap<String> map = mapAtThreshold();
+		assertNull(map.computeIfAbsent(4L, k -> null));
+		assertFalse(map.containsKey(4L));
+		assertEquals(4, map.capacity());
+		assertEquals(3, map.size());
+		assertEquals("four", map.computeIfAbsent(4L, k -> "four"));
+		assertEquals(8, map.capacity());
+		assertEquals(4, map.size());
+		assertEquals("one", map.get(1L));
+		assertEquals("two", map.get(2L));
+		assertEquals("three", map.get(3L));
+		assertEquals("four", map.get(4L));
+	}
+
 	@Test
 	void longLongMapRehashAtMaximumCapacityThrowsIllegalStateWithoutCorruptingFields() throws Exception {
 		LongLongMap map = new LongLongMap(4);

@@ -11,6 +11,7 @@ import java.nio.file.WatchEvent;
 import java.nio.file.WatchKey;
 import java.nio.file.WatchService;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Stream;
 
@@ -377,11 +378,13 @@ final class FileWatcherService {
 
 		private void queueFile(Path path) {
 			String name = path.toString();
+			String lowerName = name.toLowerCase(Locale.ROOT);
 			if (name.endsWith(".class")) {
 				handleFileChange(path);
 			} else if (isAssetFile(path)) {
 				handleAssetChange(path);
-			} else if ((name.endsWith(".jar") || name.endsWith(".zip")) && root.equals(path.getParent())) {
+			} else if ((lowerName.endsWith(".jar") || lowerName.endsWith(".zip"))
+			           && root.equals(path.getParent())) {
 				// jar/zip 仅监控 root 一级，与常规事件路径一致。
 				handleJarChange(path);
 			}

@@ -9,6 +9,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.util.Collections;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -41,6 +42,23 @@ class BuildTriggerSweepTest {
 		assertEquals(2, result.classes.size(), result.classes.toString());
 		assertEquals(1, result.jars.size(), result.jars.toString());
 		assertTrue(result.jars.get(0).getFileName().toString().equals("lib.jar"));
+	}
+
+	@Test
+	void uppercaseZipIsCollectedUnderTurkishLocale(@TempDir Path root) throws Exception {
+		Path archive = root.resolve("bundle.ZIP");
+		write(archive, "zip", NOW);
+		write(root.resolve("nested/other.ZIP"), "nested", NOW);
+		write(root.resolve("other.ZIP.tmp"), "temp", NOW);
+		Locale previous = Locale.getDefault();
+		try {
+			Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+			BuildTriggerSweep.Result result = BuildTriggerSweep.collect(
+				Set.of(root), Collections.emptySet(), NOW - 1_000L, p -> false);
+			assertEquals(Set.of(archive), Set.copyOf(result.jars));
+		} finally {
+			Locale.setDefault(previous);
+		}
 	}
 
 	@Test

@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardWatchEventKinds;
 import java.nio.file.WatchKey;
 import java.nio.file.WatchService;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -95,6 +96,27 @@ class FileWatcherRootRecoveryTest {
 		Path nested = Files.createDirectories(root.resolve("package"));
 		Path asset = Files.writeString(nested.resolve("first.txt"), "generated before registration");
 		awaitQueued(RemoldAgent.pendingAssetChanges, asset);
+	}
+
+	@Test
+	void uppercaseZipChangeIsQueuedByLiveWatcherUnderTurkishLocale() throws Exception {
+		Path root = Files.createDirectory(tmp.resolve("archives"));
+		startWatcher(root, null);
+		awaitWatcherWaiting();
+
+		Path unrelated = Files.writeString(root.resolve("unrelated.txt"), "not an archive");
+		awaitQueued(RemoldAgent.pendingAssetChanges, unrelated);
+		Path archive = root.resolve("bundle.ZIP").toAbsolutePath().normalize();
+		assertFalse(queued(RemoldAgent.pendingJars, archive), "archive must not be queued before its event");
+
+		Locale previous = Locale.getDefault();
+		try {
+			Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+			Files.writeString(archive, "candidate archive");
+			awaitQueued(RemoldAgent.pendingJars, archive);
+		} finally {
+			Locale.setDefault(previous);
+		}
 	}
 
 	@Test

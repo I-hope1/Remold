@@ -305,7 +305,7 @@ final class AgentWatchCoordinator {
 		if (path == null) return false;
 		Path fileName = path.getFileName();
 		if (fileName == null) return false;
-		String name = fileName.toString().toLowerCase();
+		String name = fileName.toString().toLowerCase(Locale.ROOT);
 		if (name.startsWith(".") || name.endsWith(".tmp") || name.endsWith(".swp") || name.endsWith(".bak") || name.endsWith("~")) {
 			return false;
 		}
@@ -620,61 +620,30 @@ final class AgentWatchCoordinator {
 			if (!startupGateAllowsBatch()) {
 				return;
 			}
-			Set<Path> assets = null;
-			Set<Path> jars = null;
-			boolean classDue;
-			boolean assetDue;
+			Set<Path> assets = new HashSet<>();
+			Set<Path> changes = new HashSet<>();
+			Set<Path> jars = new HashSet<>();
 			synchronized (pendingChanges) {
 				long now = System.nanoTime();
-				classDue = DEBOUNCE.isClassDue(now)
-					&& (!pendingChanges.isEmpty() || !pendingJars.isEmpty());
-				assetDue = DEBOUNCE.isAssetDue(now) && !pendingAssetChanges.isEmpty();
-				// 手动热更在清防抖状态与取队列之间会收走新到的事件，留下"已到期但队列为空"的标记。
-				// 不清掉它，nextDelayNanos 恒为 0，调度器会无间隔地重复挂载本方法。
-				if (!classDue && DEBOUNCE.isClassDue(now)) DEBOUNCE.clearClass();
-				if (!assetDue && DEBOUNCE.isAssetDue(now)) DEBOUNCE.clearAsset();
-				if (assetDue) {
-					assets = new HashSet<>(pendingAssetChanges);
+				if (DEBOUNCE.isAssetDue(now)) {
+					assets.addAll(pendingAssetChanges);
 					pendingAssetChanges.clear();
 					DEBOUNCE.clearAsset();
 				}
-				if (classDue) {
-					jars = new HashSet<>(pendingJars);
-					pendingJars.clear();
-					// 先不清 Class pending：jar 解压可能向 pendingChanges 追加类文件，
-					// 这些也是本批的一部分；最终 drain 放在解压之后。
-				}
-			}
-			if (assets != null) {
-				notifyAssetChanges(assets);
-			}
-			if (!classDue) {
-				rescheduleDebounce();
-			}
-			if (classDue) {
-				Set<Path> jarAssets = new HashSet<>();
-				if (jars != null) {
-					for (Path jar : jars) {
-						try {
-							jarAssets.addAll(JarExtractor.extract(jar));
-						} catch (Throwable t) {
-							error("[HOTSWAP] Jar extraction failed for " + jar + "; remaining jars and class batch will still be processed: " + t);
-						}
-					}
-				}
-				Set<Path> changes;
-				synchronized (pendingChanges) {
-					changes = new HashSet<>(pendingChanges);
+				// 队列和 marker 的粘性到期标记一起取走。插件回调及解压期间的新事件走下一轮静默窗口。
+				if (DEBOUNCE.isClassDue(now)) {
+					changes.addAll(pendingChanges);
 					pendingChanges.clear();
-					// 解压出的资源没有经过 onAsset，不会再挂调度，必须随本批取走。
-					// 只取本次解压的条目：仍在静默窗口里的散文件资源不提前 drain。
-					pendingAssetChanges.removeAll(jarAssets);
-					// 解压期间若又有新的 jar 事件，留给下一批，不要把 Class 流标记为已处理。
-					if (pendingJars.isEmpty()) {
-						DEBOUNCE.clearClass();
-					}
-					rescheduleDebounceLocked();
+					jars.addAll(pendingJars);
+					pendingJars.clear();
+					DEBOUNCE.clearClass();
 				}
+				rescheduleDebounceLocked();
+			}
+			notifyAssetChanges(assets);
+			if (!changes.isEmpty() || !jars.isEmpty()) {
+				Set<Path> jarAssets = new HashSet<>();
+				extractJars(jars, changes, jarAssets);
 				notifyAssetChanges(jarAssets);
 				runClassBatch(changes);
 			}
@@ -756,44 +725,42 @@ final class AgentWatchCoordinator {
 	}
 
 	private static void triggerHotswapWith0Unchecked(Class<?>[] classes) {
-		// 手动/强制入口：取消挂起的防抖调度并清空两条流的状态，立即处理全部队列。
+		Set<Path> changes;
+		Set<Path> assetChanges;
+		Set<Path> jars;
+		// 手动入口与防抖入口共享批次边界，但强制取走两条流，无需等到期。
 		synchronized (pendingChanges) {
 			if (scheduledTask != null && !scheduledTask.isDone()) {
 				scheduledTask.cancel(false);
 			}
 			scheduledTask = null;
 			DEBOUNCE.clearAll();
-		}
-		// 实例存活状况每轮都可能变（对象被创建/回收），缓存必须按轮清空
-		resetLiveInstanceCache();
-		// 先把所有待处理的 jar 解压（防抖已结束，文件写入完毕）
-		Set<Path> jars;
-		synchronized (pendingChanges) {
-			jars = new HashSet<>(pendingJars);
-			pendingJars.clear();
-		}
-		for (Path jar : jars) {
-			try {
-				JarExtractor.extract(jar);
-			} catch (Throwable t) {
-				error("[HOTSWAP] Jar extraction failed for " + jar + "; remaining jars and class batch will still be processed: " + t);
-			}
-		}
-
-		Set<Path> changes;
-		Set<Path> assetChanges;
-		synchronized (pendingChanges) {
-			if (pendingChanges.isEmpty() && pendingAssetChanges.isEmpty()) return;
 			changes = new HashSet<>(pendingChanges);
 			pendingChanges.clear();
 			assetChanges = new HashSet<>(pendingAssetChanges);
 			pendingAssetChanges.clear();
+			jars = new HashSet<>(pendingJars);
+			pendingJars.clear();
 		}
+		resetLiveInstanceCache();
+		extractJars(jars, changes, assetChanges);
 		if (!assetChanges.isEmpty()) {
 			notifyAssetChanges(assetChanges);
 		}
 		if (!changes.isEmpty()) {
 			processChanges(changes, classes);
+		}
+	}
+
+	private static void extractJars(Set<Path> jars, Set<Path> changes, Set<Path> assets) {
+		for (Path jar : jars) {
+			try {
+				JarExtractor.Entries entries = JarExtractor.extract(jar);
+				changes.addAll(entries.classes);
+				assets.addAll(entries.assets);
+			} catch (Throwable t) {
+				error("[HOTSWAP] Jar extraction failed for " + jar + "; remaining jars and class batch will still be processed: " + t);
+			}
 		}
 	}
 

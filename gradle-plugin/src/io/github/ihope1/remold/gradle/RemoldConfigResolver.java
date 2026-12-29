@@ -15,6 +15,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -556,7 +557,7 @@ public final class RemoldConfigResolver {
     }
 
     public static String[] resolveExecutableAndHome(Project project, RemoldExtension ext) {
-        boolean isWin = System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win");
+        boolean isWin = System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("win");
         String execPath = new File(System.getProperty("java.home"), isWin ? "bin/java.exe" : "bin/java").getAbsolutePath();
         String execHome = toJreHome(System.getProperty("java.home"), isWin);
         if (!new File(execPath).exists()) {
@@ -636,7 +637,7 @@ public final class RemoldConfigResolver {
             }
             mode = "auto";
         }
-        return mode.trim().toLowerCase(java.util.Locale.ROOT);
+        return mode.trim().toLowerCase(Locale.ROOT);
     }
 
     public static File resolveDeployDir(Project project, RemoldExtension ext) {
@@ -1005,7 +1006,7 @@ public final class RemoldConfigResolver {
     static String agentJarCheckMode(Project project) {
         Object raw = project == null ? null : project.findProperty("remold.agentJarCheck");
         if (raw == null) return "fail";
-        String text = raw.toString().trim().toLowerCase(java.util.Locale.ROOT);
+        String text = raw.toString().trim().toLowerCase(Locale.ROOT);
         if (text.isEmpty()) return "fail";
         if ("warn".equals(text)) return "warn";
         if ("off".equals(text) || "false".equals(text)) return "off";

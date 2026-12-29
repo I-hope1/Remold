@@ -4,6 +4,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 
 import org.gradle.api.DefaultTask;
@@ -91,7 +92,7 @@ public abstract class StartRemoldTask extends DefaultTask {
             projectDir.mkdirs();
         }
         File argsFile = new File(buildDir, "remold/remold.args");
-        boolean isWin = System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win");
+        boolean isWin = System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("win");
 
         try {
             if (isWin) {

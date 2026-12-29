@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -87,7 +88,7 @@ final class JavacDaemon {
 	private static File javaFor(String javacPath) {
 		File javac = new File(javacPath);
 		File bin = javac.getParentFile();
-		boolean win = System.getProperty("os.name").toLowerCase().contains("win");
+		boolean win = System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("win");
 		File java = new File(bin, win ? "java.exe" : "java");
 		return java.isFile() ? java : new File(bin, "java");
 	}
@@ -180,7 +181,7 @@ final class JavacDaemon {
 	 */
 	static boolean tryRun(String[] cmd) {
 		if (!configured() || cmd.length < 2) return false;
-		if (!new File(cmd[0]).getName().toLowerCase().startsWith("javac")) return false;
+		if (!new File(cmd[0]).getName().toLowerCase(Locale.ROOT).startsWith("javac")) return false;
 
 		String outDir = null;
 		List<String> options = new ArrayList<>();

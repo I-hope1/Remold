@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -88,7 +89,7 @@ public final class Pr3CommitScalingProbe {
 
 		if (!"default".equals(mode)) {
 			runAblationTier(mode);
-			out.println("PR3-COMMIT-SCALING-" + mode.toUpperCase() + " OK loadavg=" + loadAverage());
+			out.println("PR3-COMMIT-SCALING-" + mode.toUpperCase(Locale.ROOT) + " OK loadavg=" + loadAverage());
 			return;
 		}
 

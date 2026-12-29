@@ -32,7 +32,7 @@ public class MetaspaceGrowthProbe {
 
 	private static MemoryPoolMXBean getMetaspacePool() {
 		for (MemoryPoolMXBean pool : ManagementFactory.getMemoryPoolMXBeans()) {
-			if (pool.getName().toLowerCase().contains("metaspace")) {
+			if (pool.getName().toLowerCase(Locale.ROOT).contains("metaspace")) {
 				return pool;
 			}
 		}

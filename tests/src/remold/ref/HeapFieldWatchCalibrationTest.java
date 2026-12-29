@@ -8,6 +8,7 @@ import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
@@ -709,7 +710,7 @@ class HeapFieldWatchCalibrationTest {
 	 * 不会被伪装成"迁移通过"。</p>
 	 */
 	private static File javaExecutable() {
-		String exe = System.getProperty("os.name", "").toLowerCase().contains("win") ? "java.exe" : "java";
+		String exe = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win") ? "java.exe" : "java";
 		String explicit = System.getProperty("remold.heapwatch.childJava");
 		if (explicit != null && !explicit.trim().isEmpty()) {
 			File file = new File(explicit.trim());

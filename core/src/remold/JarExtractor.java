@@ -8,7 +8,6 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -26,8 +25,6 @@ import static remold.RemoldAgent.error;
 import static remold.RemoldAgent.info;
 import static remold.RemoldAgent.isAssetFile;
 import static remold.RemoldAgent.log;
-import static remold.RemoldAgent.pendingAssetChanges;
-import static remold.RemoldAgent.pendingChanges;
 import static remold.RemoldAgent.warn;
 
 /**
@@ -53,15 +50,14 @@ final class JarExtractor {
 		return tmpToJar;
 	}
 
-	/**
-	 * 将 jar/zip 内所有 .class 解压到固定临时目录（基于 jar 路径 hash 保持稳定），
-	 * 每次更新前先清空旧内容，避免 tmpdir 无限膨胀。
-	 * 解压结果批量加入 {@code pendingChanges}，并维护 {@link #tmpToJar()} 映射。
-	 *
-	 * @return 本次加入 {@code pendingAssetChanges} 的资源路径。它们不经过防抖状态机，
-	 *         防抖批次的调用方须自行取走并通知
-	 */
-	static List<Path> extract(Path jarPath) {
+	/** 结果归调用方的批次所有。解压期间到达的 watcher 事件留在共享队列中。 */
+	static final class Entries {
+		final List<Path> classes = new ArrayList<>();
+		final List<Path> assets = new ArrayList<>();
+	}
+
+	/** 解压到路径稳定的临时目录，并维护 {@link #tmpToJar()} 映射。 */
+	static Entries extract(Path jarPath) {
 		try {
 			// 固定路径：<tmpdir>/remold-hotswap/<stem>-<jarPathHash>
 			String stem = jarPath.getFileName().toString().replaceAll("[^a-zA-Z0-9_-]", "_");
@@ -82,8 +78,7 @@ final class JarExtractor {
 			tmpToJar.entrySet().removeIf(e -> e.getValue().equals(jarPath));
 
 			Path tmpDirNormalized = tmpDir.normalize();
-			List<Path> extracted = new ArrayList<>();
-			List<Path> extractedAssets = new ArrayList<>();
+			Entries entries = new Entries();
 			try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(Files.newInputStream(jarPath)))) {
 				ZipEntry entry;
 				while ((entry = zis.getNextEntry()) != null) {
@@ -100,13 +95,13 @@ final class JarExtractor {
 								if (parent != null) Files.createDirectories(parent);
 								Files.write(outPath, zis.readAllBytes());
 								tmpToJar.put(outPath, jarPath);
-								extracted.add(outPath);
+								entries.classes.add(outPath);
 							} else if (isAssetFile(outPath)) {
 								Path parent = outPath.getParent();
 								if (parent != null) Files.createDirectories(parent);
 								Files.write(outPath, zis.readAllBytes());
 								tmpToJar.put(outPath, jarPath);
-								extractedAssets.add(outPath);
+								entries.assets.add(outPath);
 							}
 						}
 					} finally {
@@ -115,25 +110,19 @@ final class JarExtractor {
 				}
 			}
 
-			if (extracted.isEmpty() && extractedAssets.isEmpty()) {
+			if (entries.classes.isEmpty() && entries.assets.isEmpty()) {
 				if (DEBUG) log("[JAR] No relevant entries in: " + jarPath);
-				return Collections.emptyList();
 			}
-			if (!extracted.isEmpty()) {
-				info("[JAR] Extracted " + extracted.size() + " classes from " + jarPath.getFileName() + " → " + tmpDir);
+			if (!entries.classes.isEmpty()) {
+				info("[JAR] Extracted " + entries.classes.size() + " classes from " + jarPath.getFileName() + " → " + tmpDir);
 			}
-			if (!extractedAssets.isEmpty()) {
-				info("[JAR] Extracted " + extractedAssets.size() + " assets from " + jarPath.getFileName() + " → " + tmpDir);
+			if (!entries.assets.isEmpty()) {
+				info("[JAR] Extracted " + entries.assets.size() + " assets from " + jarPath.getFileName() + " → " + tmpDir);
 			}
-			// 批量加入，只锁一次
-			synchronized (pendingChanges) {
-				if (!extracted.isEmpty()) pendingChanges.addAll(extracted);
-				if (!extractedAssets.isEmpty()) pendingAssetChanges.addAll(extractedAssets);
-			}
-			return extractedAssets;
+			return entries;
 		} catch (IOException e) {
 			error("Failed to extract jar/zip: " + jarPath, e);
-			return Collections.emptyList();
+			return new Entries();
 		}
 	}
 

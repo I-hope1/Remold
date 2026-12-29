@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
@@ -70,7 +71,7 @@ final class BuildTriggerSweep {
 							Path abs = path.toAbsolutePath().normalize();
 							if (ignored != null && ignored.test(abs)) return;
 							String name = abs.getFileName() == null
-							               ? "" : abs.getFileName().toString().toLowerCase();
+							               ? "" : abs.getFileName().toString().toLowerCase(Locale.ROOT);
 							boolean isClass = name.endsWith(".class");
 							boolean isArchive = name.endsWith(".jar") || name.endsWith(".zip");
 							if (!isClass && !isArchive) return;

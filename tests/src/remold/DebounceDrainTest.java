@@ -4,19 +4,26 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Opcodes;
 
 import java.io.IOException;
 import java.io.OutputStream;
 import java.lang.instrument.Instrumentation;
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -30,6 +37,7 @@ class DebounceDrainTest {
 	Path tmp;
 
 	private final Set<Path> notified = new HashSet<>();
+	private Path classDuringNotification;
 
 	private final HotswapPlugin recorder = new HotswapPlugin() {
 		@Override
@@ -40,6 +48,9 @@ class DebounceDrainTest {
 		@Override
 		public void onAssetsChanged(Set<Path> changedAssets) {
 			notified.addAll(changedAssets);
+			if (classDuringNotification != null) {
+				RemoldAgent.handleFileChange(classDuringNotification);
+			}
 		}
 	};
 
@@ -84,6 +95,95 @@ class DebounceDrainTest {
 
 		assertEquals(-1L, RemoldAgent.DEBOUNCE.nextDelayNanos(System.nanoTime()),
 			"a due stream with nothing queued must be cleared, otherwise it is rescheduled with zero delay forever");
+	}
+
+	private static byte[] classBytes(String name, int version) {
+		ClassWriter writer = new ClassWriter(0);
+		writer.visit(Opcodes.V11, Opcodes.ACC_PUBLIC, name, null, "java/lang/Object", null);
+		writer.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+			"VERSION", "I", null, version).visitEnd();
+		writer.visitEnd();
+		return writer.toByteArray();
+	}
+
+	@Test
+	void classArrivingInAssetCallbackKeepsItsOwnQuietWindow() throws IOException {
+		RemoldAgent.DEBOUNCE.setWindows(60_000, 0);
+		Path asset = Files.write(tmp.resolve("ready.png"), new byte[]{1});
+		Path jar = tmp.resolve("ready.jar");
+		byte[] ready = classBytes("watch/Ready", 1);
+		try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(jar))) {
+			zip.putNextEntry(new ZipEntry("watch/Ready.class"));
+			zip.write(ready);
+			zip.closeEntry();
+		}
+		Path next = Files.write(tmp.resolve("Next.class"), classBytes("watch/Next", 1));
+		classDuringNotification = next;
+		Map<String, byte[]> received = new HashMap<>();
+		BytecodeTransformerBridge bridge = (loader, name, target, bytes) -> {
+			received.put(name, bytes);
+			// End the fixture at the bytecode consumer, before attempting a live class definition.
+			throw new BytecodeTransformerBridge.Abort("fixture stops after reading batch input");
+		};
+		RemoldAgent.addTransformerBridge(bridge);
+		try {
+			synchronized (RemoldAgent.pendingChanges) {
+				RemoldAgent.pendingJars.add(jar);
+				RemoldAgent.pendingAssetChanges.add(asset);
+				long now = System.nanoTime();
+				RemoldAgent.DEBOUNCE.markClassDueNow(now);
+				RemoldAgent.DEBOUNCE.onAsset(now);
+				assertTrue(RemoldAgent.DEBOUNCE.isClassDue(now));
+				assertTrue(RemoldAgent.DEBOUNCE.isAssetDue(now));
+			}
+
+			AgentWatchCoordinator.triggerDueHotswap();
+			assertEquals(Set.of(asset), notified);
+			assertEquals(Set.of("watch.Ready"), received.keySet());
+			assertArrayEquals(ready, received.get("watch.Ready"));
+			assertEquals(Set.of(next), RemoldAgent.pendingChanges);
+			assertTrue(RemoldAgent.DEBOUNCE.nextDelayNanos(System.nanoTime()) > 0);
+
+			byte[] finished = classBytes("watch/Next", 2);
+			Files.write(next, finished);
+			AgentWatchCoordinator.triggerDueHotswap();
+			assertEquals(Set.of("watch.Ready"), received.keySet());
+			RemoldAgent.DEBOUNCE.markClassDueNow(System.nanoTime());
+			AgentWatchCoordinator.triggerDueHotswap();
+			assertArrayEquals(finished, received.get("watch.Next"));
+			assertTrue(RemoldAgent.pendingChanges.isEmpty());
+			assertEquals(-1L, RemoldAgent.DEBOUNCE.nextDelayNanos(System.nanoTime()));
+		} finally {
+			RemoldAgent.removeTransformerBridge(bridge);
+		}
+	}
+
+	@Test
+	void uppercasePropertiesReachThePluginUnderTurkishLocale() throws IOException {
+		Path jar = tmp.resolve("bundle.jar");
+		try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(jar))) {
+			zip.putNextEntry(new ZipEntry("i18n/messages.PROPERTIES"));
+			zip.write("key=value".getBytes(StandardCharsets.UTF_8));
+			zip.closeEntry();
+			zip.putNextEntry(new ZipEntry("i18n/ignored.PROPERTIES.tmp"));
+			zip.closeEntry();
+		}
+		RemoldAgent.DEBOUNCE.setWindows(0, 0);
+		synchronized (RemoldAgent.pendingChanges) {
+			RemoldAgent.pendingJars.add(jar);
+			RemoldAgent.DEBOUNCE.onClass(System.nanoTime());
+		}
+		Locale previous = Locale.getDefault();
+		try {
+			Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+			AgentWatchCoordinator.triggerDueHotswap();
+		} finally {
+			Locale.setDefault(previous);
+		}
+		assertEquals(1, notified.size());
+		Path asset = notified.iterator().next();
+		assertEquals(jar, RemoldAgent.sourceJarOf(asset));
+		assertEquals("key=value", Files.readString(asset));
 	}
 
 	@Test

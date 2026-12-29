@@ -1319,7 +1319,7 @@ public class RemoldAgent {
 		}
 	}
 
-	/** 待处理的 .class 变动；包内可见以让 {@link JarExtractor} 批量入队（所有访问均在 synchronized(pendingChanges) 内） */
+	/** 待处理的 .class 变动；所有访问均在 synchronized(pendingChanges) 内 */
 	static final Set<Path>                pendingChanges = Collections.synchronizedSet(new HashSet<>());
 	/** 待解压的 jar/zip，防抖后统一解压；所有访问均在 synchronized(pendingChanges) 内，无需额外同步 */
 	static final Set<Path>                pendingJars    = new HashSet<>();

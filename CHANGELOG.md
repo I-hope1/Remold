@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（Gradle 插件下载缓存）**：agent / 插件 jar 此前直接写入缓存的最终路径，连接提前关闭（JDK
+  静默返回 EOF）或构建被中断时会留下半截文件，之后仅凭"大于 1 KiB"一直复用。现在先写同目录临时
+  文件，长度与 zip 结构校验通过后再移入；缓存中已损坏的 jar 会重新解析/下载。
+
 - **Fixed（Idea 运行配置 `$PROJECT_DIR$` 折叠下标错位）**：`IdeaRunConfigGenerator.makePortable` 先用
   `toLowerCase()` 得到副本，再拿副本上的 `indexOf` 下标去切原串；Unicode 小写折叠会改变长度
   （U+0130 折叠成两个码元），下标错位后生成的运行配置会带上根路径残尾，而且 `toLowerCase()` 还依赖

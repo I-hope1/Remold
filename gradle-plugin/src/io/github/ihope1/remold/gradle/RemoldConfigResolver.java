@@ -3,11 +3,11 @@ package io.github.ihope1.remold.gradle;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -17,7 +17,9 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.jar.JarFile;
+import java.util.zip.ZipFile;
 
 import org.gradle.api.GradleException;
 import org.gradle.api.Project;
@@ -198,7 +200,7 @@ public final class RemoldConfigResolver {
             File cacheDir = new File(project.getGradle().getGradleUserHomeDir(), "caches/remold");
             File cachedJar = new File(cacheDir, "remold-agent-" + ver + ".jar");
 
-            if (cachedJar.exists() && cachedJar.length() > 1024) {
+            if (isCompleteJar(cachedJar)) {
                 agentFile = cachedJar;
             } else {
                 // JitPack（以及本仓库 mavenLocal 的 jitpack publication）的坐标带 v 前缀：
@@ -741,17 +743,20 @@ public final class RemoldConfigResolver {
         } catch (Throwable ignored) {
         }
 
+        File downloadedPlugin = ver == null ? null : new File(project.getGradle().getGradleUserHomeDir(),
+                "caches/remold/remold-plugin-" + targetModule + "-" + ver + ".jar");
         if (ver != null) {
             File m2Root = new File(System.getProperty("user.home"), ".m2/repository");
             String[] groupPaths = new String[]{"io/github/i-hope1/remold", "com/github/I-hope1/Remold"};
             for (String groupPath : groupPaths) {
                 candidates.add(new File(m2Root, groupPath + "/plugin-" + targetModule + "/" + ver + "/plugin-" + targetModule + "-" + ver + ".jar"));
             }
-            candidates.add(new File(project.getGradle().getGradleUserHomeDir(), "caches/remold/remold-plugin-" + targetModule + "-" + ver + ".jar"));
+            candidates.add(downloadedPlugin);
         }
 
         for (File c : candidates) {
-            if (c.exists()) return c;
+            // 下载缓存可能残留半截文件（旧版本直接写最终路径），只复用结构完整的 jar。
+            if (c.equals(downloadedPlugin) ? isCompleteJar(c) : c.exists()) return c;
         }
 
         if (ver != null) {
@@ -765,7 +770,7 @@ public final class RemoldConfigResolver {
 
             File cacheDir = new File(project.getGradle().getGradleUserHomeDir(), "caches/remold");
             File cachedJar = new File(cacheDir, "remold-plugin-" + targetModule + "-" + ver + ".jar");
-            if (cachedJar.exists() && cachedJar.length() > 1024) {
+            if (isCompleteJar(cachedJar)) {
                 return cachedJar;
             }
 
@@ -837,27 +842,50 @@ public final class RemoldConfigResolver {
                     continue;
                 }
                 if (code == 200) {
-                    try (InputStream inStream = conn.getInputStream();
-                         OutputStream outStream = Files.newOutputStream(targetFile.toPath())) {
-                        byte[] buffer = new byte[8192];
-                        int read;
-                        while ((read = inStream.read(buffer)) != -1) {
-                            outStream.write(buffer, 0, read);
-                        }
-                    }
-                    if (targetFile.exists() && targetFile.length() > 1024) {
-                        return true;
-                    } else {
-                        targetFile.delete();
-                    }
+                    return saveJar(conn, targetFile.toPath());
                 }
                 break;
             } catch (Exception ignored) {
-                targetFile.delete();
                 break;
             }
         }
         return false;
+    }
+
+    /**
+     * 响应体先写入同目录临时文件，长度与 zip 结构都通过后才移到 {@code target}。
+     * 连接提前关闭时 {@link HttpURLConnection} 可能静默返回 EOF，因此必须显式比对长度。
+     */
+    private static boolean saveJar(HttpURLConnection conn, Path target) throws IOException {
+        Path partial = target.resolveSibling(target.getFileName() + "." + UUID.randomUUID() + ".part");
+        try {
+            long expected = conn.getContentLengthLong();
+            long received;
+            try (InputStream in = conn.getInputStream()) {
+                received = Files.copy(in, partial);
+            }
+            if ((expected >= 0 && received != expected) || !isCompleteJar(partial.toFile())) {
+                return false;
+            }
+            try {
+                Files.move(partial, target, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException atomicMoveFailed) {
+                Files.move(partial, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            return true;
+        } finally {
+            Files.deleteIfExists(partial);
+        }
+    }
+
+    /** 大于 1 KiB 且能读出 zip 中央目录；被截断的 jar 缺少尾部记录，打开即失败。 */
+    static boolean isCompleteJar(File jar) {
+        if (!jar.isFile() || jar.length() <= 1024) return false;
+        try (ZipFile zip = new ZipFile(jar)) {
+            return zip.size() > 0;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     public static boolean usesMixinEcosystem(Project project) {

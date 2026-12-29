@@ -1,0 +1,203 @@
+package remold.jvmti;
+
+import org.junit.jupiter.api.Test;
+
+import java.io.*;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.*;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Regression tests for {@code panama} module audit findings in {@link JdwpClient},
+ * {@link CrashVariableInterceptor}, {@link FrameLocals}, and {@link StackCapture}.
+ */
+class PanamaAuditTest {
+
+	@Test
+	void crashVariableInterceptorIsInternalMatchesBothSlashAndDotNames() {
+		assertTrue(CrashVariableInterceptor.isInternal("java/lang/String"));
+		assertTrue(CrashVariableInterceptor.isInternal("javax/swing/JPanel"));
+		assertTrue(CrashVariableInterceptor.isInternal("sun/misc/Unsafe"));
+		assertTrue(CrashVariableInterceptor.isInternal("com/sun/proxy/$Proxy0"));
+		assertTrue(CrashVariableInterceptor.isInternal("jdk/internal/misc/Unsafe"));
+
+		assertTrue(CrashVariableInterceptor.isInternal("java.lang.String"));
+		assertTrue(CrashVariableInterceptor.isInternal("jdk.internal.misc.Unsafe"));
+
+		assertFalse(CrashVariableInterceptor.isInternal("remold/RemoldAgent"));
+		assertFalse(CrashVariableInterceptor.isInternal("arc/backend/sdl/SdlApplication"));
+		assertFalse(CrashVariableInterceptor.isInternal(null));
+	}
+
+	@Test
+	void stackCaptureParseJdwpPortHandlesIpv4WildcardBareAndIpv6() {
+		assertEquals(5005, StackCapture.parseJdwpPort(List.of("-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=5005")));
+		assertEquals(5005, StackCapture.parseJdwpPort(List.of("-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:5005")));
+		assertEquals(5005, StackCapture.parseJdwpPort(List.of("-agentlib:jdwp=transport=dt_socket,server=y,address=127.0.0.1:5005,suspend=n")));
+		assertEquals(5005, StackCapture.parseJdwpPort(List.of("-agentlib:jdwp=transport=dt_socket,server=y,address=[::1]:5005,suspend=n")));
+		assertNull(StackCapture.parseJdwpPort(List.of("-Xmx1g")));
+		assertNull(StackCapture.parseJdwpPort(null));
+	}
+
+	@Test
+	void frameLocalsCloseHandlesNullAndEmptyGracefully() throws Exception {
+		FrameLocals nullLocals = new FrameLocals("com/example/Foo", 1L, "bar", "()V", 0, 0L, null);
+		assertDoesNotThrow(nullLocals::close);
+
+		FrameLocals emptyLocals = new FrameLocals("com/example/Foo", 1L, "bar", "()V", 0, 0L, List.of());
+		assertDoesNotThrow(emptyLocals::close);
+	}
+
+	@Test
+	void jdwpClientRejectsMalformedPacketLengthWithIOException() throws Exception {
+		try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+			ExecutorService exec = Executors.newSingleThreadExecutor();
+			try {
+				Future<?> serverTask = exec.submit(() -> {
+					try (Socket s = server.accept()) {
+						DataInputStream in = new DataInputStream(s.getInputStream());
+						DataOutputStream out = new DataOutputStream(s.getOutputStream());
+						byte[] hs = new byte[14];
+						in.readFully(hs);
+						out.write(hs);
+						out.flush();
+
+						// Read IDSizes command header (11 bytes)
+						byte[] cmd = new byte[11];
+						in.readFully(cmd);
+						int id = ByteBuffer.wrap(cmd).getInt(4);
+
+						// Reply with malformed length = 4 (< 11)
+						ByteBuffer bad = ByteBuffer.allocate(11);
+						bad.putInt(4);
+						bad.putInt(id);
+						bad.put((byte) 0x80);
+						bad.putShort((short) 0);
+						out.write(bad.array());
+						out.flush();
+					} catch (IOException ignored) { }
+				});
+
+				IOException ex = assertThrows(IOException.class, () -> new JdwpClient("127.0.0.1", server.getLocalPort()));
+				assertTrue(ex.getMessage().contains("Invalid JDWP packet length"));
+				serverTask.get(5, TimeUnit.SECONDS);
+			} finally {
+				exec.shutdownNow();
+			}
+		}
+	}
+
+	@Test
+	void jdwpClientThrowsEofOnTruncatedReplyAndDecodesUtf8ThreadNames() throws Exception {
+		// 1. Truncated reply throws EOFException
+		try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+			ExecutorService exec = Executors.newSingleThreadExecutor();
+			try {
+				Future<?> serverTask = exec.submit(() -> {
+					try (Socket s = server.accept()) {
+						DataInputStream in = new DataInputStream(s.getInputStream());
+						DataOutputStream out = new DataOutputStream(s.getOutputStream());
+						byte[] hs = new byte[14];
+						in.readFully(hs);
+						out.write(hs);
+						out.flush();
+
+						byte[] cmd = new byte[11];
+						in.readFully(cmd);
+						int id = ByteBuffer.wrap(cmd).getInt(4);
+
+						// Claim 31 bytes (20-byte payload), write only 4 payload bytes then close
+						ByteBuffer partial = ByteBuffer.allocate(15);
+						partial.putInt(31);
+						partial.putInt(id);
+						partial.put((byte) 0x80);
+						partial.putShort((short) 0);
+						partial.putInt(8);
+						out.write(partial.array());
+						out.flush();
+					} catch (IOException ignored) { }
+				});
+
+				assertThrows(EOFException.class, () -> new JdwpClient("127.0.0.1", server.getLocalPort()));
+				serverTask.get(5, TimeUnit.SECONDS);
+			} finally {
+				exec.shutdownNow();
+			}
+		}
+
+		// 2. Valid UTF-8 thread name decodes cleanly
+		String expectedName = "主线程-Remold";
+		try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+			ExecutorService exec = Executors.newSingleThreadExecutor();
+			try {
+				Future<?> serverTask = exec.submit(() -> {
+					try (Socket s = server.accept()) {
+						DataInputStream in = new DataInputStream(s.getInputStream());
+						DataOutputStream out = new DataOutputStream(s.getOutputStream());
+						byte[] hs = new byte[14];
+						in.readFully(hs);
+						out.write(hs);
+						out.flush();
+
+						// 1) IDSizes
+						int id1 = readCommandId(in);
+						ByteBuffer idSizes = ByteBuffer.allocate(20);
+						idSizes.putInt(8).putInt(8).putInt(8).putInt(8).putInt(8);
+						writeReply(out, id1, idSizes.array());
+
+						// 2) AllThreads -> 1 thread (id = 42L)
+						int id2 = readCommandId(in);
+						ByteBuffer allThreads = ByteBuffer.allocate(12);
+						allThreads.putInt(1).putLong(42L);
+						writeReply(out, id2, allThreads.array());
+
+						// 3) ThreadReference.Name -> UTF-8 string
+						int id3 = readCommandId(in);
+						byte[] utf8 = expectedName.getBytes(StandardCharsets.UTF_8);
+						ByteBuffer nameBuf = ByteBuffer.allocate(4 + utf8.length);
+						nameBuf.putInt(utf8.length).put(utf8);
+						writeReply(out, id3, nameBuf.array());
+					} catch (IOException ignored) { }
+				});
+
+				Map<Long, String> observed = new HashMap<>();
+				try (JdwpClient client = new JdwpClient("127.0.0.1", server.getLocalPort())) {
+					client.allThreads((name, id) -> observed.put(id, name));
+				}
+				assertEquals(Map.of(42L, expectedName), observed);
+				serverTask.get(5, TimeUnit.SECONDS);
+			} finally {
+				exec.shutdownNow();
+			}
+		}
+	}
+
+	private static int readCommandId(DataInputStream in) throws IOException {
+		int len = in.readInt();
+		int id = in.readInt();
+		in.readByte(); // flags
+		in.readByte(); // cmdSet
+		in.readByte(); // cmd
+		if (len > 11) {
+			in.readFully(new byte[len - 11]);
+		}
+		return id;
+	}
+
+	private static void writeReply(DataOutputStream out, int id, byte[] payload) throws IOException {
+		ByteBuffer pkt = ByteBuffer.allocate(11 + payload.length);
+		pkt.putInt(11 + payload.length);
+		pkt.putInt(id);
+		pkt.put((byte) 0x80);
+		pkt.putShort((short) 0);
+		pkt.put(payload);
+		out.write(pkt.array());
+		out.flush();
+	}
+}

@@ -3,6 +3,7 @@ package remold.jvmti;
 import java.io.*;
 import java.net.Socket;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -17,33 +18,43 @@ public class JdwpClient implements Closeable {
 	private int objectIDSize;
 	private int frameIDSize;
 
-	private static final byte[] HANDSHAKE = "JDWP-Handshake".getBytes();
+	private static final byte[] HANDSHAKE = "JDWP-Handshake".getBytes(StandardCharsets.US_ASCII);
 
 	// ─────────────────────────────────────────────────────────────
 	// 1. 建立连接 + Handshake + 查 IDSizes
 	// ─────────────────────────────────────────────────────────────
 	public JdwpClient(String host, int port) throws IOException {
 		socket = new Socket(host, port);
-		socket.setTcpNoDelay(true);
-		out = new DataOutputStream(socket.getOutputStream());
-		in = new DataInputStream(socket.getInputStream());
+		try {
+			socket.setTcpNoDelay(true);
+			out = new DataOutputStream(socket.getOutputStream());
+			in = new DataInputStream(socket.getInputStream());
 
-		// Handshake
-		out.write(HANDSHAKE);
-		out.flush();
-		byte[] resp = in.readNBytes(HANDSHAKE.length);
-		if (!Arrays.equals(resp, HANDSHAKE)) { throw new IOException("JDWP handshake failed"); }
+			// Handshake
+			out.write(HANDSHAKE);
+			out.flush();
+			byte[] resp = new byte[HANDSHAKE.length];
+			in.readFully(resp);
+			if (!Arrays.equals(resp, HANDSHAKE)) { throw new IOException("JDWP handshake failed"); }
 
-		// 查询 ID 尺寸 (VirtualMachine.IDSizes cmdSet=1 cmd=7)
-		byte[]     reply = sendCommand(1, 7, new byte[0]);
-		ByteBuffer buf   = ByteBuffer.wrap(reply);
-		buf.getInt();              // fieldIDSize    (不需要)
-		buf.getInt();              // methodIDSize   (不需要)
-		objectIDSize = buf.getInt(); // objectIDSize  ← threadID 用这个
-		buf.getInt();              // referenceTypeIDSize
-		frameIDSize = buf.getInt(); // frameIDSize
-		System.out.printf("[JDWP] objectIDSize=%d frameIDSize=%d%n",
-		 objectIDSize, frameIDSize);
+			// 查询 ID 尺寸 (VirtualMachine.IDSizes cmdSet=1 cmd=7)
+			byte[]     reply = sendCommand(1, 7, new byte[0]);
+			ByteBuffer buf   = ByteBuffer.wrap(reply);
+			buf.getInt();              // fieldIDSize    (不需要)
+			buf.getInt();              // methodIDSize   (不需要)
+			objectIDSize = buf.getInt(); // objectIDSize  ← threadID 用这个
+			buf.getInt();              // referenceTypeIDSize
+			frameIDSize = buf.getInt(); // frameIDSize
+			System.out.printf("[JDWP] objectIDSize=%d frameIDSize=%d%n",
+			 objectIDSize, frameIDSize);
+		} catch (Throwable t) {
+			try {
+				socket.close();
+			} catch (IOException suppressed) {
+				t.addSuppressed(suppressed);
+			}
+			throw t;
+		}
 	}
 
 	public interface ThreadConsumer {
@@ -130,7 +141,11 @@ public class JdwpClient implements Closeable {
 			byte flags     = in.readByte();
 			int  errorCode = in.readUnsignedShort(); // flags=0x80时这里是errorCode
 
-			byte[] data = in.readNBytes(replyLen - 11);
+			if (replyLen < 11) {
+				throw new IOException("Invalid JDWP packet length: " + replyLen);
+			}
+			byte[] data = new byte[replyLen - 11];
+			in.readFully(data);
 
 			if ((flags & 0x80) == 0) {
 				// 收到 Command 包（JVM 主动发的 Event），跳过
@@ -183,10 +198,13 @@ public class JdwpClient implements Closeable {
 	}
 
 	private static String readJdwpString(ByteBuffer buf) {
-		int    len   = buf.getInt();
+		int len = buf.getInt();
+		if (len < 0) {
+			throw new IllegalArgumentException("Negative JDWP string length: " + len);
+		}
 		byte[] bytes = new byte[len];
 		buf.get(bytes);
-		return new String(bytes);
+		return new String(bytes, StandardCharsets.UTF_8);
 	}
 
 	private static String jdwpErrorName(int code) {

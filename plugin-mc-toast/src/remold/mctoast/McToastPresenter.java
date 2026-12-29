@@ -599,6 +599,7 @@ public final class McToastPresenter {
 		private volatile ToastModel model;
 		private volatile long shownAtMillis;
 		private volatile boolean timerStarted;
+		private volatile boolean renderFailed;
 		private volatile Object visibility;
 
 		ToastInvocationHandler(HostBinding binding, ToastModel model) {
@@ -613,6 +614,7 @@ public final class McToastPresenter {
 			}
 			this.model = newModel;
 			this.timerStarted = false;
+			this.renderFailed = false;
 			this.visibility = binding.showVisibility;
 		}
 
@@ -660,14 +662,14 @@ public final class McToastPresenter {
 					}
 					Object font = binding.resolveFont(binding.clientInstance());
 					if (args[0] != null && font != null) {
-						renderCard(args[0], font, this.model);
+						renderCardSafely(args[0], font);
 					}
-					return vis;
+					return visibility;
 				}
 				// 1.21.4+ 契约：draw(DrawContext, TextRenderer, long) -> void（计时由 update 维护）
 				Object font = args[1] != null ? args[1] : binding.resolveFont(binding.clientInstance());
-				if (args[0] != null && font != null) {
-					renderCard(args[0], font, this.model);
+				if (!renderFailed && args[0] != null && font != null) {
+					renderCardSafely(args[0], font);
 				}
 				return null;
 			}
@@ -690,6 +692,9 @@ public final class McToastPresenter {
 		}
 
 		private Object updateVisibility(Object toastManager) {
+			if (renderFailed) {
+				return binding.hideVisibility;
+			}
 			long now = clockMs.getAsLong();
 			if (!timerStarted) {
 				shownAtMillis = now;
@@ -700,6 +705,18 @@ public final class McToastPresenter {
 				return binding.hideVisibility;
 			}
 			return binding.showVisibility;
+		}
+
+		private void renderCardSafely(Object drawContext, Object font) {
+			try {
+				renderCard(drawContext, font, this.model);
+			} catch (Exception e) {
+				// draw/render happens after the scheduled add, on the host render thread.
+				// Hide this card rather than propagating a rendering error into the host.
+				this.renderFailed = true;
+				this.visibility = binding.hideVisibility;
+				warnOnce("Failed to render HotSwap Toast: " + e);
+			}
 		}
 
 		private void renderCard(Object drawContext, Object font, ToastModel current) throws Exception {

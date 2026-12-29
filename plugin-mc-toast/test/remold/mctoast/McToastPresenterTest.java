@@ -50,7 +50,11 @@ class McToastPresenterTest {
 			+ "import net.minecraft.client.font.TextRenderer;\n"
 			+ "public class DrawContext {\n"
 			+ "  public final List<String> ops = new ArrayList<>();\n"
+			+ "  public boolean failFill;\n"
+			+ "  public int fillCalls;\n"
 			+ "  public void fill(int x1, int y1, int x2, int y2, int color) {\n"
+			+ "    fillCalls++;\n"
+			+ "    if (failFill) throw new IllegalStateException(\"mock draw failure\");\n"
 			+ "    ops.add(\"fill:\" + x1 + \",\" + y1 + \",\" + x2 + \",\" + y2);\n"
 			+ "  }\n"
 			+ "  public int drawText(TextRenderer tr, String text, int x, int y, int color, boolean shadow) {\n"
@@ -163,6 +167,24 @@ class McToastPresenterTest {
 			.invoke(toast, drawCtx4, tm, 0L);
 		assertEquals("HIDE", vis3.toString());
 		assertTrue(warns.isEmpty(), "Unexpected warnings: " + warns);
+
+		// A host drawing exception happens after show() has returned.
+		presenter.show(ToastModel.from(new HotswapBatchReport(65L,
+			Collections.singletonList("com.example.Failing"), null, null)));
+		Object broken = drawCtxClass.getConstructor().newInstance();
+		drawCtxClass.getField("failFill").setBoolean(broken, true);
+		assertEquals("HIDE", toastIfc.getMethod("draw", drawCtxClass, tmClass, long.class)
+			.invoke(toast, broken, tm, 0L).toString());
+		assertEquals("HIDE", toastIfc.getMethod("draw", drawCtxClass, tmClass, long.class)
+			.invoke(toast, broken, tm, 0L).toString());
+		assertEquals(1, drawCtxClass.getField("fillCalls").getInt(broken));
+		assertEquals(1, warns.size());
+		presenter.show(ToastModel.from(new HotswapBatchReport(70L,
+			Collections.singletonList("com.example.Recovered"), null, null)));
+		Object recovered = drawCtxClass.getConstructor().newInstance();
+		assertEquals("SHOW", toastIfc.getMethod("draw", drawCtxClass, tmClass, long.class)
+			.invoke(toast, recovered, tm, 0L).toString());
+		assertTrue(((List<?>) drawCtxClass.getField("ops").get(recovered)).contains("text:[HotSwap] 70 ms"));
 	}
 
 	@Test
@@ -181,7 +203,12 @@ class McToastPresenterTest {
 			+ "import net.minecraft.client.font.TextRenderer;\n"
 			+ "public class DrawContext {\n"
 			+ "  public final List<String> ops = new ArrayList<>();\n"
-			+ "  public void fill(int x1, int y1, int x2, int y2, int color) {}\n"
+			+ "  public boolean failFill;\n"
+			+ "  public int fillCalls;\n"
+			+ "  public void fill(int x1, int y1, int x2, int y2, int color) {\n"
+			+ "    fillCalls++;\n"
+			+ "    if (failFill) throw new IllegalStateException(\"mock draw failure\");\n"
+			+ "  }\n"
 			+ "  public void drawText(TextRenderer tr, String text, int x, int y, int color, boolean shadow) {\n"
 			+ "    ops.add(text);\n"
 			+ "  }\n"
@@ -228,9 +255,10 @@ class McToastPresenterTest {
 		Object tm = mcClass.getMethod("getToastManager").invoke(mc);
 
 		AtomicLong clock = new AtomicLong(10_000L);
+		List<String> warns = new ArrayList<>();
 		McToastPresenter presenter = new McToastPresenter(
 			name -> name.equals("net.minecraft.client.MinecraftClient") ? mcClass : null,
-			clock::get, s -> {}, s -> {});
+			clock::get, s -> {}, warns::add);
 
 		presenter.show(ToastModel.from(new HotswapBatchReport(12L,
 			Collections.singletonList("com.example.Screen"), null, null)));
@@ -259,6 +287,27 @@ class McToastPresenterTest {
 		clock.set(12_000L);
 		toastIfc.getMethod("update", tmClass, long.class).invoke(toast, tm, 2000L);
 		assertEquals("HIDE", toastIfc.getMethod("getVisibility").invoke(toast).toString());
+
+		presenter.show(ToastModel.from(new HotswapBatchReport(13L,
+			Collections.singletonList("com.example.Failing"), null, null)));
+		toastIfc.getMethod("update", tmClass, long.class).invoke(toast, tm, 0L);
+		assertEquals("SHOW", toastIfc.getMethod("getVisibility").invoke(toast).toString());
+		Object broken = drawCtxClass.getConstructor().newInstance();
+		drawCtxClass.getField("failFill").setBoolean(broken, true);
+		toastIfc.getMethod("draw", drawCtxClass, trClass, long.class).invoke(toast, broken, tr, 0L);
+		assertEquals("HIDE", toastIfc.getMethod("getVisibility").invoke(toast).toString());
+		toastIfc.getMethod("update", tmClass, long.class).invoke(toast, tm, 0L);
+		toastIfc.getMethod("draw", drawCtxClass, trClass, long.class).invoke(toast, broken, tr, 0L);
+		assertEquals("HIDE", toastIfc.getMethod("getVisibility").invoke(toast).toString());
+		assertEquals(1, drawCtxClass.getField("fillCalls").getInt(broken));
+		assertEquals(1, warns.size());
+		presenter.show(ToastModel.from(new HotswapBatchReport(14L,
+			Collections.singletonList("com.example.Recovered"), null, null)));
+		toastIfc.getMethod("update", tmClass, long.class).invoke(toast, tm, 0L);
+		Object recovered = drawCtxClass.getConstructor().newInstance();
+		toastIfc.getMethod("draw", drawCtxClass, trClass, long.class).invoke(toast, recovered, tr, 0L);
+		assertEquals("SHOW", toastIfc.getMethod("getVisibility").invoke(toast).toString());
+		assertTrue(((List<?>) drawCtxClass.getField("ops").get(recovered)).contains("[HotSwap] 14 ms"));
 	}
 
 	@Test

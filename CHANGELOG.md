@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（MC Toast 绘制异常隔离）**：宿主绘制回调在 Toast 入队之后执行，反射绘制失败此前会从代理回调传播到宿主渲染线程。现在隐藏本次绘制失败的卡片、最多告警一次，后续热更批次仍可刷新并重新绘制。
+
 - **Fixed（MC Toast 值类型重放摘要）**：批次报告已提供值类型重放的成功、跳过、失败、拒绝计数，但 Toast 此前忽略这些字段，仅有重放活动时显示 `InitFix: 0 fields`。现优先显示重放结果，保留普通修补摘要与三行上限。
 
 - **Fixed（UI 源码片段窗口）**：将上下文设为很大的行数（如 `Integer.MAX_VALUE` 查看整份源码）时，目标行与上下文相加发生整数溢出，导致有效源码返回空窗口。现在先以 long 计算上界再按文件行数夹取，普通窗口和过期行号提示保持不变。

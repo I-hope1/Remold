@@ -1,8 +1,16 @@
 package remold.jvmti;
 
 import org.junit.jupiter.api.Test;
+import remold.jni.JNIEnv;
+import remold.jni.helper.GlobalRef;
 
 import java.io.*;
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -176,6 +184,122 @@ class PanamaAuditTest {
 				exec.shutdownNow();
 			}
 		}
+	}
+
+	private static final class JniLeakProbeTarget {
+		static Object staticObj;
+		Object instanceObj;
+
+		JniLeakProbeTarget() { }
+
+		Object createInstancePayload() {
+			return new Object();
+		}
+
+		static Object createStaticPayload() {
+			return new Object();
+		}
+	}
+
+	@Test
+	void jniEnvPromotionsDoNotLeakLocalReferences() throws Exception {
+		try (Arena arena = Arena.ofConfined()) {
+			JNIEnv env = JNIEnv.getInstance(arena);
+			assertDoesNotThrow(() -> env.DeleteLocalRef(null));
+			assertDoesNotThrow(() -> env.DeleteLocalRef(MemorySegment.NULL));
+
+			// 1. JavaObjectToJObject
+			WeakReference<Object> objWeak;
+			{
+				Object payload = new Object();
+				objWeak = new WeakReference<>(payload);
+				try (GlobalRef ref = env.JavaObjectToJObject(payload)) {
+					assertSame(payload, env.jObjectToJavaObject(ref.ref()));
+				}
+				payload = null;
+			}
+			assertTrue(awaitCleared(objWeak), "JavaObjectToJObject leaked JNI local reference");
+
+			// 2. GetFieldByName
+			Field instanceField = JniLeakProbeTarget.class.getDeclaredField("instanceObj");
+			WeakReference<Object> fieldWeak;
+			{
+				JniLeakProbeTarget holder = new JniLeakProbeTarget();
+				Object payload = new Object();
+				holder.instanceObj = payload;
+				fieldWeak = new WeakReference<>(payload);
+				try (GlobalRef holderRef = env.JavaObjectToJObject(holder);
+				     GlobalRef fieldRef = env.GetFieldByName(instanceField, holderRef)) {
+					assertSame(payload, env.jObjectToJavaObject(fieldRef.ref()));
+				}
+				holder.instanceObj = null;
+				payload = null;
+			}
+			assertTrue(awaitCleared(fieldWeak), "GetFieldByName leaked JNI local reference");
+
+			// 3. GetStaticFieldByName
+			Field staticField = JniLeakProbeTarget.class.getDeclaredField("staticObj");
+			WeakReference<Object> staticFieldWeak;
+			try {
+				Object payload = new Object();
+				JniLeakProbeTarget.staticObj = payload;
+				staticFieldWeak = new WeakReference<>(payload);
+				try (GlobalRef fieldRef = env.GetStaticFieldByName(staticField)) {
+					assertSame(payload, env.jObjectToJavaObject(fieldRef.ref()));
+				}
+				JniLeakProbeTarget.staticObj = null;
+				payload = null;
+			} finally {
+				JniLeakProbeTarget.staticObj = null;
+			}
+			assertTrue(awaitCleared(staticFieldWeak), "GetStaticFieldByName leaked JNI local reference");
+
+			// 4. CallMethodByName
+			Method instanceMethod = JniLeakProbeTarget.class.getDeclaredMethod("createInstancePayload");
+			WeakReference<Object> methodWeak;
+			{
+				JniLeakProbeTarget holder = new JniLeakProbeTarget();
+				try (GlobalRef holderRef = env.JavaObjectToJObject(holder);
+				     GlobalRef retRef = env.CallMethodByName(instanceMethod, holderRef.ref())) {
+					Object created = env.jObjectToJavaObject(retRef.ref());
+					assertNotNull(created);
+					methodWeak = new WeakReference<>(created);
+					created = null;
+				}
+			}
+			assertTrue(awaitCleared(methodWeak), "CallMethodByName leaked JNI local reference");
+
+			// 5. CallStaticMethodByName
+			Method staticMethod = JniLeakProbeTarget.class.getDeclaredMethod("createStaticPayload");
+			WeakReference<Object> staticMethodWeak;
+			try (GlobalRef retRef = env.CallStaticMethodByName(staticMethod)) {
+				Object created = env.jObjectToJavaObject(retRef.ref());
+				assertNotNull(created);
+				staticMethodWeak = new WeakReference<>(created);
+				created = null;
+			}
+			assertTrue(awaitCleared(staticMethodWeak), "CallStaticMethodByName leaked JNI local reference");
+
+			// 6. newObject
+			Constructor<JniLeakProbeTarget> ctor = JniLeakProbeTarget.class.getDeclaredConstructor();
+			WeakReference<Object> ctorWeak;
+			try (GlobalRef objRef = env.newObject(ctor)) {
+				Object created = env.jObjectToJavaObject(objRef.ref());
+				assertInstanceOf(JniLeakProbeTarget.class, created);
+				ctorWeak = new WeakReference<>(created);
+				created = null;
+			}
+			assertTrue(awaitCleared(ctorWeak), "newObject leaked JNI local reference");
+		}
+	}
+
+	private static boolean awaitCleared(WeakReference<?> ref) throws InterruptedException {
+		for (int i = 0; i < 40; i++) {
+			if (ref.get() == null) return true;
+			System.gc();
+			Thread.sleep(25);
+		}
+		return ref.get() == null;
 	}
 
 	private static int readCommandId(DataInputStream in) throws IOException {

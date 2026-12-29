@@ -162,18 +162,18 @@ public class JNIEnv {
 		 currentThread = null,
 		 classLoader = null;
 		try {
-			threadClass = NewGlobalRef(findClassDirect("java/lang/Thread"));
-			classClass = NewGlobalRef(findClassDirect("java/lang/Class"));
+			threadClass = promoteRawAndDeleteLocalRef(findClassDirect("java/lang/Thread"));
+			classClass = promoteRawAndDeleteLocalRef(findClassDirect("java/lang/Class"));
 
 			var midCurrentThread = getStaticMethodID(threadClass, "currentThread", "()Ljava/lang/Thread;");
 			var midGetContextCL  = getMethodID(threadClass, "getContextClassLoader", "()Ljava/lang/ClassLoader;");
 			var midForName = getStaticMethodID(classClass, "forName",
 			 "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;");
 
-			currentThread = NewGlobalRef(callStaticObjectMethodA(threadClass, midCurrentThread, MemorySegment.NULL)); // Thread.currentThread()
-			classLoader = NewGlobalRef(callObjectMethodA(currentThread, midGetContextCL, MemorySegment.NULL)); // Thread.currentThread().getContextClassLoader()
+			currentThread = promoteRawAndDeleteLocalRef(callStaticObjectMethodA(threadClass, midCurrentThread, MemorySegment.NULL)); // Thread.currentThread()
+			classLoader = promoteRawAndDeleteLocalRef(callObjectMethodA(currentThread, midGetContextCL, MemorySegment.NULL)); // Thread.currentThread().getContextClassLoader()
 
-			jstr = NewGlobalRef((MemorySegment) NewStringPlatform.invokeExact(jniEnvPointer, allocator.allocateFrom(JNIEnv.class.getName())));
+			jstr = promoteRawAndDeleteLocalRef((MemorySegment) NewStringPlatform.invokeExact(jniEnvPointer, allocator.allocateFrom(JNIEnv.class.getName())));
 			var args = allocator.allocate(JValue.jvalueLayout, 3);
 			args.copyFrom(MemorySegment.ofArray(new long[]{
 			 jstr.address(),
@@ -182,15 +182,15 @@ public class JNIEnv {
 			}));
 
 			var jniEnvClass = callStaticObjectMethodA(classClass, midForName, args);
-			return new GlobalRef(this, jniEnvClass);
+			return promoteAndDeleteLocalRef(jniEnvClass);
 		} catch (Throwable t) {
 			throw new RuntimeException(t);
 		} finally {
-			if (jstr != null) DeleteGlobalRef(jstr);
-			if (threadClass != null) DeleteGlobalRef(threadClass);
-			if (classClass != null) DeleteGlobalRef(classClass);
-			if (currentThread != null) DeleteGlobalRef(currentThread);
-			if (classLoader != null) DeleteGlobalRef(classLoader);
+			if (jstr != null && jstr.address() != 0) DeleteGlobalRef(jstr);
+			if (threadClass != null && threadClass.address() != 0) DeleteGlobalRef(threadClass);
+			if (classClass != null && classClass.address() != 0) DeleteGlobalRef(classClass);
+			if (currentThread != null && currentThread.address() != 0) DeleteGlobalRef(currentThread);
+			if (classLoader != null && classLoader.address() != 0) DeleteGlobalRef(classLoader);
 		}
 	}
 
@@ -285,7 +285,7 @@ public class JNIEnv {
 	}
 
 	private GlobalRef cstrToJstring(MemorySegment cstr) {
-		return throwable(() -> new GlobalRef(this, (MemorySegment) NewStringPlatform.invokeExact(jniEnvPointer, cstr)));
+		return throwable(() -> promoteAndDeleteLocalRef((MemorySegment) NewStringPlatform.invokeExact(jniEnvPointer, cstr)));
 	}
 
 	//endregion
@@ -313,6 +313,33 @@ public class JNIEnv {
 			JNIEnvFunctions.DeleteLocalRef_MH.invokeExact(functions.DeleteLocalRefFp, jniEnvPointer, localRef);
 		} catch (Throwable t) {
 			throw new RuntimeException(t);
+		}
+	}
+
+	/**
+	 * Promotes a JNI local reference returned by an FFM downcall into a managed {@link GlobalRef}
+	 * and immediately releases the temporary local reference.
+	 * <p>
+	 * Panama FFM downcalls do not push or pop a JNI local frame on return to Java; without explicit
+	 * {@code DeleteLocalRef}, every local reference remains pinned in the calling thread's root
+	 * {@code JNIHandleBlock} until thread exit.
+	 */
+	private GlobalRef promoteAndDeleteLocalRef(MemorySegment localRef) {
+		try {
+			return new GlobalRef(this, localRef);
+		} finally {
+			DeleteLocalRef(localRef);
+		}
+	}
+
+	private MemorySegment promoteRawAndDeleteLocalRef(MemorySegment localRef) {
+		if (localRef == null || localRef.address() == 0) {
+			return MemorySegment.NULL;
+		}
+		try {
+			return NewGlobalRef(localRef);
+		} finally {
+			DeleteLocalRef(localRef);
 		}
 	}
 
@@ -363,7 +390,7 @@ public class JNIEnv {
 					}
 				};
 				if (isRef) {
-					return new GlobalRef(this, ref);
+					return promoteAndDeleteLocalRef(ref);
 				}
 				return new GlobalRef(this, new JValue(value));
 			}
@@ -449,7 +476,7 @@ public class JNIEnv {
 					}
 				};
 				if (isRef) {
-					return new GlobalRef(this, ref);
+					return promoteAndDeleteLocalRef(ref);
 				}
 				return new GlobalRef(this, new JValue(value));
 			}
@@ -578,7 +605,7 @@ public class JNIEnv {
 					}
 				};
 				if (isRef) {
-					return new GlobalRef(this, ref);
+					return promoteAndDeleteLocalRef(ref);
 				}
 				return new GlobalRef(this, new JValue(jvalue));
 			}
@@ -635,7 +662,7 @@ public class JNIEnv {
 					}
 				};
 				if (isRef) {
-					return new GlobalRef(this, rref);
+					return promoteAndDeleteLocalRef(rref);
 				}
 				return new GlobalRef(this, new JValue(returnValue));
 			} finally {
@@ -675,7 +702,7 @@ public class JNIEnv {
 			try {
 				MemorySegment localRef = (MemorySegment) JNIEnvFunctions.CallStaticObjectMethodA_MH.invokeExact(
 				 functions.CallStaticObjectMethodAFp, jniEnvPointer, classJNIEnvRef.ref(), midGetSecret, MemorySegment.NULL);
-				return new GlobalRef(this, localRef);
+				return promoteAndDeleteLocalRef(localRef);
 			} finally {
 				jniToJava.remove();
 			}
@@ -716,7 +743,7 @@ public class JNIEnv {
 			try (GlobalRef clsRef = FindClass(ctr.getDeclaringClass())) {
 				MemorySegment mid       = (MemorySegment) JNIEnvFunctions.GetMethodID_MH.invokeExact(functions.GetMethodIDFp, jniEnvPointer, clsRef.ref(), allocator.allocateFrom("<init>"), allocator.allocateFrom(methodSig));
 				MemorySegment newobject = (MemorySegment) JNIEnvFunctions.NewObject_MH.invokeExact(functions.NewObjectAFp, jniEnvPointer, clsRef.ref(), mid, jValuesPtr);
-				return new GlobalRef(this, newobject);
+				return promoteAndDeleteLocalRef(newobject);
 			}
 		});
 	}

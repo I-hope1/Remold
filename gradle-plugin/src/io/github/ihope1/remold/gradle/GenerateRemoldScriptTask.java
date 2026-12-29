@@ -214,6 +214,7 @@ public abstract class GenerateRemoldScriptTask extends DefaultTask {
         if (!needsQuotes) {
             return token;
         }
-        return "\"" + token.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+        return "\"" + token.replace("\\", "\\\\").replace("\"", "\\\"")
+                .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t").replace("\f", "\\f") + "\"";
     }
 }

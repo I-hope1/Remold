@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（独立启动参数文件换行）**：`remold.args` 的 JVM 参数和程序参数含换行或回车时，原先直接写入引号内仍会被 Java launcher 分成多个参数，甚至使 JVM 启动失败。改为 Java 参数文件的转义形式，保持空白字符及字面反斜杠。
+
 - **Fixed（构建完成 marker 独立写入）**：独立 Gradle writer 的进程内序号可能重复，导致同毫秒构建使用相同去重键，并争用同名临时文件。现在每次构建使用随机 ID 后缀及独占创建的同目录临时文件，保留原子替换与失败告警。
 
 - **Fixed（IDEA 运行配置参数中的空白字符）**：JVM 与程序参数中的换行、制表符和回车此前直接写入 XML 属性，被 XML 解析器归一化为空格；现在写为数字字符引用，保持原参数内容以及 Loom 同步的幂等性。

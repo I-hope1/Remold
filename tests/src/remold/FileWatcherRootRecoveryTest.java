@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardWatchEventKinds;
 import java.nio.file.WatchKey;
 import java.nio.file.WatchService;
+import java.nio.file.attribute.FileTime;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -85,6 +86,49 @@ class FileWatcherRootRecoveryTest {
 		awaitWatcherWaiting();
 		Path later = Files.writeString(root.resolve("later.txt"), "third");
 		awaitQueued(RemoldAgent.pendingAssetChanges, later);
+	}
+
+	@Test
+	void markerWrittenDuringCleanIsConsumedOnReregistration() throws Exception {
+		Path parent = Files.createDirectory(tmp.resolve("build"));
+		Path marker = parent.resolve("build-trigger").toAbsolutePath().normalize();
+		Path classes = Files.createDirectory(tmp.resolve("classes"));
+		RemoldAgent.BUILD_TRIGGER_FILE = marker;
+		RemoldAgent.activeWatchDirs.add(classes);
+		try {
+			Class<?> type = Class.forName(FileWatcherService.class.getName() + "$TriggerWatcher");
+			Constructor<?> constructor = type.getDeclaredConstructor(Path.class);
+			constructor.setAccessible(true);
+			watcher = (Thread) constructor.newInstance(marker);
+			watcher.setDaemon(true);
+			watcher.start();
+			awaitWatcherWaiting();
+
+			Files.writeString(marker, BuildTriggerMarker.format(System.currentTimeMillis(), "first", "classes"));
+			await(() -> "first".equals(RemoldAgent.lastProcessedBuildId), "initial marker missed");
+			deleteRootAndObserveInvalidation(parent, marker);
+			await(() -> watcher.getState() == Thread.State.TIMED_WAITING, "no retry window after clean");
+
+			Path next = Files.write(classes.resolve("Next.class"), new byte[]{1});
+			Files.setLastModifiedTime(next, FileTime.fromMillis(RemoldAgent.lastProcessedBuildEndMillis + 1_000L));
+			assertFalse(queued(RemoldAgent.pendingChanges, next));
+			Files.createDirectories(parent);
+			Files.writeString(marker,
+				BuildTriggerMarker.format(System.currentTimeMillis(), "rebuilt", "classes"));
+			awaitQueued(RemoldAgent.pendingChanges, next);
+			assertTrue(RemoldAgent.DEBOUNCE.isClassDue(System.nanoTime()));
+			assertEquals("rebuilt", RemoldAgent.lastProcessedBuildId);
+
+			// A different class and build ID require live delivery after the recovery read.
+			Path later = Files.write(classes.resolve("Later.class"), new byte[]{2});
+			Files.setLastModifiedTime(later, FileTime.fromMillis(RemoldAgent.lastProcessedBuildEndMillis + 1_000L));
+			assertFalse(queued(RemoldAgent.pendingChanges, later));
+			Files.writeString(marker, BuildTriggerMarker.format(System.currentTimeMillis(), "later", "classes"));
+			awaitQueued(RemoldAgent.pendingChanges, later);
+			assertEquals("later", RemoldAgent.lastProcessedBuildId);
+		} finally {
+			RemoldAgent.activeWatchDirs.remove(classes);
+		}
 	}
 
 	@Test

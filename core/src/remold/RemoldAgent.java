@@ -1588,6 +1588,7 @@ public class RemoldAgent {
 			scheduledTask = null;
 		}
 		DEBOUNCE.clearAll();
+		AgentWatchCoordinator.cancelDeferredRefreshTasksForTest();
 	}
 
 	/**
@@ -3300,6 +3301,10 @@ public class RemoldAgent {
 		AgentWatchCoordinator.triggerHotswapWith(classes);
 	}
 
+	/**
+	 * 立即处理待热更队列。批次回调在同一线程内再次请求刷新时，合并请求并交给调度器，
+	 * 等外层批次结束后再取队列，避免嵌套热更颠倒类变更的处理顺序。
+	 */
 	public static void triggerHotswap() {
 		AgentWatchCoordinator.triggerHotswap();
 	}

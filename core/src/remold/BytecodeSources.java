@@ -60,8 +60,8 @@ public final class BytecodeSources {
 	 * @param source 来源；{@code null} 时忽略
 	 */
 	public static void register(Function<String, byte[]> source) {
-		if (source == null || SOURCES.contains(source)) return;
-		SOURCES.add(source);
+		if (source == null) return;
+		SOURCES.addIfAbsent(source);
 	}
 
 	/**

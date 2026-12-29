@@ -303,6 +303,7 @@ class InitFixGuardFixesTest {
 		ExecutorService pool = Executors.newFixedThreadPool(writers + readers);
 		CountDownLatch start = new CountDownLatch(1);
 		CountDownLatch doneWriters = new CountDownLatch(writers);
+		CountDownLatch doneVerify = new CountDownLatch(readers);
 		AtomicReference<Throwable> failure = new AtomicReference<>();
 		try {
 			for (int w = 0; w < writers; w++) {
@@ -337,9 +338,21 @@ class InitFixGuardFixesTest {
 								}
 							}
 						}
+						doneWriters.await();
+						for (int id = 0; id < total; id++) {
+							byte[] b = InitFix.batchClassBytes(loader, "concurrent/Extra" + id);
+							assertNotNull(b, "missing registered entry Extra" + id);
+							assertEquals((byte) (id & 0x7f), b[0]);
+						}
 					} catch (Throwable t) {
 						failure.compareAndSet(null, t);
 					} finally {
+						doneVerify.countDown();
+						try {
+							doneVerify.await(10, TimeUnit.SECONDS);
+						} catch (InterruptedException ignored) {
+							Thread.currentThread().interrupt();
+						}
 						InitFix.endBatchBytecodeView();
 					}
 				});
@@ -348,17 +361,6 @@ class InitFixGuardFixesTest {
 			pool.shutdown();
 			assertTrue(pool.awaitTermination(15, TimeUnit.SECONDS), "concurrent workers timed out");
 			assertNull(failure.get(), () -> "unexpected concurrent failure: " + failure.get());
-
-			InitFix.beginBatchBytecodeView(Map.of());
-			try {
-				for (int id = 0; id < writers * perWriter; id++) {
-					byte[] b = InitFix.batchClassBytes(loader, "concurrent/Extra" + id);
-					assertNotNull(b, "missing registered entry Extra" + id);
-					assertEquals((byte) (id & 0x7f), b[0]);
-				}
-			} finally {
-				InitFix.endBatchBytecodeView();
-			}
 		} finally {
 			pool.shutdownNow();
 			InitFix.clearExtraBatchBytes();

@@ -1588,6 +1588,7 @@ public class RemoldAgent {
 			scheduledTask = null;
 		}
 		DEBOUNCE.clearAll();
+		AgentWatchCoordinator.cancelDeferredRefreshTasksForTest();
 	}
 
 	/**

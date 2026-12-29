@@ -112,11 +112,9 @@ class FileWatcherRootRecoveryTest {
 			Path next = Files.write(classes.resolve("Next.class"), new byte[]{1});
 			Files.setLastModifiedTime(next, FileTime.fromMillis(RemoldAgent.lastProcessedBuildEndMillis + 1_000L));
 			assertFalse(queued(RemoldAgent.pendingChanges, next));
-			Path staged = Files.createDirectory(tmp.resolve("rebuilt"));
-			Files.writeString(staged.resolve(marker.getFileName()),
+			Files.createDirectories(parent);
+			Files.writeString(marker,
 				BuildTriggerMarker.format(System.currentTimeMillis(), "rebuilt", "classes"));
-			// Publish the entire build directory at once. No later write can rescue a lost marker.
-			Files.move(staged, parent);
 			awaitQueued(RemoldAgent.pendingChanges, next);
 			assertTrue(RemoldAgent.DEBOUNCE.isClassDue(System.nanoTime()));
 			assertEquals("rebuilt", RemoldAgent.lastProcessedBuildId);

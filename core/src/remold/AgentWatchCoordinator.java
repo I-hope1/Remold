@@ -10,6 +10,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.*;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
@@ -648,11 +649,52 @@ final class AgentWatchCoordinator {
 				batchActive = false;
 				if (refreshRequested) {
 					refreshRequested = false;
-					RemoldAgent.scheduler.execute(AgentWatchCoordinator::runDeferredRefresh);
+					scheduleDeferredRefresh();
 				}
 			}
 		} finally {
 			HOTSWAP_LOCK.unlock();
+		}
+	}
+
+	private static final Set<ScheduledFuture<?>> deferredRefreshTasks = new HashSet<>();
+
+	private static void scheduleDeferredRefresh() {
+		ScheduledFuture<?>[] taskRef = new ScheduledFuture<?>[1];
+		synchronized (deferredRefreshTasks) {
+			taskRef[0] = RemoldAgent.scheduler.schedule(() -> {
+				try {
+					runDeferredRefresh();
+				} finally {
+					synchronized (deferredRefreshTasks) {
+						deferredRefreshTasks.remove(taskRef[0]);
+					}
+				}
+			}, 0, TimeUnit.MILLISECONDS);
+			deferredRefreshTasks.add(taskRef[0]);
+		}
+	}
+
+	static void cancelDeferredRefreshTasksForTest() {
+		List<ScheduledFuture<?>> tasks;
+		synchronized (deferredRefreshTasks) {
+			tasks = new ArrayList<>(deferredRefreshTasks);
+			for (ScheduledFuture<?> task : tasks) {
+				task.cancel(true);
+			}
+		}
+		if (!tasks.isEmpty()) {
+			try {
+				RemoldAgent.scheduler.submit(() -> {}).get();
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				throw new IllegalStateException("Interrupted while resetting deferred refresh tasks", e);
+			} catch (ExecutionException e) {
+				throw new IllegalStateException("Failed to await deferred refresh tasks", e);
+			}
+			synchronized (deferredRefreshTasks) {
+				deferredRefreshTasks.removeAll(tasks);
+			}
 		}
 	}
 

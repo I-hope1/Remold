@@ -57,7 +57,8 @@ public final class StartupGate {
 			long parsed = Long.parseLong(v);
 			return Math.max(0L, parsed);
 		} catch (NumberFormatException ignored) {
-			// 非法配置按默认值处理，绝不因为一个笔误把门闩变成永久关闭。
+			// 非法配置按默认值（0 = 不超时放行，门闩保持关闭）处理：宁可继续押着，
+			// 也不能因为一个笔误让门闩被自动放行（设计取舍见类 Javadoc 的“超时自动放行”）。
 			return DEFAULT_READY_TIMEOUT_MS;
 		}
 	}

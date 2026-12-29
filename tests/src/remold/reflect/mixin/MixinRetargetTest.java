@@ -32,6 +32,7 @@ class MixinRetargetTest {
 	private static final String MIXIN_PACKAGE = "com.example.mixin.";
 	private static final String MIXIN = MIXIN_PACKAGE + "ProbeMixin";
 	private static final String OLD_TARGET = "com/example/OldTarget";
+	private static final String SHARED_TARGET = "com/example/SharedTarget";
 	private static final String NEW_TARGET = "com/example/NewTarget";
 
 	@Test
@@ -112,9 +113,69 @@ class MixinRetargetTest {
 		assertTrue(fixture.config.mixinMapping.isEmpty());
 	}
 
+	@Test
+	void rollbackRemovesMixinAddedToNewTargetClassInfoDuringRejectedReload() {
+		Fixture fixture = new Fixture(List.of(OLD_TARGET));
+		MixinRetarget.Result result = fixture.apply(mixinNode(NEW_TARGET));
+		assertNotNull(result);
+
+		// 模拟 MixinInfo.Reloaded.readTargetClasses 在 validate 失败前已经把 MixinInfo 挂入新目标的 ClassInfo.mixins。
+		FakeClassInfo newTargetInfo = (FakeClassInfo) fixture.classInfos.get(NEW_TARGET);
+		assertNotNull(newTargetInfo);
+		newTargetInfo.mixins.add(fixture.info);
+
+		MixinRetarget.rollback(fixture.transformer, MIXIN, result);
+
+		FakeClassInfo oldTargetInfo = (FakeClassInfo) fixture.classInfos.get(OLD_TARGET);
+		assertTrue(oldTargetInfo.mixins.contains(fixture.info),
+			"rollback must restore the MixinInfo on the old target ClassInfo");
+		assertFalse(newTargetInfo.mixins.contains(fixture.info),
+			"rollback must remove the ghost MixinInfo added to the new target ClassInfo during a failed reload");
+	}
+
+	@Test
+	void rollbackPreservesOverlappingTargetClassInfoWhileCleaningAddedTarget() {
+		Fixture fixture = new Fixture(List.of(OLD_TARGET, SHARED_TARGET));
+		MixinRetarget.Result result = fixture.apply(mixinNode(SHARED_TARGET, NEW_TARGET));
+		assertNotNull(result);
+
+		FakeClassInfo sharedInfo = (FakeClassInfo) fixture.classInfos.get(SHARED_TARGET);
+		FakeClassInfo newInfo = (FakeClassInfo) fixture.classInfos.get(NEW_TARGET);
+		sharedInfo.mixins.add(fixture.info);
+		newInfo.mixins.add(fixture.info);
+
+		MixinRetarget.rollback(fixture.transformer, MIXIN, result);
+
+		FakeClassInfo oldInfo = (FakeClassInfo) fixture.classInfos.get(OLD_TARGET);
+		assertTrue(oldInfo.mixins.contains(fixture.info), "old target ClassInfo must be restored");
+		assertTrue(sharedInfo.mixins.contains(fixture.info), "overlapping target ClassInfo must stay registered");
+		assertFalse(newInfo.mixins.contains(fixture.info), "newly added target ClassInfo must be cleaned");
+	}
+
+	@Test
+	void partialFailureDuringApplyRollsBackAllPriorMutations() {
+		Fixture fixture = new Fixture(List.of(OLD_TARGET));
+		// 冻结 unhandledTargets，使 apply 在修改完 MixinInfo 目标元数据与 mixinMapping 后抛 UnsupportedOperationException。
+		fixture.config.unhandledTargets = Collections.unmodifiableSet(new LinkedHashSet<>(fixture.config.unhandledTargets));
+
+		MixinRetarget.Result result = fixture.apply(mixinNode(NEW_TARGET));
+
+		assertNull(result, "an exception mid-migration must report failure");
+		assertEquals(List.of(OLD_TARGET), fixture.info.targetClassNames,
+			"targetClassNames must be rolled back on partial apply failure");
+		assertEquals(List.of(OLD_TARGET), fixture.info.getTargetClasses());
+		assertTrue(fixture.config.mixinMapping.getOrDefault("com.example.OldTarget", List.of())
+			.contains(fixture.info), "old target mixinMapping must be restored on partial apply failure");
+		assertFalse(fixture.config.mixinMapping.containsKey("com.example.NewTarget"),
+			"new target mixinMapping must not leak on partial apply failure");
+		FakeClassInfo oldTargetInfo = (FakeClassInfo) fixture.classInfos.get(OLD_TARGET);
+		assertTrue(oldTargetInfo.mixins.contains(fixture.info),
+			"old target ClassInfo.mixins must be restored on partial apply failure");
+	}
+
 	// ------------------------------------------------------------------ fakes
 
-	private static ClassNode mixinNode(String target) {
+	private static ClassNode mixinNode(String... targets) {
 		ClassNode node = new ClassNode();
 		node.version = 52;
 		node.name = "com/example/mixin/ProbeMixin";
@@ -122,7 +183,15 @@ class MixinRetargetTest {
 		AnnotationNode mixin = new AnnotationNode("Lorg/spongepowered/asm/mixin/Mixin;");
 		mixin.values = new ArrayList<>();
 		mixin.values.add("value");
-		mixin.values.add(Type.getObjectType(target));
+		if (targets.length == 1) {
+			mixin.values.add(Type.getObjectType(targets[0]));
+		} else {
+			List<Type> types = new ArrayList<>(targets.length);
+			for (String target : targets) {
+				types.add(Type.getObjectType(target));
+			}
+			mixin.values.add(types);
+		}
 		node.invisibleAnnotations = new ArrayList<>();
 		node.invisibleAnnotations.add(mixin);
 		return node;
@@ -148,8 +217,10 @@ class MixinRetargetTest {
 			this.config.globalMixinList.add(MIXIN);
 			this.transformer.processor = new FakeProcessor(Collections.singletonList(this.config));
 			// 旧目标的 ClassInfo 预先登记该 MixinInfo，供“旧目标元数据必须被摘除”断言使用。
-			FakeClassInfo old = (FakeClassInfo) this.classInfos.computeIfAbsent(OLD_TARGET, FakeClassInfo::new);
-			old.mixins.add(this.info);
+			for (String target : targets) {
+				FakeClassInfo existing = (FakeClassInfo) this.classInfos.computeIfAbsent(target, FakeClassInfo::new);
+				existing.mixins.add(this.info);
+			}
 		}
 
 		MixinRetarget.Result apply(ClassNode node) {
@@ -188,7 +259,7 @@ class MixinRetargetTest {
 		final List<String> mixinClasses = new ArrayList<>();
 		final List<FakeInfo> mixins = new ArrayList<>();
 		final Map<String, List<FakeInfo>> mixinMapping = new LinkedHashMap<>();
-		final Set<String> unhandledTargets = new LinkedHashSet<>();
+		Set<String> unhandledTargets = new LinkedHashSet<>();
 		final Set<String> globalMixinList = new LinkedHashSet<>();
 
 		@SuppressWarnings("unused")

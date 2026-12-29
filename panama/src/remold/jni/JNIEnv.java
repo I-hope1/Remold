@@ -629,11 +629,10 @@ public class JNIEnv {
 		}
 		String methodName = method.getName();
 		return throwable(() -> {
-			boolean       isRef = false;
-			MemorySegment clazz = (MemorySegment) JNIEnvFunctions.GetObjectClass_MH.invokeExact(functions.GetObjectClassFp, jniEnvPointer, jobject);
-			try {
+			boolean isRef = false;
+			try (GlobalRef clsRef = FindClass(method.getDeclaringClass())) {
 				MemorySegment rref = null;
-				MemorySegment mid  = (MemorySegment) JNIEnvFunctions.GetMethodID_MH.invokeExact(functions.GetMethodIDFp, jniEnvPointer, clazz, allocator.allocateFrom(methodName), allocator.allocateFrom(sig));
+				MemorySegment mid  = (MemorySegment) JNIEnvFunctions.GetMethodID_MH.invokeExact(functions.GetMethodIDFp, jniEnvPointer, clsRef.ref(), allocator.allocateFrom(methodName), allocator.allocateFrom(sig));
 				long returnValue = switch (method.getReturnType().getName()) {
 					case "void" -> {
 						JNIEnvFunctions.CallVoidMethodA_MH.invokeExact(functions.CallVoidMethodAFp, jniEnvPointer, jobject, mid, jvalues);
@@ -665,8 +664,6 @@ public class JNIEnv {
 					return promoteAndDeleteLocalRef(rref);
 				}
 				return new GlobalRef(this, new JValue(returnValue));
-			} finally {
-				DeleteLocalRef(clazz);
 			}
 		});
 	}

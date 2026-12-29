@@ -119,7 +119,7 @@ public final class SourceSnippet {
 				note = "target line " + targetLine + " is outside the file (" + all.size() + " lines)";
 			}
 			int start = Math.max(1, targetLine - ctx);
-			int end = Math.min(all.size(), targetLine + ctx);
+			int end = (int) Math.min(all.size(), (long) targetLine + ctx);
 			List<Line> lines = new ArrayList<>(Math.max(0, end - start + 1));
 			for (int n = start; n <= end; n++) lines.add(new Line(n, all.get(n - 1)));
 			return new SourceSnippet(hostClass, method, targetLine, path, lines, note, ctx);

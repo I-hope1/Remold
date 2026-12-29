@@ -510,7 +510,7 @@
 - **当前处置**：**已修**（PR #56）。入口门禁 `RedefineEntryGate`：魔数 / 常量池逐项走到末尾 / `major <= Runtime.version().feature() + 44` / `this_class` 原始字节与目标类名（modified UTF-8 重编码）逐字节比较 / 再用 ASM `ClassReader` 做一次全结构解析；不过则逐类 warn 拒绝、不调 `redefineClasses`，并进 `RoundSkips` 台账。仓库内全部生产 `redefineClasses` 调用点已由 `RedefineEntryGateCoverageTest` 锁死（`plugin-arc` ×2 与 `plugin-mixin` ×1 按 `VALID_BY_CONSTRUCTION` 登记）。回归探针 `InitFixFallbackProbe` 仍在 `Instrumentation` 边界注入失败。
 - **候选关闭方向**：在 `applyRedefinitions` 入口校验 `ClassDefinition` 的 class 名与字节可解析性；或把 redefine 调用隔离到可重启的辅助进程（代价高）。需先确认 JBR 25 的触发边界（是否只在批量排序阶段）。
 - **优先级**：P1 · v0.2.9（§4.1 槽位 ② 的入口字节码合法性门禁：畸形字节 → 可报告拒绝，而不是进程死亡）。
-- **残余面**：① 本机无 JBR 25，VM 崩溃形态未真机复现，门禁只在 Java 边界证明畸形字节进不去；② 被拒类不 pin 旧字节（该类从未进 JVM，磁盘畸形字节下次加载会响亮失败）；③ 截断点正好落在最后一个"未知属性 payload 内"时 ASM 按声明长度跳过。
+- **残余面**：① JBR 25 运行时已具备（`.github/workflows/ci.yml` 的 `p05-probe` 矩阵为 `17/21/25`，`tests/adversarial/reject/run.sh` 的 G 组在两条增强运行时上跑崩机回归），但该 VM 崩溃形态未在门禁回归里定点复现，门禁只在 Java 边界证明畸形字节进不去；② 被拒类不 pin 旧字节（该类从未进 JVM，磁盘畸形字节下次加载会响亮失败）；③ 截断点正好落在最后一个"未知属性 payload 内"时 ASM 按声明长度跳过。
 - **关联设计规范**：无。
 - **关联架构决策**：无。
 

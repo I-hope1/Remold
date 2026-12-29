@@ -71,10 +71,6 @@ public final class LongObjectMap<V> {
 
 	public void put(long key, V value) {
 		if (value == null) throw new NullPointerException("Value cannot be null");
-		if ((size + tombstoneCount + 1) > capacity * LOAD_FACTOR) {
-			rehash();
-		}
-
 		int h            = hash(key);
 		int idx          = h & mask;
 		int tombstoneIdx = -1;
@@ -89,6 +85,12 @@ public final class LongObjectMap<V> {
 			idx = (idx + 1) & mask;
 		}
 
+		// Only a new key consumes capacity. An existing-key update above leaves slots stable.
+		if ((size + tombstoneCount + 1) > capacity * LOAD_FACTOR) {
+			rehash();
+			insertInternal(key, value);
+			return;
+		}
 		int insertIdx = (tombstoneIdx != -1) ? tombstoneIdx : idx;
 		if (tombstoneIdx != -1) {
 			tombstoneCount--;
@@ -142,11 +144,10 @@ public final class LongObjectMap<V> {
 
 	/**
 	 * 高性能 computeIfAbsent，避免两次查找
+	 * <p>映射函数不得在计算过程中修改本 Map（与 Map.computeIfAbsent 的约定一致）。</p>
 	 */
 	@SuppressWarnings("unchecked")
 	public V computeIfAbsent(long key, LongFunction<? extends V> mappingFunction) {
-		if ((size + tombstoneCount + 1) > capacity * LOAD_FACTOR) rehash();
-
 		int h            = hash(key);
 		int idx          = h & mask;
 		int tombstoneIdx = -1;
@@ -162,6 +163,11 @@ public final class LongObjectMap<V> {
 
 		V newValue = mappingFunction.apply(key);
 		if (newValue != null) {
+			if ((size + tombstoneCount + 1) > capacity * LOAD_FACTOR) {
+				rehash();
+				insertInternal(key, newValue);
+				return newValue;
+			}
 			int insertIdx = (tombstoneIdx != -1) ? tombstoneIdx : idx;
 			if (tombstoneIdx != -1) tombstoneCount--;
 			keys[insertIdx] = key;

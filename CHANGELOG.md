@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（构建完成 marker 独立写入）**：独立 Gradle writer 的进程内序号可能重复，导致同毫秒构建使用相同去重键，并争用同名临时文件。现在每次构建使用随机 ID 后缀及独占创建的同目录临时文件，保留原子替换与失败告警。
+
 - **Fixed（IDEA 运行配置参数中的空白字符）**：JVM 与程序参数中的换行、制表符和回车此前直接写入 XML 属性，被 XML 解析器归一化为空格；现在写为数字字符引用，保持原参数内容以及 Loom 同步的幂等性。
 
 - **Fixed（LongObjectMap 无效扩容）**：映射达到负载阈值时，更新已有键、命中 `computeIfAbsent` 或计算返回 null 此前也会重排槽位并扩容；现在只在实际插入新值时做容量检查，保留正常插入的扩容及墓碑处理。

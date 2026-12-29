@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -77,6 +78,50 @@ class RemoldScriptShimTest {
 		BuildResult result = run(projectDir, pluginJar, "tasks", "--all");
 		assertTrue(result.getOutput().contains("runRemold"),
 			"kotlin shim must apply the plugin; output was:\n" + result.getOutput());
+	}
+
+	@Test
+	void groovyShimNormalizesVPrefixedVersionAndBlankPluginJar(@TempDir Path projectDir) throws IOException {
+		String shim = System.getProperty("remold.shimGroovy");
+		assertNotNull(shim, "test must be wired with -Dremold.shimGroovy");
+
+		write(projectDir.resolve("settings.gradle"), "rootProject.name = 'shim-groovy-ver'\n");
+		write(projectDir.resolve("build.gradle"), String.join("\n",
+			"plugins { id 'java' }",
+			"apply from: '" + shim.replace("\\", "/") + "'",
+			""));
+
+		BuildResult result = GradleRunner.create()
+			.withProjectDir(projectDir.toFile())
+			.withArguments("--offline", "-Premold.pluginJar=   ", "-Premold.version=v9.9.9-test", "--console=plain", "tasks")
+			.buildAndFail();
+		String output = result.getOutput();
+		assertTrue(output.contains("com.github.I-hope1.Remold:gradle-plugin:v9.9.9-test"),
+			"blank remold.pluginJar must fall back to JitPack with single v prefix; output was:\n" + output);
+		assertFalse(output.contains("vv9.9.9-test"),
+			"v-prefixed remold.version must not produce a double vv coordinate; output was:\n" + output);
+	}
+
+	@Test
+	void kotlinShimNormalizesVPrefixedVersionAndBlankPluginJar(@TempDir Path projectDir) throws IOException {
+		String shim = System.getProperty("remold.shimKts");
+		assertNotNull(shim, "test must be wired with -Dremold.shimKts");
+
+		write(projectDir.resolve("settings.gradle.kts"), "rootProject.name = \"shim-kts-ver\"\n");
+		write(projectDir.resolve("build.gradle.kts"), String.join("\n",
+			"plugins { java }",
+			"apply(from = \"" + shim.replace("\\", "/") + "\")",
+			""));
+
+		BuildResult result = GradleRunner.create()
+			.withProjectDir(projectDir.toFile())
+			.withArguments("--offline", "-Premold.pluginJar=   ", "-Premold.version=v9.9.9-test", "--console=plain", "tasks")
+			.buildAndFail();
+		String output = result.getOutput();
+		assertTrue(output.contains("com.github.I-hope1.Remold:gradle-plugin:v9.9.9-test"),
+			"blank remold.pluginJar must fall back to JitPack with single v prefix; output was:\n" + output);
+		assertFalse(output.contains("vv9.9.9-test"),
+			"v-prefixed remold.version must not produce a double vv coordinate; output was:\n" + output);
 	}
 
 	private static BuildResult run(Path projectDir, String pluginJar, String... args) {

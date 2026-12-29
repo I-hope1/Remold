@@ -17,8 +17,8 @@ val modId = prop("mod_id")
 val modVersion = prop("mod_version")
 val modGroup = prop("mod_group")
 
-// Remold 版本：脚本 / agent / api 三者必须同版本
-val remoldVersion = providers.gradleProperty("remold.version").getOrElse("0.2.8")
+// Remold 版本：脚本 / agent / api 三者必须同版本（兼容带或不带 v 前缀的写法）
+val remoldVersion = providers.gradleProperty("remold.version").getOrElse("0.3.0").trim().removePrefix("v")
 
 version = modVersion
 group = modGroup

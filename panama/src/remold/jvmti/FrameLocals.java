@@ -10,8 +10,20 @@ import java.util.*;
 public record FrameLocals(String className, long methodID, String methodName, String methodSignature, int depth, long location,
                           List<LocalVariable> locals) implements AutoCloseable {
 	public void close() throws Exception {
+		if (locals == null) return;
+		Exception first = null;
 		for (LocalVariable local : locals) {
-			local.close();
+			if (local == null) continue;
+			try {
+				local.close();
+			} catch (Exception e) {
+				if (first == null) {
+					first = e;
+				} else {
+					first.addSuppressed(e);
+				}
+			}
 		}
+		if (first != null) throw first;
 	}
 }

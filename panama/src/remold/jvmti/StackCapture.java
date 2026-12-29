@@ -3,10 +3,10 @@ package remold.jvmti;
 import com.sun.jdi.*;
 import com.sun.jdi.connect.AttachingConnector;
 import com.sun.jdi.connect.Connector.Argument;
-import remold.util.LongLongMap;
 
 import java.lang.management.ManagementFactory;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 /**
@@ -40,14 +40,20 @@ public final class StackCapture {
 	//region utils
 
 	private static Integer findJdwpPort() {
-		List<String> args = ManagementFactory.getRuntimeMXBean().getInputArguments();
+		return parseJdwpPort(ManagementFactory.getRuntimeMXBean().getInputArguments());
+	}
+
+	static Integer parseJdwpPort(List<String> args) {
+		if (args == null) return null;
 		for (String arg : args) {
-			if (arg.contains("jdwp") && arg.contains("address=")) {
+			if (arg != null && arg.contains("jdwp") && arg.contains("address=")) {
 				try {
 					String address = arg.substring(arg.indexOf("address=") + 8);
-					if (address.contains(",")) address = address.split(",")[0];
-					if (address.contains(":")) address = address.split(":")[1];
-					return Integer.parseInt(address);
+					int commaIdx = address.indexOf(',');
+					if (commaIdx >= 0) address = address.substring(0, commaIdx);
+					int colonIdx = address.lastIndexOf(':');
+					if (colonIdx >= 0) address = address.substring(colonIdx + 1);
+					return Integer.parseInt(address.trim());
 				} catch (Exception ignored) { }
 			}
 		}
@@ -64,8 +70,8 @@ public final class StackCapture {
 		return connector.attach(args);
 	}
 
-	private static volatile VirtualMachine cachedVM  = null;
-	private static final    LongLongMap    threadIDs = new LongLongMap(16);
+	private static volatile VirtualMachine              cachedVM  = null;
+	private static final    ConcurrentHashMap<Long, Long> threadIDs = new ConcurrentHashMap<>(16);
 	private static synchronized VirtualMachine getVM(int port) throws Exception {
 		if (cachedVM == null) {
 			cachedVM = attachLocal(port);
@@ -99,12 +105,14 @@ public final class StackCapture {
 			// 回退到原生尝试
 			return r.get();
 		}
-		// unreachable
-		return null;
+		// 线程已退出或未被 JDWP 列表捕获时回退到直接调用，避免静默返回 null
+		return r.get();
 	}
 	private static long threadID(ThreadReference threadRef) {
-		if (threadIDs.containsKey(threadRef.uniqueID())) {
-			return threadIDs.get(threadRef.uniqueID());
+		long uniqueId = threadRef.uniqueID();
+		Long cached = threadIDs.get(uniqueId);
+		if (cached != null) {
+			return cached;
 		}
 		ReferenceType threadType = threadRef.referenceType();
 
@@ -114,7 +122,7 @@ public final class StackCapture {
 			LongValue jdiTid = (LongValue) threadRef.getValue(tidField);
 			tid = jdiTid.value();
 		}
-		threadIDs.put(threadRef.uniqueID(), tid);
+		threadIDs.put(uniqueId, tid);
 		return tid;
 	}
 	//endregion

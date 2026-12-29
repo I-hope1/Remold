@@ -2,12 +2,12 @@ package remold.jvmti;
 
 import remold.jni.JNIEnv;
 import remold.jni.helper.*;
-import remold.util.LongObjectMap;
 
 import java.lang.foreign.*;
 import java.lang.invoke.MethodHandle;
 import java.lang.reflect.*;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Pure-Panama wrapper around a {@code jvmtiEnv*}.
@@ -517,26 +517,29 @@ public class JVMTIEnv {
 
 			int           entryCount = entryCountOut.get(ValueLayout.JAVA_INT, 0);
 			MemorySegment rawTable   = tablePtrOut.get(ValueLayout.ADDRESS, 0);
-			if (entryCount <= 0 || rawTable.address() == 0L) return -1;
+			try {
+				if (entryCount <= 0 || rawTable.address() == 0L) return -1;
 
-			MemorySegment tablePtr = rawTable.reinterpret(entryCount * LNE_SIZE);
+				MemorySegment tablePtr = rawTable.reinterpret(entryCount * LNE_SIZE);
 
-			// 二分查找最大的 start_location <= location
-			int lo     = 0, hi = entryCount - 1;
-			int result = -1;
-			while (lo <= hi) {
-				int  mid      = (lo + hi) / 2;
-				long startLoc = tablePtr.get(ValueLayout.JAVA_LONG, mid * LNE_SIZE + LNE_START_LOC);
-				if (startLoc <= location) {
-					result = tablePtr.get(ValueLayout.JAVA_INT, mid * LNE_SIZE + LNE_LINE_NUM);
-					lo = mid + 1; // 向右
-				} else {
-					hi = mid - 1; // 向左
+				// 二分查找最大的 start_location <= location
+				int lo     = 0, hi = entryCount - 1;
+				int result = -1;
+				while (lo <= hi) {
+					int  mid      = (lo + hi) / 2;
+					long startLoc = tablePtr.get(ValueLayout.JAVA_LONG, mid * LNE_SIZE + LNE_START_LOC);
+					if (startLoc <= location) {
+						result = tablePtr.get(ValueLayout.JAVA_INT, mid * LNE_SIZE + LNE_LINE_NUM);
+						lo = mid + 1; // 向右
+					} else {
+						hi = mid - 1; // 向左
+					}
 				}
-			}
-			jvmtiDeallocate(rawTable);
 
-			return Math.max(-1, result); // 没有行号信息（比如 native 方法）
+				return Math.max(-1, result); // 没有行号信息（比如 native 方法）
+			} finally {
+				freeIfNonNull(rawTable);
+			}
 		} catch (Throwable e) {
 			e.printStackTrace();
 			return -1;
@@ -604,156 +607,158 @@ public class JVMTIEnv {
 			MethodMeta[] metas  = metasCache.get();
 			VarEntry[][] tables = tablesCache.get();
 			long[]       locs   = locsCache.get();
+			try {
+				for (int d = 0; d < frameCount; d++) {
+					long          off = d * FRAME_SIZE;
+					MemorySegment mid = frameBuf.get(ValueLayout.ADDRESS, off + FRAME_METHOD_OFF);
+					long          loc = frameBuf.get(ValueLayout.JAVA_LONG, off + FRAME_LOCATION_OFF);
+					locs[d] = loc;
+					long       midAddr = mid.address();
+					MethodMeta meta    = metaCache.get(midAddr);
+					if (meta == null) {
+						meta = fetchMethodMeta(arena, mid); // 仅首次分配
+						metaCache.put(midAddr, meta);
+					}
+					metas[d] = meta;
 
-			for (int d = 0; d < frameCount; d++) {
-				long          off = d * FRAME_SIZE;
-				MemorySegment mid = frameBuf.get(ValueLayout.ADDRESS, off + FRAME_METHOD_OFF);
-				long          loc = frameBuf.get(ValueLayout.JAVA_LONG, off + FRAME_LOCATION_OFF);
-				locs[d] = loc;
-				long       midAddr = mid.address();
-				MethodMeta meta    = metaCache.get(midAddr);
-				if (meta == null) {
-					meta = fetchMethodMeta(arena, mid); // 仅首次分配
-					metaCache.put(midAddr, meta);
-				}
-				metas[d] = meta;
-
-				// Skip GetLocalVariableTable for frames we are about to discard
-				if (d < skipFrames) {
-					tables[d] = VarEntry.EMPTY;
-					continue;
-				}
-
-				VarEntry[] varTable = varCache.get(midAddr);
-				if (varTable == null) {
-					varTable = fetchVarTable(arena, mid);
-					if (varTable == null) varTable = VarEntry.EMPTY;
-					varCache.put(midAddr, varTable);
-				}
-				tables[d] = varTable;
-			}
-
-			// ------------------------------------------------------------------
-			// 3. Read local values.
-			//
-			//    *** ALL GetLocal* CALLS MUST STAY IN THIS METHOD ***
-			//    Moving them into a helper shifts the depth baseline and makes
-			//    slot reads target the wrong frame.
-			// ------------------------------------------------------------------
-			List<FrameLocals> result = new ArrayList<>(frameCount - skipFrames);
-			// 循环内：只存地址，不转换
-
-			for (int d = skipFrames; d < frameCount; d++) {
-				VarEntry[]          vars   = tables[d];
-				long                loc    = locs[d];
-				List<LocalVariable> locals = new ArrayList<>(vars.length);
-
-				for (VarEntry v : vars) {
-					// Filter to variables live at this bytecode offset
-					if (loc >= 0 && (loc < v.startLoc || loc >= v.startLoc + v.length)) {
+					// Skip GetLocalVariableTable for frames we are about to discard
+					if (d < skipFrames) {
+						tables[d] = VarEntry.EMPTY;
 						continue;
 					}
 
-					Object value = null;
-					char   kind  = v.sig.isEmpty() ? 0 : v.sig.charAt(0);
-					int    hash  = -1;
-
-					try {
-						l:
-						switch (kind) {
-							// ---- object / array --------------------------------
-							case 'L', '[' -> {
-								MemorySegment out = arena.allocate(ValueLayout.ADDRESS);
-								int err = (int) MH_GetLocalObject.invokeExact(
-								 fpGetLocalObject, jvmtiEnvPtr,
-								 targetThread, d, v.slot, out);
-
-								if (err == JVMTI_ERROR_NONE) {
-									MemorySegment localRef = out.get(ValueLayout.ADDRESS, 0);
-									if (localRef.address() != 0L) {
-										MemorySegment ref = jniEnv.NewGlobalRef(localRef);
-										try {
-											hash = jniEnv.identityHashCode(ref);
-											if ("Ljava/lang/String;".equals(v.sig)) {
-												value = jniEnv.jObjectToJavaObject(ref);
-												break;
-											}
-										} finally {
-											jniEnv.DeleteGlobalRef(ref);
-										}
-									}
-								}
-								value = LocalVariable.SLOT;
-								// System.out.println(err);
-							}
-							// ---- boolean, byte, char, short, int ---------------
-							case 'Z', 'B', 'C', 'S', 'I' -> {
-								MemorySegment out = arena.allocate(ValueLayout.JAVA_INT);
-								int err = (int) MH_GetLocalPrimitive.invokeExact(
-								 fpGetLocalInt, jvmtiEnvPtr,
-								 targetThread, d, v.slot, out);
-								if (err == JVMTI_ERROR_NONE) {
-									int raw = out.get(ValueLayout.JAVA_INT, 0);
-									value = switch (kind) {
-										case 'Z' -> raw != 0;
-										case 'B' -> (byte) raw;
-										case 'C' -> (char) raw;
-										case 'S' -> (short) raw;
-										default -> raw;
-									};
-								}
-							}
-							// ---- long ------------------------------------------
-							case 'J' -> {
-								MemorySegment out = arena.allocate(ValueLayout.JAVA_LONG);
-								int err = (int) MH_GetLocalPrimitive.invokeExact(
-								 fpGetLocalLong, jvmtiEnvPtr,
-								 targetThread, d, v.slot, out);
-								if (err == JVMTI_ERROR_NONE) { value = out.get(ValueLayout.JAVA_LONG, 0); }
-							}
-							// ---- float -----------------------------------------
-							case 'F' -> {
-								MemorySegment out = arena.allocate(ValueLayout.JAVA_FLOAT);
-								int err = (int) MH_GetLocalPrimitive.invokeExact(
-								 fpGetLocalFloat, jvmtiEnvPtr,
-								 targetThread, d, v.slot, out);
-								if (err == JVMTI_ERROR_NONE) { value = out.get(ValueLayout.JAVA_FLOAT, 0); }
-							}
-							// ---- double ----------------------------------------
-							case 'D' -> {
-								MemorySegment out = arena.allocate(ValueLayout.JAVA_DOUBLE);
-								int err = (int) MH_GetLocalPrimitive.invokeExact(
-								 fpGetLocalDouble, jvmtiEnvPtr,
-								 targetThread, d, v.slot, out);
-								if (err == JVMTI_ERROR_NONE) { value = out.get(ValueLayout.JAVA_DOUBLE, 0); }
-							}
-							default -> { /* void / unknown — leave null */ }
-						}
-					} catch (Throwable e) {
-						// Any GetLocal* failure → leave value as null
-						// e.printStackTrace();
+					VarEntry[] varTable = varCache.get(midAddr);
+					if (varTable == null) {
+						varTable = fetchVarTable(arena, mid);
+						if (varTable == null) varTable = VarEntry.EMPTY;
+						varCache.put(midAddr, varTable);
 					}
-
-					locals.add(new LocalVariable(v.name, v.sig, v.slot, value, hash));
+					tables[d] = varTable;
 				}
 
-				MethodMeta meta = metas[d];
-				result.add(new FrameLocals(
-				 meta.className, meta.methodId, meta.methodName, meta.methodSig,
-				 d, loc, locals));
-			}
+				// ------------------------------------------------------------------
+				// 3. Read local values.
+				//
+				//    *** ALL GetLocal* CALLS MUST STAY IN THIS METHOD ***
+				//    Moving them into a helper shifts the depth baseline and makes
+				//    slot reads target the wrong frame.
+				// ------------------------------------------------------------------
+				List<FrameLocals> result = new ArrayList<>(Math.max(0, frameCount - skipFrames));
+				// 循环内：只存地址，不转换
 
-			Arrays.fill(metas, null);
-			Arrays.fill(tables, null);
-			return result;
+				for (int d = skipFrames; d < frameCount; d++) {
+					VarEntry[]          vars   = tables[d];
+					long                loc    = locs[d];
+					List<LocalVariable> locals = new ArrayList<>(vars.length);
+
+					for (VarEntry v : vars) {
+						// Filter to variables live at this bytecode offset
+						if (loc >= 0 && (loc < v.startLoc || loc >= v.startLoc + v.length)) {
+							continue;
+						}
+
+						Object value = null;
+						char   kind  = v.sig.isEmpty() ? 0 : v.sig.charAt(0);
+						int    hash  = -1;
+
+						try {
+							l:
+							switch (kind) {
+								// ---- object / array --------------------------------
+								case 'L', '[' -> {
+									MemorySegment out = arena.allocate(ValueLayout.ADDRESS);
+									int err = (int) MH_GetLocalObject.invokeExact(
+									 fpGetLocalObject, jvmtiEnvPtr,
+									 targetThread, d, v.slot, out);
+
+									if (err == JVMTI_ERROR_NONE) {
+										MemorySegment localRef = out.get(ValueLayout.ADDRESS, 0);
+										if (localRef.address() != 0L) {
+											MemorySegment ref = jniEnv.NewGlobalRef(localRef);
+											try {
+												hash = jniEnv.identityHashCode(ref);
+												if ("Ljava/lang/String;".equals(v.sig)) {
+													value = jniEnv.jObjectToJavaObject(ref);
+												} else {
+													value = LocalVariable.SLOT;
+												}
+											} finally {
+												jniEnv.DeleteGlobalRef(ref);
+											}
+										}
+									}
+									// System.out.println(err);
+								}
+								// ---- boolean, byte, char, short, int ---------------
+								case 'Z', 'B', 'C', 'S', 'I' -> {
+									MemorySegment out = arena.allocate(ValueLayout.JAVA_INT);
+									int err = (int) MH_GetLocalPrimitive.invokeExact(
+									 fpGetLocalInt, jvmtiEnvPtr,
+									 targetThread, d, v.slot, out);
+									if (err == JVMTI_ERROR_NONE) {
+										int raw = out.get(ValueLayout.JAVA_INT, 0);
+										value = switch (kind) {
+											case 'Z' -> raw != 0;
+											case 'B' -> (byte) raw;
+											case 'C' -> (char) raw;
+											case 'S' -> (short) raw;
+											default -> raw;
+										};
+									}
+								}
+								// ---- long ------------------------------------------
+								case 'J' -> {
+									MemorySegment out = arena.allocate(ValueLayout.JAVA_LONG);
+									int err = (int) MH_GetLocalPrimitive.invokeExact(
+									 fpGetLocalLong, jvmtiEnvPtr,
+									 targetThread, d, v.slot, out);
+									if (err == JVMTI_ERROR_NONE) { value = out.get(ValueLayout.JAVA_LONG, 0); }
+								}
+								// ---- float -----------------------------------------
+								case 'F' -> {
+									MemorySegment out = arena.allocate(ValueLayout.JAVA_FLOAT);
+									int err = (int) MH_GetLocalPrimitive.invokeExact(
+									 fpGetLocalFloat, jvmtiEnvPtr,
+									 targetThread, d, v.slot, out);
+									if (err == JVMTI_ERROR_NONE) { value = out.get(ValueLayout.JAVA_FLOAT, 0); }
+								}
+								// ---- double ----------------------------------------
+								case 'D' -> {
+									MemorySegment out = arena.allocate(ValueLayout.JAVA_DOUBLE);
+									int err = (int) MH_GetLocalPrimitive.invokeExact(
+									 fpGetLocalDouble, jvmtiEnvPtr,
+									 targetThread, d, v.slot, out);
+									if (err == JVMTI_ERROR_NONE) { value = out.get(ValueLayout.JAVA_DOUBLE, 0); }
+								}
+								default -> { /* void / unknown — leave null */ }
+							}
+						} catch (Throwable e) {
+							// Any GetLocal* failure → leave value as null
+							// e.printStackTrace();
+						}
+
+						locals.add(new LocalVariable(v.name, v.sig, v.slot, value, hash));
+					}
+
+					MethodMeta meta = metas[d];
+					result.add(new FrameLocals(
+					 meta.className, meta.methodId, meta.methodName, meta.methodSig,
+					 d, loc, locals));
+				}
+
+				return result;
+			} finally {
+				Arrays.fill(metas, null);
+				Arrays.fill(tables, null);
+			}
 		} catch (Throwable t) {
 			throw new RuntimeException("captureThreadLocals failed", t);
 		}
 	}
 
-	// MethodMeta 按 method ID 缓存，方法元数据在类生命周期内不变
-	private final LongObjectMap<MethodMeta> metaCache = new LongObjectMap<>();
-	private final LongObjectMap<VarEntry[]> varCache  = new LongObjectMap<>();
+	// MethodMeta 按 method ID 缓存，方法元数据在类生命周期内不变（并发安全：JVMTI 回调可在任意线程触发）
+	private final ConcurrentHashMap<Long, MethodMeta> metaCache = new ConcurrentHashMap<>();
+	private final ConcurrentHashMap<Long, VarEntry[]> varCache  = new ConcurrentHashMap<>();
 	public void walkThreadFrames(MemorySegment targetThread,
 	                             int maxDepth, int skipFrames,
 	                             FrameConsumer consumer) {
@@ -1005,11 +1010,14 @@ public class JVMTIEnv {
 			}
 			if (rc != JVMTI_ERROR_NONE) return VarEntry.EMPTY;
 
-			int n = cntOut.get(ValueLayout.JAVA_INT, 0);
-			if (n <= 0) return VarEntry.EMPTY;
+			int           n        = cntOut.get(ValueLayout.JAVA_INT, 0);
+			MemorySegment rawTable = tabPtrOut.get(ValueLayout.ADDRESS, 0);
+			if (n <= 0 || rawTable.address() == 0L) {
+				freeIfNonNull(rawTable);
+				return VarEntry.EMPTY;
+			}
 
-			MemorySegment table = tabPtrOut.get(ValueLayout.ADDRESS, 0)
-			 .reinterpret(n * LVE_SIZE);
+			MemorySegment table = rawTable.reinterpret(n * LVE_SIZE);
 			VarEntry[] entries = new VarEntry[n];
 			try {
 				for (int i = 0; i < n; i++) {

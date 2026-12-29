@@ -53,6 +53,7 @@ public class CrashVariableInterceptor {
 	 MemorySegment jvmtiEnvPtr, MemorySegment jniEnvPtr, MemorySegment jthread,
 	 MemorySegment method, long location, MemorySegment exception,
 	 MemorySegment catchMethod, long catchLocation) {
+		boolean entered = false;
 		try (Arena arena = Arena.ofConfined()) {
 			if (Thread.currentThread().getContextClassLoader() == null
 			    || exception.address() == 0) { return; }
@@ -61,6 +62,7 @@ public class CrashVariableInterceptor {
 
 			if (IN_CALLBACK.get() == Boolean.TRUE) return;
 			IN_CALLBACK.set(Boolean.TRUE);
+			entered = true;
 
 			if (!isFatal && !captureAllExceptions()
 			    && !isCatchMethodInClass(arena, JVMTIEnv.getInstance(), catchMethod, "arc/backend/sdl/SdlApplication")) {
@@ -87,10 +89,10 @@ public class CrashVariableInterceptor {
 				sb.append(th.getClass().getName()).append(": ").append(th.getMessage()).append('\n');
 				boolean isFirstFrame = false;
 				for (FrameLocals frame : locals) {
-					if (frame.methodID() == method.address()) isFirstFrame = true;
-					if (!isFirstFrame) continue;
-
 					try (frame) {
+						if (frame.methodID() == method.address()) isFirstFrame = true;
+						if (!isFirstFrame) continue;
+
 						int lineNumber = JVMTIEnv.getInstance().getLineNumber(MemorySegment.ofAddress(frame.methodID()), frame.location());
 						// int lineNumber = stackTrace[frame.depth()].getLineNumber();
 						sb.append("Frame#").append(frame.depth()).append(" ")
@@ -127,11 +129,15 @@ public class CrashVariableInterceptor {
 		} catch (Throwable e) {
 			if (DEBUG) System.out.println(e);
 		} finally {
-			IN_CALLBACK.set(Boolean.FALSE);
+			if (entered) IN_CALLBACK.set(Boolean.FALSE);
 		}
 	}
-	private static boolean isInternal(String className) {
-		return className.startsWith("java.") || className.startsWith("javax.")
+	static boolean isInternal(String className) {
+		if (className == null) return false;
+		return className.startsWith("java/") || className.startsWith("javax/")
+		       || className.startsWith("sun/") || className.startsWith("com/sun/")
+		       || className.startsWith("jdk/")
+		       || className.startsWith("java.") || className.startsWith("javax.")
 		       || className.startsWith("sun.") || className.startsWith("com.sun.")
 		       || className.startsWith("jdk.");
 	}
@@ -183,9 +189,8 @@ public class CrashVariableInterceptor {
 
 	private static boolean installed = false;
 	/** 在游戏启动初始化时调用此方法，开启崩溃现场变量捕获 */
-	public static void install() {
+	public static synchronized void install() {
 		if (installed) return;
-		installed = true;
 		try {
 			Arena         globalArena = Arena.global();
 			JVMTIEnv      jvmtiEnv    = JVMTIEnv.getInstance();
@@ -209,6 +214,7 @@ public class CrashVariableInterceptor {
 			);
 			checkError(rc, "SetEventNotificationMode");
 
+			installed = true;
 			System.out.println("[CrashHandler] Variable interceptor installed successfully.");
 		} catch (Throwable t) {
 			t.printStackTrace();

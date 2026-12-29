@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（MC Toast 值类型重放摘要）**：批次报告已提供值类型重放的成功、跳过、失败、拒绝计数，但 Toast 此前忽略这些字段，仅有重放活动时显示 `InitFix: 0 fields`。现优先显示重放结果，保留普通修补摘要与三行上限。
+
 - **Fixed（UI 源码片段窗口）**：将上下文设为很大的行数（如 `Integer.MAX_VALUE` 查看整份源码）时，目标行与上下文相加发生整数溢出，导致有效源码返回空窗口。现在先以 long 计算上界再按文件行数夹取，普通窗口和过期行号提示保持不变。
 
 - **Fixed（独立启动参数文件换行）**：`remold.args` 的 JVM 参数和程序参数含换行或回车时，原先直接写入引号内仍会被 Java launcher 分成多个参数，甚至使 JVM 启动失败。改为 Java 参数文件的转义形式，保持空白字符及字面反斜杠。

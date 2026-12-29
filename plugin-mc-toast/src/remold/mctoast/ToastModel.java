@@ -163,6 +163,20 @@ public final class ToastModel {
 			return null;
 		}
 		StringBuilder line = new StringBuilder("InitFix: ");
+		List<String> replay = new ArrayList<>(4);
+		if (initFix.getValueReplayFailed() > 0) replay.add(initFix.getValueReplayFailed() + " failed");
+		if (initFix.getValueReplayRejected() > 0) replay.add(initFix.getValueReplayRejected() + " rejected");
+		if (initFix.getValueReplayApplied() > 0) replay.add(initFix.getValueReplayApplied() + " applied");
+		if (initFix.getValueReplaySkipped() > 0) replay.add(initFix.getValueReplaySkipped() + " skipped");
+		if (!replay.isEmpty()) {
+			// Keep replay outcomes ahead of field names, which may be clipped by the toast width.
+			line.append("replay ").append(String.join(" / ", replay));
+			if (initFix.getLiveInstances() == 0 && initFix.getPatchedFields() == 0
+				&& initFix.getIncompleteFields() == 0 && initFix.getFieldNames().isEmpty()) {
+				return line.toString();
+			}
+			line.append("; ");
+		}
 		if (initFix.getLiveInstances() > 0) {
 			line.append(initFix.getLiveInstances())
 				.append(initFix.getLiveInstances() == 1 ? " instance / " : " instances / ");

@@ -59,6 +59,28 @@ class ToastModelTest {
 	}
 
 	@Test
+	void showsReplayOnlyOutcomesInsteadOfZeroFields() {
+		InitFixStats stats = new InitFixStats(Collections.singletonList("example.Foo"), 0, 0, 0,
+			Collections.emptyList(), 1, 2, 3, 4, Collections.emptyList(), Collections.emptyList());
+		HotswapBatchReport report = new HotswapBatchReport(12L, null, null, stats);
+		assertTrue(report.hasObservableActivity());
+		assertEquals(Collections.singletonList("InitFix: replay 3 failed / 4 rejected / 1 applied / 2 skipped"),
+			ToastModel.from(report).getSummaryLines());
+	}
+
+	@Test
+	void keepsMixedReplayAndOrdinaryCountsInOneSummaryLine() {
+		InitFixStats stats = new InitFixStats(Collections.singletonList("example.Foo"), 5, 2, 1,
+			Arrays.asList("alpha", "beta"), 0, 0, 0, 1, null, null);
+		MixinChange mixin = new MixinChange("example.FooMixin", true, 1, 0, 0, 0, 1, 0, null, null);
+		ToastModel model = ToastModel.from(new HotswapBatchReport(12L, Collections.singletonList("example.Foo"),
+			Collections.singletonList(mixin), stats));
+		assertEquals(3, model.getSummaryLines().size());
+		assertEquals("InitFix: replay 1 rejected; 5 instances / 2 fields (alpha, beta), 1 incomplete",
+			model.getSummaryLines().get(2));
+	}
+
+	@Test
 	void formatsInitFixAndEnforcesThreeLineLimit() {
 		InitFixStats stats = new InitFixStats(Collections.singletonList("com.example.Foo"),
 			5, 3, 1, Arrays.asList("alpha", "beta", "gamma"));

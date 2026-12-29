@@ -141,6 +141,35 @@ public class DerivedDataCacheTest {
 	}
 
 	@Test
+	void oversizedDerivationDoesNotEvictUsableEntries() {
+		String savedBytes = System.getProperty("remold.vcs.derived_cache_bytes");
+		System.setProperty("remold.vcs.derived_cache_bytes", "64");
+		try {
+			byte[] a = { 1 };
+			byte[] b = { 2 };
+			byte[] oversized = { 3 };
+			Object first = DerivedDataCache.get("budget", a, 32L, Object::new);
+			Object second = DerivedDataCache.get("budget", b, 32L, Object::new);
+			assertSame(first, DerivedDataCache.peek("budget", a));
+			assertSame(second, DerivedDataCache.peek("budget", b));
+			Object computed = new Object();
+			assertSame(computed, DerivedDataCache.get("budget", oversized, 65L, () -> computed));
+			assertNull(DerivedDataCache.peek("budget", oversized), "an oversized value cannot be retained");
+			assertSame(first, DerivedDataCache.peek("budget", a), "an uncacheable result must not evict useful entries");
+			assertSame(second, DerivedDataCache.peek("budget", b));
+			// A fitting new entry still triggers normal LRU eviction.
+			byte[] fitting = { 4 };
+			Object third = DerivedDataCache.get("budget", fitting, 32L, Object::new);
+			assertNull(DerivedDataCache.peek("budget", a));
+			assertSame(second, DerivedDataCache.peek("budget", b));
+			assertSame(third, DerivedDataCache.peek("budget", fitting));
+		} finally {
+			if (savedBytes == null) System.clearProperty("remold.vcs.derived_cache_bytes");
+			else System.setProperty("remold.vcs.derived_cache_bytes", savedBytes);
+		}
+	}
+
+	@Test
 	void nullBlobBypassesCache() {
 		AtomicInteger calls = new AtomicInteger();
 		Object a = DerivedDataCache.get("n", null, 0L, () -> { calls.incrementAndGet(); return new Object(); });

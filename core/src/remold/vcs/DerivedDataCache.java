@@ -131,8 +131,15 @@ public final class DerivedDataCache {
 		T value = deriver.derive();
 		synchronized (CACHE) {
 			if (CACHE.containsKey(key)) return value; // 并发下另一线程已填，保留先到的
-			CACHE.put(key, new Entry(value, Math.max(0L, estimatedBytes)));
-			cachedBytes += Math.max(0L, estimatedBytes);
+			long bytes = Math.max(0L, estimatedBytes);
+			// A result larger than the entire cache can never be retained; avoid evicting
+			// useful entries merely to discard that result as well.
+			if (bytes > maxBytes()) {
+				evictIfNeeded();
+				return value;
+			}
+			CACHE.put(key, new Entry(value, bytes));
+			cachedBytes += bytes;
 			evictIfNeeded();
 		}
 		return value;

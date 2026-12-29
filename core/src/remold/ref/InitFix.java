@@ -531,9 +531,11 @@ public class InitFix {
 	 */
 	public static void registerBatchClassBytes(ClassLoader loader, Map<String, byte[]> classes) {
 		if (loader == null || classes == null || classes.isEmpty()) return;
-		Map<String, byte[]> extra = EXTRA_BYTES.computeIfAbsent(loader, ignored -> new LinkedHashMap<>());
-		for (var e : classes.entrySet()) {
-			if (e.getKey() != null && e.getValue() != null) extra.put(Names.external(e.getKey()), e.getValue());
+		synchronized (EXTRA_BYTES) {
+			Map<String, byte[]> extra = EXTRA_BYTES.computeIfAbsent(loader, ignored -> new LinkedHashMap<>());
+			for (var e : classes.entrySet()) {
+				if (e.getKey() != null && e.getValue() != null) extra.put(Names.external(e.getKey()), e.getValue());
+			}
 		}
 		BatchContext context = BATCH_CONTEXT.get();
 		if (context == null) return;
@@ -566,8 +568,10 @@ public class InitFix {
 		String dotted = Names.external(internalName);
 		byte[] direct = bytes == null ? null : bytes.get(dotted);
 		if (direct != null) return direct;
-		Map<String, byte[]> extra = EXTRA_BYTES.get(loader);
-		return extra == null ? null : extra.get(dotted);
+		synchronized (EXTRA_BYTES) {
+			Map<String, byte[]> extra = EXTRA_BYTES.get(loader);
+			return extra == null ? null : extra.get(dotted);
+		}
 	}
 
 	static Set<String> activeBatchFailures() {

@@ -39,6 +39,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -287,6 +292,79 @@ class InitFixGuardFixesTest {
 			InitFix.getLastReport(StaticReinitHost.class).staticFields().get("s").status());
 		assertEquals(InitFix.FieldStatus.NOTHING_TO_PATCH,
 			InitFix.getLastReport(StaticReinitHost.class).staticFields().get("kept").status());
+	}
+
+	@Test
+	void extraBytesConcurrentRegisterAndLookupIsThreadSafe() throws Exception {
+		ByteLoader loader = new ByteLoader();
+		int writers = 4;
+		int readers = 4;
+		int perWriter = 150;
+		ExecutorService pool = Executors.newFixedThreadPool(writers + readers);
+		CountDownLatch start = new CountDownLatch(1);
+		CountDownLatch doneWriters = new CountDownLatch(writers);
+		CountDownLatch doneVerify = new CountDownLatch(readers);
+		AtomicReference<Throwable> failure = new AtomicReference<>();
+		try {
+			for (int w = 0; w < writers; w++) {
+				final int wid = w;
+				pool.submit(() -> {
+					try {
+						start.await();
+						for (int i = 0; i < perWriter; i++) {
+							int id = wid * perWriter + i;
+							InitFix.registerBatchClassBytes(loader,
+								Map.of("concurrent.Extra" + id, new byte[] { (byte) (id & 0x7f) }));
+						}
+					} catch (Throwable t) {
+						failure.compareAndSet(null, t);
+					} finally {
+						doneWriters.countDown();
+					}
+				});
+			}
+			for (int r = 0; r < readers; r++) {
+				final int rid = r;
+				pool.submit(() -> {
+					InitFix.beginBatchBytecodeView(Map.of());
+					try {
+						start.await();
+						int total = writers * perWriter;
+						while (doneWriters.getCount() > 0 && failure.get() == null) {
+							for (int i = rid; i < total; i += readers) {
+								byte[] b = InitFix.batchClassBytes(loader, "concurrent/Extra" + i);
+								if (b != null && (b.length != 1 || b[0] != (byte) (i & 0x7f))) {
+									throw new AssertionError("corrupted entry for Extra" + i);
+								}
+							}
+						}
+						doneWriters.await();
+						for (int id = 0; id < total; id++) {
+							byte[] b = InitFix.batchClassBytes(loader, "concurrent/Extra" + id);
+							assertNotNull(b, "missing registered entry Extra" + id);
+							assertEquals((byte) (id & 0x7f), b[0]);
+						}
+					} catch (Throwable t) {
+						failure.compareAndSet(null, t);
+					} finally {
+						doneVerify.countDown();
+						try {
+							doneVerify.await(10, TimeUnit.SECONDS);
+						} catch (InterruptedException ignored) {
+							Thread.currentThread().interrupt();
+						}
+						InitFix.endBatchBytecodeView();
+					}
+				});
+			}
+			start.countDown();
+			pool.shutdown();
+			assertTrue(pool.awaitTermination(15, TimeUnit.SECONDS), "concurrent workers timed out");
+			assertNull(failure.get(), () -> "unexpected concurrent failure: " + failure.get());
+		} finally {
+			pool.shutdownNow();
+			InitFix.clearExtraBatchBytes();
+		}
 	}
 
 	private static byte[] staticReinitHostBytes(String hostInternal, int sValue, int keptValue, int marker) {

@@ -18,7 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 /**
- * Guards the wiring of the reproducibility-evidence uploads and of the fast-gate test-count guard.
+ * Guards workflow wiring for adversarial runs, releases, evidence uploads and test counts.
  *
  * <p>Why a plain textual test: these are workflow files, and the regressions to lock down are
  * textual facts. (1) The artifact upload must read the directory the producer writes: the producer
@@ -31,6 +31,42 @@ import static org.junit.jupiter.api.Assertions.fail;
 class CiWiringTest {
 
 	private static final String EVIDENCE_EXPR = "${{ env.EVIDENCE }}";
+
+	@Test
+	void adversarialNativeBuildTargetsTheValidatedCommit() {
+		String workflow = read(repoRoot().resolve(".github/workflows/adversarial-full.yml"));
+		for (String name : List.of("build-native", "adversarial-full")) {
+			String job = jobBlock(workflow, name);
+			String checkout = stepAt(job, "actions/checkout@");
+			assertEquals("${{ github.event.inputs.sha || github.event.pull_request.head.sha || github.sha }}",
+					fieldValue(checkout, "ref"), name);
+		}
+	}
+
+	@Test
+	void adversarialNativeBuildFiltersLabelEvents() {
+		String workflow = read(repoRoot().resolve(".github/workflows/adversarial-full.yml"));
+		String job = jobBlock(workflow, "build-native");
+		String header = job.substring(0, job.indexOf("    steps:"));
+		assertTrue(header.contains("    if: >-\n"
+				+ "      github.event_name == 'schedule'\n"
+				+ "      || github.event_name == 'workflow_dispatch'\n"
+				+ "      || (github.event_name == 'pull_request' && github.event.label.name == 'ci:adversarial')"));
+	}
+
+	@Test
+	void releaseStepsPassTagsThroughTheEnvironment() {
+		String workflow = read(repoRoot().resolve(".github/workflows/release.yml"));
+		String prepare = stepAt(workflow, "Prepare Release Assets");
+		String publish = stepAt(workflow, "Create or Update GitHub Release");
+		assertEquals("${{ inputs.tag_name || github.ref_name }}", fieldValue(prepare, "TAG"));
+		assertEquals("${{ steps.prepare.outputs.tag }}", fieldValue(publish, "TAG"));
+		for (String step : List.of(prepare, publish)) {
+			String script = runScript(step);
+			assertFalse(script.contains("${{"), "Keep Actions expressions out of the release shell script");
+			assertTrue(script.contains("\"$TAG\""));
+		}
+	}
 
 	@Test
 	void agentJarReproUploadsTheDirectoryItsProducerWrites() {

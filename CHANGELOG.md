@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Fixed（agent 侧默认 Locale 泄漏）**：`-Dremold.build_mode` 初值、`agentArgs` 的 `build_mode=`
   解析与插件名/类名匹配此前直接调用默认 Locale 的 `toLowerCase()`。土耳其语等 Locale 会把 `I` 折成
-  无点 `ı`，使 `build_mode=IDEA` 得到 `ıdea`、`-Dremold.agent.plugins=INITFIX` 匹配不到 `initfix`。
+  无点 `ı`，使 `build_mode=IDEA` 得到 `ıdea`、`-Dremold.plugins=INITFIX` 匹配不到 `initfix`。
   现在统一走 `Locale.ROOT`（`RemoldAgent.setBuildMode` / `RemoldAgentBootstrap.pluginMatchKey`）。
 
 - **Fixed（Gradle 插件下载缓存）**：agent / 插件 jar 此前直接写入缓存的最终路径，连接提前关闭（JDK

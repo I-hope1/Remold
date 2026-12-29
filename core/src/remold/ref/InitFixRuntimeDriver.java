@@ -213,6 +213,12 @@ final class InitFixRuntimeDriver {
 				ledgerPut(clazz, task.fieldName(), "patch aborted: " + e);
 				publishBatchFailure(clazz, task.fieldName());
 			}
+			// emitPatch 在分析期提前登记了 REINIT_APPLIED；applyPatch 中途抛异常时，
+			// 本轮的 @RemoldReinit 字段未必成功写入，必须撤回对应记录（同时保留前序轮次
+			// 未进入本轮计划的已应用记录），否则下一轮会被误判为 "unchanged-initializer (skipped)"。
+			for (String reinitField : patch.plan().reinitFields().keySet()) {
+				reinitAppliedRemove(clazz, reinitField);
+			}
 			// 中止的轮次不是"失败"：值类型重放的 applied 记录整类作废，下一轮重新判定，
 			// 不能让半途写成功的记录把中止轮说成已应用（docs/initfix/14 §3）。
 			valueReplayAppliedClear(clazz);

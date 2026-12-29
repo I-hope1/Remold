@@ -490,19 +490,17 @@ jobs:
 
       - name: Prepare Release Assets
         id: prepare
+        env:
+          TAG: ${{ inputs.tag_name || github.ref_name }}
         run: |
           mkdir -p release-assets
-          
+
           # Determine tag and version
-          TAG="${{ inputs.tag_name }}"
-          if [ -z "$TAG" ]; then
-            TAG="${GITHUB_REF_NAME}"
-          fi
           # prerelease 隔离：`v*-rc.*` 之类可以跑完整构建与 gate 以验证 tag 路径，但一律禁止对外写
           # （Plugin Portal / GitHub Release）。判定只看 tag 名，不看版本号——版本来自 gradle.properties，
           # 所以 `-rc.` tag 若不带这道闸就会把正式版本发到 Portal。
           case "$TAG" in
-            *-rc.*|*-rc|*-rc.*|*-alpha.*|*-beta.*|*-preview.*|*-SNAPSHOT*)
+            *-rc.*|*-rc|*-alpha.*|*-beta.*|*-preview.*|*-SNAPSHOT*)
               IS_PRERELEASE=true
               ;;
             *)
@@ -649,8 +647,8 @@ jobs:
         if: (github.event_name != 'workflow_dispatch' || !inputs.dry_run) && steps.prepare.outputs.is_prerelease != 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.prepare.outputs.tag }}
         run: |
-          TAG="${{ steps.prepare.outputs.tag }}"
           echo "Publishing to Release tag: $TAG"
 
           # Prefer a checked-in English release-notes file; fall back to generated notes.

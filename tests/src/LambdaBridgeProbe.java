@@ -13,6 +13,7 @@ import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.function.Function;
 
 /**
@@ -697,7 +698,7 @@ public class LambdaBridgeProbe {
 		javac = System.getenv("HSTEST_JAVAC21");
 		if (javac != null && new File(javac).exists()) return javac;
 		File home = new File(System.getProperty("java.home"), "bin/javac"
-			+ (System.getProperty("os.name").toLowerCase().contains("win") ? ".exe" : ""));
+			+ (System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("win") ? ".exe" : ""));
 		if (home.exists()) return home.getAbsolutePath();
 		return "javac";
 	}

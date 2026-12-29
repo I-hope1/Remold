@@ -16,6 +16,7 @@ import java.security.ProtectionDomain;
 import java.security.cert.Certificate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 import remold.vcs.AlignmentMetaStore;
@@ -159,7 +160,7 @@ class InventedSlotScopeTest {
 		java.util.regex.Matcher direct = java.util.regex.Pattern
 		 .compile("pendingInvented\\s*\\.\\s*put\\s*\\(\\s*([A-Za-z_$][A-Za-z0-9_$]*)").matcher(code);
 		while (direct.find()) {
-			assertTrue(direct.group(1).toLowerCase(java.util.Locale.ROOT).contains("scope"),
+			assertTrue(direct.group(1).toLowerCase(Locale.ROOT).contains("scope"),
 			 "invented names must be staged with a loader scope, not by bare class name: "
 			  + direct.group(1));
 		}
@@ -171,7 +172,7 @@ class InventedSlotScopeTest {
 			if (before.contains("void ")) continue;   // 方法声明本身不是调用点
 			sites++;
 			String firstArgument = calls.group(1);
-			assertTrue(firstArgument.toLowerCase(java.util.Locale.ROOT).contains("scope"),
+			assertTrue(firstArgument.toLowerCase(Locale.ROOT).contains("scope"),
 			 "the production call site must pass a loader scope, was '" + firstArgument + "'");
 		}
 		assertTrue(sites >= 1, "the align flow must stage invented names through stageInventedNames");

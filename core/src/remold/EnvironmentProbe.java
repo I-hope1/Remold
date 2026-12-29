@@ -1,6 +1,7 @@
 package remold;
 
 import java.lang.management.ManagementFactory;
+import java.util.Locale;
 
 /**
  * 增强类重定义（JBR / DCEVM）的能力探测与无能力时的降级策略。
@@ -78,7 +79,7 @@ final class EnvironmentProbe {
 	 */
 	static boolean looksLikeEnhancedRuntime(String runtimeIdentity) {
 		if (runtimeIdentity == null) return false;
-		String s = runtimeIdentity.toLowerCase(java.util.Locale.ROOT);
+		String s = runtimeIdentity.toLowerCase(Locale.ROOT);
 		return s.contains("jetbrains") || s.contains("dcevm") || s.contains("trava");
 	}
 

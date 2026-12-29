@@ -1275,7 +1275,7 @@ public class OffsetStabilityProbe {
 	}
 
 	private static boolean isWindows() {
-		return System.getProperty("os.name").toLowerCase().contains("win");
+		return System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("win");
 	}
 
 	private static void runCmd(String... cmd) throws Exception {

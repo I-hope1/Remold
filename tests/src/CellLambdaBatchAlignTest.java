@@ -10,6 +10,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -61,7 +62,7 @@ public class CellLambdaBatchAlignTest {
 	private static String hostSource(String cls, String[] labels) {
 		StringBuilder sb = new StringBuilder("package perclass;\npublic class ").append(cls).append(" {\n");
 		for (String label : labels) {
-			sb.append("  public static final Runnable ").append(label.toUpperCase())
+			sb.append("  public static final Runnable ").append(label.toUpperCase(Locale.ROOT))
 			  .append(" = () -> System.out.print(\"").append(label).append("\");\n");
 		}
 		return sb.append("}\n").toString();

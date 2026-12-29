@@ -22,6 +22,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
@@ -762,7 +763,7 @@ public final class SoakProbe {
 
 	private MemoryPoolMXBean metaspacePool() {
 		for (MemoryPoolMXBean pool : ManagementFactory.getMemoryPoolMXBeans()) {
-			if (pool.getName().toLowerCase().contains("metaspace")) return pool;
+			if (pool.getName().toLowerCase(Locale.ROOT).contains("metaspace")) return pool;
 		}
 		return null;
 	}

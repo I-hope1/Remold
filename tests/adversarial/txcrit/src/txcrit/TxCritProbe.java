@@ -10,6 +10,7 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.OptionalLong;
 import javax.tools.JavaCompiler;
@@ -717,7 +718,7 @@ public final class TxCritProbe {
 	 */
 	private static boolean isJvmStructuralRefusal(String failure) {
 		if (failure == null) return false;
-		String f = failure.toLowerCase(java.util.Locale.ROOT);
+		String f = failure.toLowerCase(Locale.ROOT);
 		// VM-level refusals: the JVM refused to install the bytes (verify/format/internal). These are the shapes
 		// that also trip the product's session-level circuit breaker.
 		boolean vmLevel = f.startsWith("java.lang.internalerror") || f.startsWith("java.lang.verifyerror")

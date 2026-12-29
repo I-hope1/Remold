@@ -1,3 +1,5 @@
+import java.util.Locale
+
 plugins {
 	id 'java-library'
 	id 'maven-publish'
@@ -326,7 +328,7 @@ tasks.register('compileNativeArm64') {
 			logger.warn('[Remold] ANDROID_NDK_HOME not found; skipping Android arm64 native library compilation.')
 			return
 		}
-		def isWin = System.getProperty('os.name').toLowerCase(java.util.Locale.ROOT).contains('win')
+		def isWin = System.getProperty('os.name').toLowerCase(Locale.ROOT).contains('win')
 		def llvmBin = new File(ndkDir, "toolchains/llvm/prebuilt/${isWin ? 'windows-x86_64' : 'linux-x86_64'}/bin")
 		def compilerName = isWin ? 'aarch64-linux-android30-clang++.cmd' : 'aarch64-linux-android30-clang++'
 		def compiler = new File(llvmBin, compilerName)

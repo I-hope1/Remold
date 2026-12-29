@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（手动热更后调度线程空转）**：手动 `triggerHotswap()` 先清防抖状态、解压 jar，之后才取队列；
+  期间到达的文件事件被这一轮收走，防抖标记却留了下来。到期后队列为空，`triggerDueHotswap` 既不处理也
+  不清标记，于是以 0 延迟反复重挂，直到同一条流再来事件。现在到期但队列为空时直接清除该流标记。
+
+- **Fixed（防抖批次漏发 jar 内资源通知）**：防抖路径先取资源队列、后解压 jar，解压出的资源又不经过
+  `DebounceWindow.onAsset`，会一直滞留到下一个资源事件或手动热更。现在随同一批次通知插件。注意
+  jar 每次解压都包含其中全部资源（与手动路径一致），不只是改动过的条目。
+
 - **Fixed（agent jar 结构校验漏检 `Premain-Class`）**：Gradle 插件用 `-javaagent` 启动 agent，读的是
   `Premain-Class`，但结构校验此前只取 `Agent-Class`（缺失时才回退 `Premain-Class`）。只剩
   `Agent-Class`、或 `Premain-Class` 仍指向旧入口的 jar 都能通过校验；空白 `Agent-Class` 还会把合法的

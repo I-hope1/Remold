@@ -70,6 +70,13 @@ class InitFixGuardFixesTest {
 		int x = 1;
 	}
 
+	static class StaticReinitHost {
+		@RemoldReinit
+		static int s = 1;
+		@RemoldReinit
+		static int kept = 10;
+	}
+
 	private boolean prevInitFix;
 	private String prevValueReplayProp;
 
@@ -85,6 +92,12 @@ class InitFixGuardFixesTest {
 		InitFix.endBatchBytecodeView();
 		InitFix.afterRedefineFailed(ReinitHost.class);
 		InitFix.reinitAppliedClear(ReinitHost.class);
+		InitFix.afterRedefineFailed(StaticReinitHost.class);
+		InitFix.reinitAppliedClear(StaticReinitHost.class);
+		InitFix.ledgerRemove(StaticReinitHost.class, "s");
+		InitFix.ledgerRemove(StaticReinitHost.class, "kept");
+		StaticReinitHost.s = 1;
+		StaticReinitHost.kept = 10;
 		RemoldAgent.INIT_FIX = prevInitFix;
 		if (prevValueReplayProp == null) {
 			System.clearProperty(InitFix.VALUE_REPLAY_PROPERTY);
@@ -232,6 +245,82 @@ class InitFixGuardFixesTest {
 			"superseded unapplied @RemoldReinit field must still be scheduled in the superseding round");
 		assertEquals(InitFix.FieldStatus.ACCEPTED,
 			InitFix.getLastReport(ReinitHost.class).instanceFields().get("x").status());
+	}
+
+	@Test
+	void afterRedefineAbortRevokesReinitAppliedForAbortedFieldsOnly() {
+		assertEquals(1, StaticReinitHost.s, "ensure StaticReinitHost is initialized");
+		String hostInternal = Type.getInternalName(StaticReinitHost.class);
+		byte[] v1 = staticReinitHostBytes(hostInternal, 1, 10, 100);
+		byte[] v2 = staticReinitHostBytes(hostInternal, 1, 11, 100);
+		byte[] v3 = staticReinitHostBytes(hostInternal, 2, 11, 100);
+		byte[] v4 = staticReinitHostBytes(hostInternal, 2, 11, 200);
+
+		// Round 1: kept changes 10 -> 11 and applies cleanly.
+		InitFix.transform(StaticReinitHost.class, v2, ClassDiffUtil.diff(v1, v2));
+		assertNotNull(InitFix.pendingPlanForTest(StaticReinitHost.class), "premise: round 1 creates a pending patch");
+		InitFix.afterRedefine(StaticReinitHost.class);
+		assertEquals(11, StaticReinitHost.kept, "premise: round 1 applied kept=11");
+
+		// Round 2: s changes 1 -> 2 while kept stays 11. Simulate an abort inside applyPatch
+		// (e.g. LinkageError/ClassFormatError during hidden-class definition).
+		InitFix.transform(StaticReinitHost.class, v3, ClassDiffUtil.diff(v2, v3));
+		InitFix.PendingPatch pending = InitFix.PENDING.get(StaticReinitHost.class);
+		assertNotNull(pending, "premise: round 2 creates a pending patch for s");
+		assertEquals(InitFix.FieldStatus.ACCEPTED,
+			InitFix.getLastReport(StaticReinitHost.class).staticFields().get("s").status());
+		assertEquals(InitFix.FieldStatus.NOTHING_TO_PATCH,
+			InitFix.getLastReport(StaticReinitHost.class).staticFields().get("kept").status());
+		InitFix.PENDING.put(StaticReinitHost.class, new InitFix.PendingPatch(
+			pending.plan(), new byte[] { 0x00 }, pending.createdNanos(),
+			pending.twoPhase(), pending.replayOwners(), pending.expectedMembers()));
+
+		InitFix.afterRedefine(StaticReinitHost.class);
+		assertEquals(1, StaticReinitHost.s, "aborted round must not have written s");
+		assertTrue(InitFix.ledgerSnapshot(StaticReinitHost.class).containsKey("s"),
+			"aborted round must record s in FieldLedger");
+
+		// Round 3: another edit arrives with s=2 and kept=11 unchanged relative to v3.
+		// s must be retried (REINIT_APPLIED revoked on abort), while kept must remain skipped.
+		InitFix.transform(StaticReinitHost.class, v4, ClassDiffUtil.diff(v3, v4));
+		assertNotNull(InitFix.pendingPlanForTest(StaticReinitHost.class),
+			"aborted @RemoldReinit field s must be rescheduled in the next round");
+		assertEquals(InitFix.FieldStatus.ACCEPTED,
+			InitFix.getLastReport(StaticReinitHost.class).staticFields().get("s").status());
+		assertEquals(InitFix.FieldStatus.NOTHING_TO_PATCH,
+			InitFix.getLastReport(StaticReinitHost.class).staticFields().get("kept").status());
+	}
+
+	private static byte[] staticReinitHostBytes(String hostInternal, int sValue, int keptValue, int marker) {
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, hostInternal, null, "java/lang/Object", null);
+
+		FieldVisitor fs = cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "s", "I", null, null);
+		fs.visitAnnotation(Type.getDescriptor(RemoldReinit.class), true).visitEnd();
+		fs.visitEnd();
+
+		FieldVisitor fk = cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "kept", "I", null, null);
+		fk.visitAnnotation(Type.getDescriptor(RemoldReinit.class), true).visitEnd();
+		fk.visitEnd();
+
+		MethodVisitor clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+		clinit.visitCode();
+		clinit.visitIntInsn(Opcodes.BIPUSH, sValue);
+		clinit.visitFieldInsn(Opcodes.PUTSTATIC, hostInternal, "s", "I");
+		clinit.visitIntInsn(Opcodes.BIPUSH, keptValue);
+		clinit.visitFieldInsn(Opcodes.PUTSTATIC, hostInternal, "kept", "I");
+		clinit.visitInsn(Opcodes.RETURN);
+		clinit.visitMaxs(0, 0);
+		clinit.visitEnd();
+
+		MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "marker", "()I", null, null);
+		mv.visitCode();
+		mv.visitIntInsn(Opcodes.SIPUSH, marker);
+		mv.visitInsn(Opcodes.IRETURN);
+		mv.visitMaxs(0, 0);
+		mv.visitEnd();
+		cw.visitEnd();
+		return cw.toByteArray();
 	}
 
 	private static byte[] reinitHostBytes(String hostInternal, int initValue, int marker) {

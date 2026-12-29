@@ -43,22 +43,34 @@ final class TestAgentJars {
      */
     static File write(File dir, String fileName, String version, String entryClass, boolean withMarker)
             throws IOException {
+        return write(dir, fileName, version, entryClass, entryClass, withMarker);
+    }
+
+    /**
+     * Writes a jar with independent {@code Agent-Class} / {@code Premain-Class} attributes.
+     *
+     * <p>Passing {@code null} omits an attribute; a blank value keeps a blank attribute so tests can
+     * cover malformed manifests as well as missing ones.</p>
+     */
+    static File write(File dir, String fileName, String version, String agentClass, String premainClass,
+            boolean withMarker) throws IOException {
         Manifest manifest = new Manifest();
         Attributes attrs = manifest.getMainAttributes();
         attrs.put(Attributes.Name.MANIFEST_VERSION, "1.0");
-        if (entryClass != null) {
-            attrs.putValue("Agent-Class", entryClass);
-            attrs.putValue("Premain-Class", entryClass);
-        }
+        if (agentClass != null) attrs.putValue("Agent-Class", agentClass);
+        if (premainClass != null) attrs.putValue("Premain-Class", premainClass);
         if (version != null) attrs.putValue("Remold-Version", version);
 
         dir.mkdirs();
         File jar = new File(dir, fileName);
         Set<String> written = new LinkedHashSet<>();
         try (JarOutputStream out = new JarOutputStream(new FileOutputStream(jar), manifest)) {
-            if (entryClass != null) {
-                String path = entryClass.replace('.', '/') + ".class";
-                written.add(path);
+            for (String declared : new String[] {agentClass, premainClass}) {
+                if (declared == null) continue;
+                String trimmed = declared.trim();
+                if (trimmed.isEmpty()) continue;
+                String path = trimmed.replace('.', '/') + ".class";
+                if (!written.add(path)) continue;
                 writeEntry(out, path, classBytes(withMarker));
             }
             for (String path : List.of("remold/RemoldAgent.class", "remold/LambdaAligner.class")) {

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（agent jar 结构校验漏检 `Premain-Class`）**：Gradle 插件用 `-javaagent` 启动 agent，读的是
+  `Premain-Class`，但结构校验此前只取 `Agent-Class`（缺失时才回退 `Premain-Class`）。只剩
+  `Agent-Class`、或 `Premain-Class` 仍指向旧入口的 jar 都能通过校验；空白 `Agent-Class` 还会把合法的
+  `Premain-Class` 一起掩盖。现在分别校验两个已声明属性、把空白值按未声明处理，并明确拒绝缺少
+  `Premain-Class` 的 jar。
+
+- **Fixed（agent 侧默认 Locale 泄漏）**：`-Dremold.build_mode` 初值、`agentArgs` 的 `build_mode=`
+  解析与插件名/类名匹配此前直接调用默认 Locale 的 `toLowerCase()`。土耳其语等 Locale 会把 `I` 折成
+  无点 `ı`，使 `build_mode=IDEA` 得到 `ıdea`、`-Dremold.agent.plugins=INITFIX` 匹配不到 `initfix`。
+  现在统一走 `Locale.ROOT`（`RemoldAgent.setBuildMode` / `RemoldAgentBootstrap.pluginMatchKey`）。
+
 - **Fixed（Gradle 插件下载缓存）**：agent / 插件 jar 此前直接写入缓存的最终路径，连接提前关闭（JDK
   静默返回 EOF）或构建被中断时会留下半截文件，之后仅凭"大于 1 KiB"一直复用。现在先写同目录临时
   文件，长度与 zip 结构校验通过后再移入；缓存中已损坏的 jar 会重新解析/下载。

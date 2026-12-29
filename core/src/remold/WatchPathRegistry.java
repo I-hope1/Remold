@@ -115,8 +115,9 @@ final class WatchPathRegistry {
 			if (trimmed.startsWith("build_mode=") || trimmed.startsWith("buildMode=")) {
 				String mode = trimmed.substring(trimmed.indexOf('=') + 1).trim();
 				if (!mode.isEmpty()) {
-					BUILD_MODE = mode.toLowerCase();
-					info("Build mode configured via agentArgs: " + BUILD_MODE);
+					// 走 RemoldAgent.setBuildMode：trim + Locale.ROOT 小写，禁止默认 Locale 折叠 I -> ı
+					RemoldAgent.setBuildMode(mode);
+					info("Build mode configured via agentArgs: " + RemoldAgent.BUILD_MODE);
 				}
 				continue;
 			}

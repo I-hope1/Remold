@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（派生缓存超大项淘汰）**：单个派生结果估算大小超过整个缓存字节预算时，先前仍入缓存并触发 LRU，最终连自身都被淘汰且冲掉可复用条目。现在直接返回派生值、不接纳超大项；正常可接纳项仍按双预算 LRU 淘汰。
 - **Fixed（并发字节码来源注册）**：`BytecodeSources.register` 原先分开检查与添加，同一来源并发注册时可能重复登记，单次注销后仍可查询到该来源。改为原子的 `addIfAbsent`，保持登记幂等性与原有顺序。
 - **Fixed（Locale 无关的测试与构建判定）**：统一剩余测试/探针中的平台、工具名称及固定标识符大小写归一化为 `Locale.ROOT`，避免土耳其语等默认 Locale 导致路径或测试结果误判；统一 Locale 引用风格。保留刻意依赖默认 Locale 的测试夹具。
 - **Fixed（手动热更后调度线程空转）**：手动 `triggerHotswap()` 先清防抖状态、解压 jar，之后才取队列；

@@ -58,12 +58,13 @@ public final class MixinRetarget {
 		private final Set<String> removedUnhandled;
 		private final Set<String> addedUnhandled;
 		private final Map<Object, Set<Object>> removedClassInfoMixins;
+		private final List<Object> addedTargetClassInfos;
 
 		private Result(List<String> affected, List<String> oldTargets, List<String> newTargets,
 				Object config, Object info, List<Object> oldTargetClasses, List<Object> oldTargetClassNames,
 				List<Object> oldDeclaredTargets, Map<String, List<Object>> removedMapping,
 				Set<String> removedUnhandled, Set<String> addedUnhandled,
-				Map<Object, Set<Object>> removedClassInfoMixins) {
+				Map<Object, Set<Object>> removedClassInfoMixins, List<Object> addedTargetClassInfos) {
 			this.affected = affected;
 			this.oldTargets = oldTargets;
 			this.newTargets = newTargets;
@@ -76,6 +77,7 @@ public final class MixinRetarget {
 			this.removedUnhandled = removedUnhandled;
 			this.addedUnhandled = addedUnhandled;
 			this.removedClassInfoMixins = removedClassInfoMixins;
+			this.addedTargetClassInfos = addedTargetClassInfos;
 		}
 
 		/** 需要重织入的目标类（点分名，旧 ∪ 新）。 */
@@ -138,10 +140,22 @@ public final class MixinRetarget {
 		if (info == null) {
 			return null;
 		}
+		List<String> oldTargets = List.of();
+		List<String> newTargets = List.of();
+		List<Object> oldTargetClasses = List.of();
+		List<Object> oldTargetClassNames = List.of();
+		List<Object> oldDeclaredTargets = List.of();
+		Map<String, List<Object>> removedMapping = new LinkedHashMap<>();
+		Set<String> removedUnhandled = new LinkedHashSet<>();
+		Set<String> addedUnhandled = new LinkedHashSet<>();
+		Map<Object, Set<Object>> removedClassInfoMixins = new LinkedHashMap<>();
+		List<Object> addedTargetClassInfos = new ArrayList<>();
+		boolean mutated = false;
 		try {
-			List<String> oldTargets = dotted(MixinReflection.invoke(info, "getTargetClasses"));
-			List<String> newTargets = dotted(NewMixinRegistrar.declaredTargets(classNode));
-			if (newTargets.isEmpty() || new LinkedHashSet<>(oldTargets).equals(new LinkedHashSet<>(newTargets))) {
+			oldTargets = dotted(MixinReflection.invoke(info, "getTargetClasses"));
+			newTargets = dotted(NewMixinRegistrar.declaredTargets(classNode));
+			Set<String> oldTargetSet = new LinkedHashSet<>(oldTargets);
+			if (newTargets.isEmpty() || oldTargetSet.equals(new LinkedHashSet<>(newTargets))) {
 				return null;
 			}
 			List<Object> newTargetClasses = new ArrayList<>(newTargets.size());
@@ -152,25 +166,27 @@ public final class MixinRetarget {
 					return null;
 				}
 				newTargetClasses.add(classInfo);
+				if (!oldTargetSet.contains(target)) {
+					addedTargetClassInfos.add(classInfo);
+				}
 			}
+			List<Object> rebuiltDeclaredTargets = buildDeclaredTargets(info, newTargets);
 
-			List<Object> oldTargetClasses = snapshot(info, "targetClasses");
-			List<Object> oldTargetClassNames = snapshot(info, "targetClassNames");
-			List<Object> oldDeclaredTargets = snapshot(info, "declaredTargets");
-
-			Map<String, List<Object>> removedMapping = new LinkedHashMap<>();
-			Set<String> removedUnhandled = new LinkedHashSet<>();
-			Set<String> addedUnhandled = new LinkedHashSet<>();
-			Map<Object, Set<Object>> removedClassInfoMixins = new LinkedHashMap<>();
+			oldTargetClasses = snapshot(info, "targetClasses");
+			oldTargetClassNames = snapshot(info, "targetClassNames");
+			oldDeclaredTargets = snapshot(info, "declaredTargets");
 
 			// 1) MixinInfo 的目标元数据：内容替换（字段是 final 容器，只能改内容）
+			mutated = true;
 			replace(info, "targetClasses", newTargetClasses);
 			List<Object> internalNames = new ArrayList<>(newTargets.size());
 			for (String target : newTargets) {
 				internalNames.add(target.replace('.', '/'));
 			}
 			replace(info, "targetClassNames", internalNames);
-			replaceDeclaredTargets(info, newTargets);
+			if (rebuiltDeclaredTargets != null) {
+				replace(info, "declaredTargets", rebuiltDeclaredTargets);
+			}
 
 			// 2) 配置索引：旧目标摘除
 			Object mapping = MixinReflection.readField(config, "mixinMapping");
@@ -249,8 +265,13 @@ public final class MixinRetarget {
 			affected.addAll(newTargets);
 			return new Result(new ArrayList<>(affected), oldTargets, newTargets, config, info,
 				oldTargetClasses, oldTargetClassNames, oldDeclaredTargets, removedMapping,
-				removedUnhandled, addedUnhandled, removedClassInfoMixins);
+				removedUnhandled, addedUnhandled, removedClassInfoMixins, addedTargetClassInfos);
 		} catch (Throwable t) {
+			if (mutated) {
+				rollback(transformer, dotClassName, new Result(List.of(), oldTargets, newTargets, config, info,
+					oldTargetClasses, oldTargetClassNames, oldDeclaredTargets, removedMapping,
+					removedUnhandled, addedUnhandled, removedClassInfoMixins, addedTargetClassInfos));
+			}
 			return null;
 		}
 	}
@@ -260,12 +281,13 @@ public final class MixinRetarget {
 		if (result == null) {
 			return;
 		}
-		try {
-			replace(result.info, "targetClasses", result.oldTargetClasses);
-			replace(result.info, "targetClassNames", result.oldTargetClassNames);
-			replace(result.info, "declaredTargets", result.oldDeclaredTargets);
+		// 各容器独立尽力回滚：单个容器不可写/异常不得阻断其余元数据与索引的还原。
+		bestEffort(() -> replace(result.info, "targetClasses", result.oldTargetClasses));
+		bestEffort(() -> replace(result.info, "targetClassNames", result.oldTargetClassNames));
+		bestEffort(() -> replace(result.info, "declaredTargets", result.oldDeclaredTargets));
 
-			Object mapping = MixinReflection.readField(result.config, "mixinMapping");
+		Object mapping = MixinReflection.readField(result.config, "mixinMapping");
+		bestEffort(() -> {
 			if (mapping instanceof Map<?, ?> map) {
 				@SuppressWarnings("unchecked")
 				Map<Object, Object> raw = (Map<Object, Object>) map;
@@ -298,6 +320,8 @@ public final class MixinRetarget {
 					}
 				}
 			}
+		});
+		bestEffort(() -> {
 			Object unhandledObject = MixinReflection.readField(result.config, "unhandledTargets");
 			if (unhandledObject instanceof Set<?> set) {
 				@SuppressWarnings("unchecked")
@@ -309,6 +333,8 @@ public final class MixinRetarget {
 				}
 				unhandled.addAll(result.removedUnhandled);
 			}
+		});
+		bestEffort(() -> {
 			for (Map.Entry<Object, Set<Object>> entry : result.removedClassInfoMixins.entrySet()) {
 				Object mixins = MixinReflection.readField(entry.getKey(), "mixins");
 				if (mixins instanceof Set<?> set) {
@@ -317,6 +343,22 @@ public final class MixinRetarget {
 					mixinSet.addAll(entry.getValue());
 				}
 			}
+		});
+		bestEffort(() -> {
+			for (Object addedClassInfo : result.addedTargetClassInfos) {
+				Object mixins = MixinReflection.readField(addedClassInfo, "mixins");
+				if (mixins instanceof Set<?> set) {
+					@SuppressWarnings("unchecked")
+					Set<Object> mixinSet = (Set<Object>) set;
+					mixinSet.remove(result.info);
+				}
+			}
+		});
+	}
+
+	private static void bestEffort(Runnable action) {
+		try {
+			action.run();
 		} catch (Throwable ignored) {
 			// 回滚是尽力而为；调用方已经给出“需重启”的诊断。
 		}
@@ -360,15 +402,15 @@ public final class MixinRetarget {
 		typed.addAll(values);
 	}
 
-	/** 把 {@code MixinInfo.declaredTargets}（{@code List<DeclaredTarget>}）替换成新目标。 */
-	private static void replaceDeclaredTargets(Object info, List<String> newTargets) throws Exception {
+	/** 预先构造 {@code MixinInfo.declaredTargets}（{@code List<DeclaredTarget>}）的新条目。 */
+	private static List<Object> buildDeclaredTargets(Object info, List<String> newTargets) throws Exception {
 		Field field = MixinReflection.findField(info.getClass(), "declaredTargets");
 		if (field == null) {
-			return;
+			return null;
 		}
 		Object value = field.get(info);
-		if (!(value instanceof List<?> list)) {
-			return;
+		if (!(value instanceof List<?>)) {
+			return null;
 		}
 		Class<?> declaredTargetType = Class.forName(
 			"org.spongepowered.asm.mixin.transformer.MixinInfo$DeclaredTarget", true,
@@ -379,10 +421,7 @@ public final class MixinRetarget {
 		for (String target : newTargets) {
 			rebuilt.add(constructor.newInstance(target, Boolean.FALSE));
 		}
-		@SuppressWarnings("unchecked")
-		List<Object> typed = (List<Object>) list;
-		typed.clear();
-		typed.addAll(rebuilt);
+		return rebuilt;
 	}
 
 	private static Object resolveClassInfo(Object info, Function<String, Object> resolver, String internalName) {

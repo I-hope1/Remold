@@ -132,8 +132,8 @@ public final class IdeaRunConfigGenerator {
 
     public static void syncLoomRunConfigs(File rootDir, RemoldResolvedConfig conf, File ideaRunDir) {
         String[] loomRunConfigs = new String[]{"Minecraft_Client.xml", "Minecraft_Server.xml"};
-        Pattern vmParamPattern = Pattern.compile("<option name=\"VM_PARAMETERS\" value=\"([^\"]*)\"\\s*/>");
-        Pattern vmOptionsPattern = Pattern.compile("<option name=\"vmOptions\" value=\"([^\"]*)\"\\s*/>");
+        Pattern vmParamPattern = Pattern.compile("<option name=\"VM_PARAMETERS\"(?: value=\"([^\"]*)\")?\\s*/>");
+        Pattern vmOptionsPattern = Pattern.compile("<option name=\"vmOptions\"(?: value=\"([^\"]*)\")?\\s*/>");
         Pattern methodRegex = Pattern.compile("(?s)<method v=\"2\">.*?</method>|<method v=\"2\"\\s*/>");
         String expectedBeforeRunBlock = "    <method v=\"2\">\n      <option name=\"Make\" enabled=\"true\" />\n    </method>";
 
@@ -161,7 +161,8 @@ public final class IdeaRunConfigGenerator {
 
                 if (match != null) {
                     // The attribute text is XML-escaped: merge the decoded value, escape once on write.
-                    List<String> existing = tokenize(xmlUnescape(match.group(1)));
+                    String value = match.group(1);
+                    List<String> existing = tokenize(value == null ? "" : xmlUnescape(value));
                     List<String> merged = mergeJvmArgs(rootDir, conf, existing);
                     if (!merged.equals(existing)) {
                         String updated = String.join(" ", merged);

@@ -377,7 +377,8 @@ final class RemoldAgentBootstrap {
 					if (project) break;
 				}
 			}
-			if (!project && WatchPathRegistry.dirSources().isEmpty() && activeWatchJars.isEmpty()) {
+			if (!project && WatchPathRegistry.dirSources().isEmpty() && activeWatchJars.isEmpty()
+			    && WatchPathRegistry.jarSources().isEmpty()) {
 				project = "file".equals(uri.getScheme()) && Files.isDirectory(location);
 			}
 		} catch (Throwable ignored) {
@@ -391,8 +392,7 @@ final class RemoldAgentBootstrap {
 		info("DEBUG: " + DEBUG);
 		REDEFINE_MODE = RedefineMode.valueOfFail(System.getProperty("remold.agent.redefine_mode", "inject"), RedefineMode.inject);
 		info("Redefine Mode: " + REDEFINE_MODE);
-		String bl = System.getProperty("remold.agent.hotswap_blacklist", "").trim();
-		HOTSWAP_BLACKLIST = bl.isEmpty() ? new String[0] : bl.split(",");
+		HOTSWAP_BLACKLIST = parseBlacklist(System.getProperty("remold.agent.hotswap_blacklist", ""));
 		info("Injection Blacklist: " + String.join(",", HOTSWAP_BLACKLIST));
 		INIT_FIX = boolProp("remold.agent.init_fix", "remold.initFix", true);
 		TWO_PHASE = boolProp("remold.agent.two_phase", "remold.twoPhase", true);
@@ -508,6 +508,30 @@ final class RemoldAgentBootstrap {
 	}
 
 	/**
+	 * 解析 {@code remold.agent.hotswap_blacklist}（逗号/分号分隔的前缀列表）：
+	 * 去除首尾空白并丢弃空条目，避免 {@code "com.foo., com.bar."} 中的前导空格导致前缀匹配静默失效。
+	 */
+	static String[] parseBlacklist(String raw) {
+		if (raw == null || raw.isBlank()) return new String[0];
+		List<String> prefixes = new ArrayList<>();
+		for (String part : raw.split("[,;]")) {
+			String trimmed = part.trim();
+			if (!trimmed.isEmpty()) prefixes.add(trimmed);
+		}
+		return prefixes.toArray(new String[0]);
+	}
+
+	/** 按 {@link ServiceLoader} 规范剥离 SPI 描述行中的行内 {@code #} 注释并去空白。 */
+	static String parseServiceDescriptorLine(String line) {
+		if (line == null) return "";
+		int commentIdx = line.indexOf('#');
+		if (commentIdx >= 0) {
+			line = line.substring(0, commentIdx);
+		}
+		return line.trim();
+	}
+
+	/**
 	 * 从 {@code -Dremold.plugins} 属性中提取保留原始大小写的显式全限定类名列表（用于 {@link Class#forName}）。
 	 * 通配符（{@code *} / {@code all}）或不含包名分隔符的短名不计入显式类名。
 	 */
@@ -589,8 +613,8 @@ final class RemoldAgentBootstrap {
 					try (BufferedReader reader = new BufferedReader(new InputStreamReader(jf.getInputStream(serviceEntry), StandardCharsets.UTF_8))) {
 						String line;
 						while ((line = reader.readLine()) != null) {
-							line = line.trim();
-							if (!line.isEmpty() && !line.startsWith("#")) {
+							line = parseServiceDescriptorLine(line);
+							if (!line.isEmpty()) {
 								candidateClassNames.add(line);
 							}
 						}

@@ -1,5 +1,7 @@
 package remold;
 
+import remold.ref.InitFix;
+
 import java.lang.instrument.ClassDefinition;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -70,6 +72,12 @@ public final class RedefineEntryGate {
 			skips.add(className, RemoldAgent.RoundSkips.verdict("BYTECODE-GATE", problem,
 			 "recompile the class and retry"));
 			skips.markBytecodeRejected(className);
+		}
+		// 类根本未进入 redefineClasses：丢弃本轮已暂存的 InitFix 补丁与自定义迁移计划，
+		// 避免下一轮热更读到本次被门禁拒掉的陈旧待执行状态（不记 redefine 失败台账）。
+		if (type != null) {
+			InitFix.discardPending(type);
+			CustomMigrationCoordinator.discardPending(type);
 		}
 		return null;
 	}

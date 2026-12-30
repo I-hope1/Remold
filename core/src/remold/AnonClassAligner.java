@@ -2367,6 +2367,7 @@ public final class AnonClassAligner {
 			AnonInfo o = olds.get(0);
 			if (n.name.equals(o.name)) continue;                       // 同名不归本层管
 			if (n.orderIndex < 0 || o.orderIndex != n.orderIndex) continue;
+			if (!Objects.equals(n.superName, o.superName) || !Objects.equals(n.interfaces, o.interfaces)) continue;
 			if (n.topology == null || o.topology == null) continue;     // 拓扑未知不是证据
 			if (!n.topology.equals(o.topology)) continue;
 			if (!LayoutGate.MODE_OFF.equals(RemoldAgent.ANON_LAYOUT_GATE)
@@ -2399,6 +2400,7 @@ public final class AnonClassAligner {
 			AnonInfo o = olds.get(0);
 			if (n.name.equals(o.name)) continue;                       // 同名的不归本层管
 			if (n.orderIndex < 0 || o.orderIndex != n.orderIndex) continue;
+			if (!Objects.equals(n.superName, o.superName) || !Objects.equals(n.interfaces, o.interfaces)) continue;
 			if (n.topology == null || o.topology == null) continue;     // 拓扑未知不是证据
 			if (!n.topology.equals(o.topology)) continue;
 			if (!LayoutGate.MODE_OFF.equals(RemoldAgent.ANON_LAYOUT_GATE)

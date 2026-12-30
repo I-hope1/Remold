@@ -147,6 +147,17 @@ final class BatchHotswapExecutor {
 		// 批次可观测数据的起点：从读盘、对齐、织入、布局门、redefine 到 InitFix 全部计入。
 		// 收集器挂在当前线程上；即使没有任何监听器，这里也只多一次小对象分配，不改变批次行为。
 		BatchReportScope.begin();
+		boolean[] reportFinished = { false };
+		try {
+			processChangesBatchBody(changedFiles, classes, batchStartNanos, reportFinished);
+		} finally {
+			// 异常提前退出时必须弹出本轮 ThreadLocal 帧，避免残留 State 污染当前线程上的后续批次或外部重定义。
+			if (!reportFinished[0]) BatchReportScope.discard();
+		}
+	}
+
+	private static void processChangesBatchBody(Set<Path> changedFiles, Class<?>[] classes,
+	                                            final long batchStartNanos, boolean[] reportFinished) {
 		resetLiveInstanceCache();
 		long pkgStartNanos = PERF_LOG ? System.nanoTime() : 0L;
 		refreshPackageLoaders(classes);
@@ -232,7 +243,7 @@ final class BatchHotswapExecutor {
 			}
 			if (!changedOnDisk) continue;
 			String host = AnonHostResolver.hostOf(cn, entry.getValue());
-			if (host != null && !host.equals(Names.internal(cn))
+			if (host != null && !Names.internal(host).equals(Names.internal(cn))
 			    && AnonClassAligner.isBatchAnonClass(cn, entry.getValue())) {
 				hostClassesToAlign.add(host);        // 匿名类变了：宿主跟着对齐
 			} else {
@@ -290,7 +301,7 @@ final class BatchHotswapExecutor {
 				String host = bc != null
 					? AnonHostResolver.hostOf(cName, bc)
 					: resolveAnonHostCandidate(cName, null, hostClassesToAlign, singleAlignHost);
-				if (host == null || Names.internal(cName).equals(host)) continue;
+				if (host == null || Names.internal(cName).equals(Names.internal(host))) continue;
 				if (!AnonHostResolver.isAnonymousName(cName, host)) continue;
 				if (bc != null && AnonClassAligner.isBatchAnonClass(cName, bc)) recordRuntimeBytecode(cName, bc);
 			}
@@ -323,7 +334,7 @@ final class BatchHotswapExecutor {
 				// EnclosingMethod 仍是旧名字）时，沿名字父链找到第一个"真实存在"的祖先。见 resolveOldAnonHost。
 				String host = resolveOldAnonHost(cName, entry.getValue(), oldBytes, loadedClassesMap,
 					hostClassesToAlign);
-				if (host == null || host.equals(cSlash)) continue;
+				if (host == null || Names.internal(host).equals(cSlash)) continue;
 				if (!AnonClassAligner.isBatchAnonClass(cName, oldBytes)) continue;
 				oldAnonsByHost.computeIfAbsent(Names.external(host), k -> new HashMap<>()).put(cName, oldBytes);
 			}
@@ -1100,7 +1111,7 @@ final class BatchHotswapExecutor {
 		                             retryCandidates);
 		// 兜底：任何**已经拿到跳过裁决**的类都不许再进 redefine。级联失效发生在批次里多处（拒绝门、对齐失败、
 		// 匿名类族连坐），逐处摘不够——探针实测过"宿主被踢出、匿名类仍单独换上新体"这种半生效。
-		pruneSkippedDefinitions(definitions, transactions, skips);
+		pruneSkippedDefinitions(definitions, transactions, skips, retryCandidates);
 		if (TWO_PHASE) {
 			for (ClassDefinition definition : definitions) {
 				Class<?> cls = definition.getDefinitionClass();
@@ -1255,6 +1266,7 @@ final class BatchHotswapExecutor {
 		long listenStartNanos = PERF_LOG ? System.nanoTime() : 0L;
 		// finish 会清掉当前线程的批次状态；即使本批没有类成功，也要发布
 		// “Mixin 模板已 reload / InitFix 已修补”这类可观测活动（见 notifyBatchListeners）。
+		reportFinished[0] = true;
 		notifyBatchListeners(successfulDefinitions, BatchReportScope.finish(redefinedNames));
 		long listenEndNanos = PERF_LOG ? System.nanoTime() : 0L;
 		if (!definitions.isEmpty() || injectedCount > 0) {
@@ -1871,7 +1883,7 @@ final class BatchHotswapExecutor {
 			}
 		}
 		String host = AnonHostResolver.hostOf(cName, bytes);
-		return (host != null && !host.equals(Names.internal(cName)) && hostClassesToAlign.contains(host))
+		return (host != null && !Names.internal(host).equals(Names.internal(cName)) && hostClassesToAlign.contains(host))
 		 ? host : null;
 	}
 
@@ -2579,6 +2591,17 @@ final class BatchHotswapExecutor {
 	static void pruneSkippedDefinitions(List<ClassDefinition> definitions,
 	                                    Map<String, AlignmentTransaction> transactions,
 	                                    RoundSkips skips) {
+		pruneSkippedDefinitions(definitions, transactions, skips, null);
+	}
+
+	/**
+	 * 同 {@link #pruneSkippedDefinitions(List, Map, RoundSkips)}，并同步从 {@code retryCandidates}
+	 * 移出被剪枝的类，避免已携带跳过裁决的类在重定义收尾时被误判为瞬态失败并回队到 {@code pendingChanges}。
+	 */
+	static void pruneSkippedDefinitions(List<ClassDefinition> definitions,
+	                                    Map<String, AlignmentTransaction> transactions,
+	                                    RoundSkips skips,
+	                                    Map<String, Path> retryCandidates) {
 		if (definitions.isEmpty() || skips == null) return;
 		int before = definitions.size();
 		definitions.removeIf(def -> {
@@ -2590,6 +2613,7 @@ final class BatchHotswapExecutor {
 				if (tx != null) tx.rollback(true);
 				InitFix.discardPending(cls);
 				CustomMigrationCoordinator.discardPending(cls);
+				pruneRetryCandidates(retryCandidates, name);
 			}
 			return skip;
 		});

@@ -220,17 +220,30 @@ class InitFixUnexpressibleInitTest {
 		assertFalse(txs.containsKey(childDot), "dropFamily must remove child AlignmentTransaction");
 		assertFalse(InitFix.requiresTwoPhase(child), "dropFamily must discard pending InitFix patch for dropped child");
 
-		// 2) pruneSkippedDefinitions must also discard pending InitFix patch and remove AlignmentTransaction
+		// 2) pruneSkippedDefinitions must also discard pending InitFix patch, remove AlignmentTransaction,
+		//    and prune retryCandidates so skipped classes are not requeued as transient redefine failures
 		InitFix.transform(child, v2, diff);
 		assertTrue(InitFix.requiresTwoPhase(child), "setup: InitFix should have a pending patch before prune");
 		defs.add(new ClassDefinition(child, v2));
 		txs.put(childDot, new RemoldAgent.AlignmentTransaction(childDot));
+		retryCandidates.put(childDot, Path.of("Child.class"));
 
-		BatchHotswapExecutor.pruneSkippedDefinitions(defs, txs, skips);
+		BatchHotswapExecutor.pruneSkippedDefinitions(defs, txs, skips, retryCandidates);
 
 		assertTrue(defs.isEmpty(), "pruneSkippedDefinitions must remove skipped definition");
 		assertFalse(txs.containsKey(childDot), "pruneSkippedDefinitions must remove skipped AlignmentTransaction");
 		assertFalse(InitFix.requiresTwoPhase(child), "pruneSkippedDefinitions must discard pending InitFix patch");
+		assertFalse(retryCandidates.containsKey(childDot),
+			"pruneSkippedDefinitions must prune retryCandidates for skipped definitions");
+	}
+
+	@Test
+	void processChangesBatchDiscardsBatchReportScopeOnException() {
+		assertFalse(BatchReportScope.isActive(), "setup: no active BatchReportScope before test");
+		assertThrows(NullPointerException.class,
+			() -> BatchHotswapExecutor.processChangesBatch(null, new Class<?>[0]));
+		assertFalse(BatchReportScope.isActive(),
+			"BatchReportScope must be discarded when processChangesBatch exits abnormally");
 	}
 
 	private static byte[] buildInitializedBean(String internalName, boolean withCount) {

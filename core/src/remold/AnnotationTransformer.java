@@ -1207,11 +1207,17 @@ public class AnnotationTransformer implements ClassFileTransformer {
 				return "java/lang/Object";
 			}
 
-			// 接口不参与"最近的共同父类"求解：两个接口即便有共同父接口，
-			// 返回 Object 也是保守且正确的（栈帧只要求一个安全的宽类型）。
-			// 若各自向上走 superName，接口的 superName 是 Object，结果相同但要多走一圈。
-			if (HierarchyTree.isInterface(type1, targetLoader)
-			    || HierarchyTree.isInterface(type2, targetLoader)) {
+			// 若一方为接口且另一方实现/继承该接口，对齐 ASM 默认 ClassWriter 语义返回该接口；
+			// 仅在二者无接口赋值关系时保守退回 Object（普通类对普通类热路径不触发 BFS）。
+			boolean itf1 = HierarchyTree.isInterface(type1, targetLoader);
+			boolean itf2 = HierarchyTree.isInterface(type2, targetLoader);
+			if (itf1 || itf2) {
+				if (itf1 && HierarchyTree.isAssignableFrom(type1, type2, targetLoader)) {
+					return type1;
+				}
+				if (itf2 && HierarchyTree.isAssignableFrom(type2, type1, targetLoader)) {
+					return type2;
+				}
 				return "java/lang/Object";
 			}
 
@@ -1236,9 +1242,9 @@ public class AnnotationTransformer implements ClassFileTransformer {
 
 				HierarchyTree.HierarchyNode node = HierarchyTree.getNode(current, targetLoader);
 				if (node == null) {
-					// 层级不可知（缓存与资源流都读不到）：只能保守地退回 Object。
-					// 这与旧实现的行为一致，也是 ASM 默认实现的兜底方向。
-					return "java/lang/Object";
+					// 上游更深祖先不可解析时停止向上收集，保留已收集到的部分祖先链（含当前不可解析的
+					// 直接父类名），继续沿 type2 匹配低层公共祖先，避免过早退回 Object 引发 VerifyError。
+					break;
 				}
 
 				current = node.superName;

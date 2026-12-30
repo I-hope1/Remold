@@ -23,7 +23,8 @@ import static remold.RemoldAgent.warn;
  *
  * <p><b>分组规则</b>：把传入的监控目录按"父目录"归并，父目录是 {@code build} / {@code main} /
  * {@code java} / {@code production} 这类构建输出层级时上提到祖父目录 —— 目的是让
- * {@code classes} 与 {@code resources} 落进同一个组，而不是两个互斥的组。已有配置逐条保留，
+ * {@code classes} 与 {@code resources} 落进同一个组，而不是两个互斥的组。标准 Gradle 输出按
+ * {@code build} 目录和 source set 分组。已有配置逐条保留，
  * 只在缺少整组时追加，避免覆盖用户手写的值。</p>
  *
  * <p><b>为什么独立成包</b>：这是加载器专有知识，不是热更引擎语义。集中到
@@ -43,6 +44,23 @@ public final class FabricClassPathGroups {
 			if (!token.isEmpty()) out.add(token);
 		}
 		return out;
+	}
+
+	/** 标准 Gradle 输出：同一 build 目录、同一 source set；不混合不同项目或 source set。 */
+	private static List<String> gradleOutputGroup(File dir) {
+		File parent = dir.getParentFile();
+		if (parent == null) return null;
+		File buildDir = null;
+		if ("resources".equals(parent.getName())) {
+			buildDir = parent.getParentFile();
+		} else {
+			File classes = parent.getParentFile();
+			if (classes != null && "classes".equals(classes.getName())) {
+				buildDir = classes.getParentFile();
+			}
+		}
+		if (buildDir == null || !"build".equals(buildDir.getName())) return null;
+		return List.of(buildDir.getAbsolutePath(), dir.getName());
 	}
 
 	/** 若当前运行时是 Fabric 开发环境，则按监控目录补齐 {@code fabric.classPathGroups}；否则什么都不做。 */
@@ -74,10 +92,15 @@ public final class FabricClassPathGroups {
 				}
 			}
 
-			Map<String, List<File>> groups = new LinkedHashMap<>();
+			Map<List<String>, List<File>> groups = new LinkedHashMap<>();
 			for (File dir : candidates) {
 				File parent = dir.getParentFile();
 				if (parent == null) continue;
+				List<String> gradleKey = gradleOutputGroup(dir);
+				if (gradleKey != null) {
+					groups.computeIfAbsent(gradleKey, k -> new ArrayList<>()).add(dir);
+					continue;
+				}
 				String parentKey = parent.getAbsolutePath();
 				if (parent.getName().equalsIgnoreCase("production")
 						|| parent.getName().equalsIgnoreCase("main")
@@ -88,7 +111,7 @@ public final class FabricClassPathGroups {
 						parentKey = grandParent.getAbsolutePath();
 					}
 				}
-				groups.computeIfAbsent(parentKey, k -> new ArrayList<>()).add(dir);
+				groups.computeIfAbsent(List.of(parentKey), k -> new ArrayList<>()).add(dir);
 			}
 
 			StringBuilder sb = new StringBuilder();

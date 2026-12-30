@@ -37,19 +37,37 @@ public class OffsetScannerTest {
 		return b.kind() + " " + b.sink() + " " + b.targetClass() + "." + b.targetField() + " " + b.conf();
 	}
 
-	/** ASM 生成：static final VarHandle H = ldc condy(fieldVarHandle, remold/offset/cases/Foo, "x", int) */
+	/** ASM 生成：标准 JDK 11+ condy(ConstantBootstraps.fieldVarHandle, name="x", declaringClass=Foo, fieldType=primitiveClass("I")) */
 	private static byte[] genCondy() {
 		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS);
 		cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, "remold/offset/cases/CondyVH", null, "java/lang/Object", null);
 		cw.visitField(Opcodes.ACC_STATIC | Opcodes.ACC_FINAL, "H", "Ljava/lang/invoke/VarHandle;", null, null).visitEnd();
+		cw.visitField(Opcodes.ACC_STATIC | Opcodes.ACC_FINAL, "H_REF", "Ljava/lang/invoke/VarHandle;", null, null).visitEnd();
+		cw.visitField(Opcodes.ACC_STATIC | Opcodes.ACC_FINAL, "H_STATIC", "Ljava/lang/invoke/VarHandle;", null, null).visitEnd();
 		MethodVisitor mv = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
 		mv.visitCode();
-		Handle bsm = new Handle(Opcodes.H_INVOKESTATIC, "java/lang/invoke/ConstantBootstraps", "fieldVarHandle",
-				"(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;", false);
-		ConstantDynamic cd = new ConstantDynamic("vh", "Ljava/lang/invoke/VarHandle;", bsm,
-				Type.getObjectType("remold/offset/cases/Foo"), "x", Type.INT_TYPE);
-		mv.visitLdcInsn(cd);
+		Handle primBsm = new Handle(Opcodes.H_INVOKESTATIC, "java/lang/invoke/ConstantBootstraps", "primitiveClass",
+				"(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Class;", false);
+		ConstantDynamic intClass = new ConstantDynamic("I", "Ljava/lang/Class;", primBsm);
+		Handle fieldBsm = new Handle(Opcodes.H_INVOKESTATIC, "java/lang/invoke/ConstantBootstraps", "fieldVarHandle",
+				"(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;", false);
+		ConstantDynamic cdPrim = new ConstantDynamic("x", "Ljava/lang/invoke/VarHandle;", fieldBsm,
+				Type.getObjectType("remold/offset/cases/Foo"), intClass);
+		mv.visitLdcInsn(cdPrim);
 		mv.visitFieldInsn(Opcodes.PUTSTATIC, "remold/offset/cases/CondyVH", "H", "Ljava/lang/invoke/VarHandle;");
+
+		ConstantDynamic cdRef = new ConstantDynamic("ref", "Ljava/lang/invoke/VarHandle;", fieldBsm,
+				Type.getObjectType("remold/offset/cases/Foo"), Type.getObjectType("java/lang/Object"));
+		mv.visitLdcInsn(cdRef);
+		mv.visitFieldInsn(Opcodes.PUTSTATIC, "remold/offset/cases/CondyVH", "H_REF", "Ljava/lang/invoke/VarHandle;");
+
+		Handle staticFieldBsm = new Handle(Opcodes.H_INVOKESTATIC, "java/lang/invoke/ConstantBootstraps", "staticFieldVarHandle",
+				"(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;", false);
+		ConstantDynamic cdStatic = new ConstantDynamic("cnt", "Ljava/lang/invoke/VarHandle;", staticFieldBsm,
+				Type.getObjectType("remold/offset/cases/Foo"), intClass);
+		mv.visitLdcInsn(cdStatic);
+		mv.visitFieldInsn(Opcodes.PUTSTATIC, "remold/offset/cases/CondyVH", "H_STATIC", "Ljava/lang/invoke/VarHandle;");
+
 		mv.visitInsn(Opcodes.RETURN);
 		mv.visitMaxs(0, 0);
 		mv.visitEnd();
@@ -85,7 +103,10 @@ public class OffsetScannerTest {
 		exp.put("Logged", Set.of("INSTANCE_OFFSET STATIC_FIELD remold/offset/cases/Foo.y EXACT"));
 		exp.put("Plain", Set.of());
 		exp.put("MHGetter", Set.of());
-		exp.put("CondyVH", Set.of("VARHANDLE STATIC_FIELD remold/offset/cases/Foo.x EXACT"));
+		exp.put("CondyVH", Set.of(
+				"VARHANDLE STATIC_FIELD remold/offset/cases/Foo.x EXACT",
+				"VARHANDLE STATIC_FIELD remold/offset/cases/Foo.ref EXACT",
+				"VARHANDLE STATIC_FIELD remold/offset/cases/Foo.cnt EXACT"));
 
 		// 故意把依赖 helper 的类排在 Util 之前，验证 producer 多轮收敛
 		List<String> names = new ArrayList<>();

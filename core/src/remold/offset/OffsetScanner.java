@@ -633,11 +633,16 @@ public final class OffsetScanner {
             if (c instanceof ConstantDynamic cd) {
                 Handle bsm = cd.getBootstrapMethod();
                 if (bsm.getOwner().equals("java/lang/invoke/ConstantBootstraps")
-                        && (bsm.getName().equals("fieldVarHandle") || bsm.getName().equals("staticFieldVarHandle"))
-                        && cd.getBootstrapMethodArgumentCount() >= 2
-                        && cd.getBootstrapMethodArgument(0) instanceof Type k
-                        && cd.getBootstrapMethodArgument(1) instanceof String fname) {
-                    return AV.prod(Kind.VARHANDLE, Sym.c(k.getInternalName()), Sym.c(fname), 1);
+                        && (bsm.getName().equals("fieldVarHandle") || bsm.getName().equals("staticFieldVarHandle"))) {
+                    Sym targetCls = Sym.UNK;
+                    if (cd.getBootstrapMethodArgumentCount() >= 1 && cd.getBootstrapMethodArgument(0) instanceof Type k) {
+                        targetCls = Sym.c(k.getSort() == Type.OBJECT ? k.getInternalName() : k.getDescriptor());
+                    }
+                    String fname = cd.getName();
+                    if (cd.getBootstrapMethodArgumentCount() >= 2 && cd.getBootstrapMethodArgument(1) instanceof String legacyName) {
+                        fname = legacyName;
+                    }
+                    return AV.prod(Kind.VARHANDLE, targetCls, Sym.c(fname), 1);
                 }
                 return AV.unknownOf(Type.getType(cd.getDescriptor()));
             }

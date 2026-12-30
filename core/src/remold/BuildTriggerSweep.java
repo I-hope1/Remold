@@ -1,8 +1,11 @@
 package remold;
 
 import java.io.IOException;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -11,7 +14,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.function.Predicate;
-import java.util.stream.Stream;
 
 /**
  * 构建完成后的"最近变更"扫描（纯函数，无状态）。
@@ -65,25 +67,43 @@ final class BuildTriggerSweep {
 				if (dir == null) continue;
 				Path root = dir.toAbsolutePath().normalize();
 				if (!Files.isDirectory(root)) continue;
-				try (Stream<Path> walk = Files.walk(root)) {
-					walk.filter(Files::isRegularFile).forEach(path -> {
-						try {
-							Path abs = path.toAbsolutePath().normalize();
-							if (ignored != null && ignored.test(abs)) return;
-							String name = abs.getFileName() == null
-							               ? "" : abs.getFileName().toString().toLowerCase(Locale.ROOT);
-							boolean isClass = name.endsWith(".class");
-							boolean isArchive = name.endsWith(".jar") || name.endsWith(".zip");
-							if (!isClass && !isArchive) return;
-							if (isArchive) {
-								// jar/zip 与 watcher 口径一致：只看 watch 根目录直属文件。
-								Path parent = abs.getParent();
-								if (parent == null || !parent.equals(root)) return;
+				try {
+					Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
+						@Override
+						public FileVisitResult visitFile(Path path, BasicFileAttributes attrs) {
+							try {
+								// Keep following regular-file symlinks, but not directory symlinks.
+								if (!Files.isRegularFile(path)) return FileVisitResult.CONTINUE;
+								Path abs = path.toAbsolutePath().normalize();
+								if (ignored != null && ignored.test(abs)) return FileVisitResult.CONTINUE;
+								String name = abs.getFileName() == null
+								               ? "" : abs.getFileName().toString().toLowerCase(Locale.ROOT);
+								boolean isClass = name.endsWith(".class");
+								boolean isArchive = name.endsWith(".jar") || name.endsWith(".zip");
+								if (!isClass && !isArchive) return FileVisitResult.CONTINUE;
+								if (isArchive) {
+									// jar/zip 与 watcher 口径一致：只看 watch 根目录直属文件。
+									Path parent = abs.getParent();
+									if (!root.equals(parent)) return FileVisitResult.CONTINUE;
+								}
+								if (!isRecent(abs, sinceMillis)) return FileVisitResult.CONTINUE;
+								if (isClass) classes.add(abs); else jars.add(abs);
+							} catch (IOException | SecurityException ignoredEx) {
+								// 单个文件不可读/时间戳不可取：跳过，不中断整轮扫描。
 							}
-							if (!isRecent(abs, sinceMillis)) return;
-							if (isClass) classes.add(abs); else jars.add(abs);
-						} catch (IOException | SecurityException ignoredEx) {
-							// 单个文件不可读/时间戳不可取：跳过，不中断整轮扫描。
+							return FileVisitResult.CONTINUE;
+						}
+
+						@Override
+						public FileVisitResult visitFileFailed(Path file, IOException exc) {
+							// A build clean may remove an entry after its directory was listed.
+							return FileVisitResult.CONTINUE;
+						}
+
+						@Override
+						public FileVisitResult postVisitDirectory(Path dir, IOException exc) {
+							// Keep scanning other subtrees even when iteration of this one failed.
+							return FileVisitResult.CONTINUE;
 						}
 					});
 				} catch (IOException | SecurityException ignoredDir) {

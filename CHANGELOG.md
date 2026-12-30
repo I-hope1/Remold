@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（构建完成扫描期间文件消失）**：构建 clean 与 marker 扫描重叠时，`Files.walk` 的惰性遍历可能因已枚举的文件消失抛出 `UncheckedIOException`，中断本次扫描。改用文件树 visitor 跳过消失的条目，继续收集同目录剩余文件、后续 watch 根和直接监听的 jar，保持 mtime、忽略谓词及根级归档规则。
+
 - **Fixed（MC Toast 绘制异常隔离）**：宿主绘制回调在 Toast 入队之后执行，反射绘制失败此前会从代理回调传播到宿主渲染线程。现在隐藏本次绘制失败的卡片、最多告警一次，后续热更批次仍可刷新并重新绘制。
 
 - **Fixed（MC Toast 值类型重放摘要）**：批次报告已提供值类型重放的成功、跳过、失败、拒绝计数，但 Toast 此前忽略这些字段，仅有重放活动时显示 `InitFix: 0 fields`。现优先显示重放结果，保留普通修补摘要与三行上限。

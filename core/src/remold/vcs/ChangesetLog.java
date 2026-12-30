@@ -201,7 +201,7 @@ public final class ChangesetLog {
 		String sha = effSha256(bytes);
 		if (effBlobs.containsKey(sha)) return sha;
 		long budget = Long.getLong("remold.vcs.eff_bytes", DEFAULT_EFF_BYTES);
-		if (budget <= 0) {
+		if (budget <= 0 || bytes.length > budget) {
 			effDroppedCount++;
 			return sha;
 		}
@@ -210,10 +210,6 @@ public final class ChangesetLog {
 			effBytesHeld -= eldest.getValue().length;
 			effBlobs.remove(eldest.getKey());
 			effDroppedCount++;
-		}
-		if (bytes.length > budget) {
-			effDroppedCount++;
-			return sha;
 		}
 		effBlobs.put(sha, bytes.clone());
 		effBytesHeld += bytes.length;

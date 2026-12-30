@@ -11,6 +11,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -339,5 +340,34 @@ class ChangesetRevertTest {
 		 "in-window forward-revert entry at Eff_0 must resolve as EFF0, not GENERATION");
 		assertArrayEquals(fooEff0, foo.bytes());
 		assertEquals(ChangesetLog.effSha256(fooEff0), foo.effHash());
+	}
+
+	/**
+	 * A single oversized Eff blob larger than remold.vcs.eff_bytes cannot be retained; rejecting it
+	 * must NOT first evict all previously retained blobs from effBlobs.
+	 */
+	@Test
+	void oversizedEffBlobDoesNotEvictExistingRetainedBlobs() {
+		System.setProperty("remold.vcs.eff_bytes", "64");
+		ChangesetLog log = ChangesetLog.INSTANCE;
+		byte[] smallEff0 = bytes("small-0");
+		byte[] smallV1 = bytes("small-1");
+		byte[] smallV2 = bytes("small-2");
+		byte[] hugeV1 = bytes("H".repeat(128));
+
+		commit(log, "r1", "p/Small", smallEff0, smallV1);
+		commit(log, "r2", "p/Small", smallV2);
+		long heldBefore = log.effBytesHeld();
+		assertEquals(smallEff0.length + smallV1.length + smallV2.length, heldBefore);
+		assertEquals(0, log.effDroppedCount());
+
+		commit(log, "r3", "p/Huge", null, hugeV1);
+
+		assertEquals(1, log.effDroppedCount(), "only the oversized blob itself should be dropped");
+		assertEquals(heldBefore, log.effBytesHeld(), "existing retained blobs must not be evicted");
+		assertArrayEquals(smallEff0, log.effBlob(ChangesetLog.effSha256(smallEff0)));
+		assertArrayEquals(smallV1, log.effBlob(ChangesetLog.effSha256(smallV1)));
+		assertArrayEquals(smallV2, log.effBlob(ChangesetLog.effSha256(smallV2)));
+		assertNull(log.effBlob(ChangesetLog.effSha256(hugeV1)));
 	}
 }

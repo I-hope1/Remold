@@ -187,18 +187,26 @@ public final class BatchWatcherMigrationProbe {
 			writeClassFile(watchDir, sibName, v2.get(sibName));
 
 			// Strict bounded window [T0, T0 + 10s] for real FileWatcherService + DebounceWindow.
+			// Wait for both redefined behavior AND post-Stage-C MigrationReport publication, since
+			// CustomMigrationCoordinator records LAST_REPORTS right after Stage C redefine returns.
 			long deadline = System.nanoTime() + 10_000_000_000L;
 			boolean converged = false;
+			MigrationReport rep = null;
 			while (System.nanoTime() < deadline) {
 				String sAcc = (String) accSummary.invoke(acc);
 				String sSib = (String) sibView.invoke(sib);
-				if ("V2:alice-batch:650:250:GOLD:r3".equals(sAcc) && "S2:17:batch-ok".equals(sSib)) {
+				rep = CustomMigrationCoordinator.lastReport(accCls);
+				if ("V2:alice-batch:650:250:GOLD:r3".equals(sAcc)
+					&& "S2:17:batch-ok".equals(sSib)
+					&& rep != null) {
 					converged = true;
 					break;
 				}
 				Thread.sleep(50);
 			}
-			MigrationReport rep = CustomMigrationCoordinator.lastReport(accCls);
+			if (rep == null) {
+				rep = CustomMigrationCoordinator.lastReport(accCls);
+			}
 			check("[B1] real FileWatcherService applied BOTH classes in [T0, T0+10s] (report=" + rep
 				+ ", acc=" + accSummary.invoke(acc) + ", sib=" + sibView.invoke(sib) + ")", converged);
 			check("[B1] CustomMigration report is APPLIED with migratedCount==1, stageA && stageC",

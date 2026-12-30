@@ -43,6 +43,22 @@ class BootstrapWatchAndLambdaScannerAuditTest {
 	}
 
 	@Test
+	void parseBlacklistTrimsWhitespaceAndDropsEmptyEntries() {
+		assertArrayEquals(new String[]{"com.foo.", "com.bar.", "org.baz."},
+			RemoldAgentBootstrap.parseBlacklist(" com.foo. , , com.bar.; org.baz. "));
+		assertEquals(0, RemoldAgentBootstrap.parseBlacklist(null).length);
+		assertEquals(0, RemoldAgentBootstrap.parseBlacklist(" , ; ").length);
+	}
+
+	@Test
+	void parseServiceDescriptorLineStripsInlineComments() {
+		assertEquals("com.example.MyPlugin",
+			RemoldAgentBootstrap.parseServiceDescriptorLine("  com.example.MyPlugin # trailing comment "));
+		assertEquals("", RemoldAgentBootstrap.parseServiceDescriptorLine("  # full-line comment"));
+		assertEquals("", RemoldAgentBootstrap.parseServiceDescriptorLine(null));
+	}
+
+	@Test
 	void isProjectLocationInvalidatesCacheWhenWatchPathsChange(@TempDir Path tempDir) throws Exception {
 		Path jarFile = Files.write(tempDir.resolve("watched-mod.jar"), new byte[0]);
 		ProtectionDomain jarPd = new ProtectionDomain(

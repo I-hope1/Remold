@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（Gradle 配置快照别名）**：`RemoldResolvedConfig` 的监听目录、JVM 参数和程序参数此前只包装不可修改视图，调用方修改原列表仍会改变已解析配置。现在构造时复制列表并保留既有不可修改视图，避免缓存快照被后续修改污染。
+
 - **Fixed（构建完成扫描期间文件消失）**：构建 clean 与 marker 扫描重叠时，`Files.walk` 的惰性遍历可能因已枚举的文件消失抛出 `UncheckedIOException`，中断本次扫描。改用文件树 visitor 跳过消失的条目，继续收集同目录剩余文件、后续 watch 根和直接监听的 jar，保持 mtime、忽略谓词及根级归档规则。
 
 - **Fixed（MC Toast 绘制异常隔离）**：宿主绘制回调在 Toast 入队之后执行，反射绘制失败此前会从代理回调传播到宿主渲染线程。现在隐藏本次绘制失败的卡片、最多告警一次，后续热更批次仍可刷新并重新绘制。

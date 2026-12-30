@@ -126,6 +126,78 @@ class TransformerEvictLayoutCacheAuditTest {
 	}
 
 	@Test
+	void myClassWriterFindsLcaWithMissingUpperAncestorAndInterfaceAssignability() {
+		String missingRoot = "remold/probe/AuditMissingRoot";
+		String commonMid = "remold/probe/AuditCommonMid";
+		String childA = "remold/probe/AuditChildA";
+		String childB = "remold/probe/AuditChildB";
+		String directA = "remold/probe/AuditDirectA";
+		String directB = "remold/probe/AuditDirectB";
+		String ifaceBase = "remold/probe/AuditIfaceBase";
+		String ifaceSub = "remold/probe/AuditIfaceSub";
+		String ifaceOther = "remold/probe/AuditIfaceOther";
+		String implClass = "remold/probe/AuditIfaceImpl";
+
+		ClassNode mid = new ClassNode();
+		mid.name = commonMid;
+		mid.superName = missingRoot;
+		ClassNode a = new ClassNode();
+		a.name = childA;
+		a.superName = commonMid;
+		ClassNode b = new ClassNode();
+		b.name = childB;
+		b.superName = commonMid;
+		ClassNode da = new ClassNode();
+		da.name = directA;
+		da.superName = missingRoot;
+		ClassNode db = new ClassNode();
+		db.name = directB;
+		db.superName = missingRoot;
+
+		ClassNode iBase = new ClassNode();
+		iBase.access = Opcodes.ACC_PUBLIC | Opcodes.ACC_INTERFACE | Opcodes.ACC_ABSTRACT;
+		iBase.name = ifaceBase;
+		iBase.superName = "java/lang/Object";
+		ClassNode iSub = new ClassNode();
+		iSub.access = Opcodes.ACC_PUBLIC | Opcodes.ACC_INTERFACE | Opcodes.ACC_ABSTRACT;
+		iSub.name = ifaceSub;
+		iSub.superName = "java/lang/Object";
+		iSub.interfaces = List.of(ifaceBase);
+		ClassNode iOther = new ClassNode();
+		iOther.access = Opcodes.ACC_PUBLIC | Opcodes.ACC_INTERFACE | Opcodes.ACC_ABSTRACT;
+		iOther.name = ifaceOther;
+		iOther.superName = "java/lang/Object";
+		ClassNode impl = new ClassNode();
+		impl.name = implClass;
+		impl.superName = "java/lang/Object";
+		impl.interfaces = List.of(ifaceSub);
+
+		AnnotationTransformer.HierarchyTree.register(mid);
+		AnnotationTransformer.HierarchyTree.register(a);
+		AnnotationTransformer.HierarchyTree.register(b);
+		AnnotationTransformer.HierarchyTree.register(da);
+		AnnotationTransformer.HierarchyTree.register(db);
+		AnnotationTransformer.HierarchyTree.register(iBase);
+		AnnotationTransformer.HierarchyTree.register(iSub);
+		AnnotationTransformer.HierarchyTree.register(iOther);
+		AnnotationTransformer.HierarchyTree.register(impl);
+
+		ExposedClassWriter cw = new ExposedClassWriter(getClass().getClassLoader());
+		// 上游缺失祖先不应阻断已解析的公共父类匹配
+		assertEquals(commonMid, cw.commonSuper(childA, childB));
+		assertEquals(commonMid, cw.commonSuper(childA, commonMid));
+		assertEquals(commonMid, cw.commonSuper(commonMid, childB));
+		// 两个子类直接继承同一个不可解析父类时，仍可精确识别该共同直接父类
+		assertEquals(missingRoot, cw.commonSuper(directA, directB));
+		assertEquals(missingRoot, cw.commonSuper(directA, missingRoot));
+		// 接口与实现类/子接口存在赋值关系时返回该接口，无关接口退回 Object
+		assertEquals(ifaceBase, cw.commonSuper(ifaceBase, implClass));
+		assertEquals(ifaceBase, cw.commonSuper(implClass, ifaceBase));
+		assertEquals(ifaceBase, cw.commonSuper(ifaceBase, ifaceSub));
+		assertEquals("java/lang/Object", cw.commonSuper(ifaceBase, ifaceOther));
+	}
+
+	@Test
 	void reflectionCacheManagerComparesEnumAnnotationValuesByContentNotIdentity() {
 		byte[] v1 = buildClassWithEnumAnnotation("remold/probe/EnumAnnFixture", "FAST", 1);
 		byte[] v2BodyOnly = buildClassWithEnumAnnotation("remold/probe/EnumAnnFixture", "FAST", 2);

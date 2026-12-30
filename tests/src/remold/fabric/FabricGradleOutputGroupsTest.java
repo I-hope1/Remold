@@ -6,6 +6,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
 import java.util.regex.Pattern;
 
@@ -59,7 +60,12 @@ class FabricGradleOutputGroupsTest {
     }
 
     private static String group(Path... paths) {
-        return String.join(SEP, List.of(paths).stream().map(Path::toString).toList());
+        StringBuilder text = new StringBuilder();
+        for (Path path : paths) {
+            if (text.length() > 0) text.append(SEP);
+            text.append(path);
+        }
+        return text.toString();
     }
 
     private static List<String> apply(String existing, Path... paths) {
@@ -71,7 +77,7 @@ class FabricGradleOutputGroupsTest {
             assertEquals(existing, System.getProperty(GROUPS));
             FabricClassPathGroups.apply(group(paths));
             String result = System.getProperty(GROUPS);
-            return result == null ? null : List.of(result.split(Pattern.quote(SEP + SEP)));
+            return result == null ? null : Arrays.asList(result.split(Pattern.quote(SEP + SEP)));
         } finally {
             restore(GROUPS, oldGroups);
             restore(DEVELOPMENT, oldDev);

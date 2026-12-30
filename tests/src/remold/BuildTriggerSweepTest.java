@@ -3,17 +3,26 @@ package remold;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystem;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.util.Collections;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -118,6 +127,56 @@ class BuildTriggerSweepTest {
 			Set.of(missing), Collections.emptySet(), NOW, p -> false);
 
 		assertTrue(result.isEmpty());
+	}
+
+	@Test
+	void disappearingDirectoryEntryDoesNotAbortTheSweep(@TempDir Path root) throws Exception {
+		// ZIP FS snapshots directory entries, so deletion after the first visit reliably
+		// exercises an actual lazy traversal failure without sleeps or OS permissions.
+		try (FileSystem fs = FileSystems.newFileSystem(
+			URI.create("jar:" + root.resolve("classes.zip").toUri()), Map.of("create", "true"))) {
+			Path watched = fs.getPath("/");
+			Set<Path> candidates = Set.of(watched.resolve("A.class"), watched.resolve("B.class"),
+				watched.resolve("C.class"));
+			for (Path candidate : candidates) write(candidate, "class", NOW);
+			Path otherRoot = root.resolve("other");
+			Path otherClass = otherRoot.resolve("Other.class");
+			Path directJar = root.resolve("direct.jar");
+			write(otherClass, "other", NOW);
+			write(directJar, "jar", NOW);
+			Set<Path> dirs = new LinkedHashSet<>();
+			dirs.add(watched);
+			dirs.add(otherRoot);
+			Set<Path> baseline = new LinkedHashSet<>(candidates);
+			baseline.add(otherClass);
+			List<Path> entryOrder = BuildTriggerSweep.collect(
+				dirs, Set.of(directJar), NOW, p -> false).classes;
+			assertEquals(baseline, Set.copyOf(entryOrder));
+			assertEquals(fs, entryOrder.get(0).getFileSystem());
+			assertEquals(fs, entryOrder.get(1).getFileSystem());
+			assertEquals(fs, entryOrder.get(2).getFileSystem());
+
+			AtomicReference<Path> removed = new AtomicReference<>();
+			BuildTriggerSweep.Result after = BuildTriggerSweep.collect(dirs, Set.of(directJar), NOW, p -> {
+				if (p.getFileSystem() == fs && removed.get() == null) {
+					assertEquals(entryOrder.get(0), p);
+					// Remove the next entry, leaving one later sibling to be collected.
+					Path sibling = entryOrder.get(1);
+					try {
+						Files.delete(sibling);
+					} catch (IOException e) {
+						throw new UncheckedIOException(e);
+					}
+					removed.set(sibling);
+				}
+				return false;
+			});
+			assertNotNull(removed.get());
+			assertFalse(Files.exists(removed.get()));
+			baseline.remove(removed.get());
+			assertEquals(baseline, Set.copyOf(after.classes));
+			assertEquals(Set.of(directJar), Set.copyOf(after.jars));
+		}
 	}
 
 	@Test

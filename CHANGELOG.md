@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（IDEA 空 JVM 参数项同步）**：Loom 的 Application/Gradle 运行配置以仅含 `name` 的自闭合 `<option>` 表示空 VM 参数时，原同步逻辑会跳过该项。现在按空参数合并并写入配置，保留既有显式空值、Gradle 任务列表与重复同步幂等性。
+
 - **Fixed（Gradle 配置快照别名）**：`RemoldResolvedConfig` 的监听目录、JVM 参数和程序参数此前只包装不可修改视图，调用方修改原列表仍会改变已解析配置。现在构造时复制列表并保留既有不可修改视图，避免缓存快照被后续修改污染。
 
 - **Fixed（构建完成扫描期间文件消失）**：构建 clean 与 marker 扫描重叠时，`Files.walk` 的惰性遍历可能因已枚举的文件消失抛出 `UncheckedIOException`，中断本次扫描。改用文件树 visitor 跳过消失的条目，继续收集同目录剩余文件、后续 watch 根和直接监听的 jar，保持 mtime、忽略谓词及根级归档规则。

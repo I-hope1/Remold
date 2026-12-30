@@ -82,6 +82,9 @@ final class BytecodeCodeCheck {
 			for (int a = 0; a < attributes; a++) {
 				int nameIndex = r.u2();
 				long length = r.u4();
+				if (length > Integer.MAX_VALUE - 8) {
+					throw new IllegalStateException("attribute length " + length + " is implausible");
+				}
 				int attributeStart = r.pos;
 				if (isCodeName(b, utf8Offset, utf8Length, nameIndex)) {
 					String problem = checkCode(b, attributeStart, (int) length, utf8Offset, utf8Length, poolTag);
@@ -144,6 +147,9 @@ final class BytecodeCodeCheck {
 		}
 		if (pc != codeLength) return "instruction stream overruns code_length at offset " + pc;
 
+		String boundaryProblem = checkTargetBoundaries(b, codeStart, codeLength, instructionStarts);
+		if (boundaryProblem != null) return boundaryProblem;
+
 		Reader t = new Reader(b);
 		t.pos = nestedStart;
 		int handlers = t.u2();
@@ -156,14 +162,26 @@ final class BytecodeCodeCheck {
 				return "exception table range [" + handlerStart + ", " + handlerEnd + ") is outside code_length "
 				     + codeLength;
 			}
+			if (!instructionStarts[handlerStart]) {
+				return "exception table start_pc " + handlerStart + " is not an instruction boundary";
+			}
+			if (handlerEnd < codeLength && !instructionStarts[handlerEnd]) {
+				return "exception table end_pc " + handlerEnd + " is not an instruction boundary";
+			}
 			if (handlerPc >= codeLength) {
 				return "exception handler pc " + handlerPc + " is outside code_length " + codeLength;
+			}
+			if (!instructionStarts[handlerPc]) {
+				return "exception handler pc " + handlerPc + " is not an instruction boundary";
 			}
 		}
 		int codeAttributes = t.u2();
 		for (int i = 0; i < codeAttributes; i++) {
 			int nestedName = t.u2();
 			long nestedLength = t.u4();
+			if (nestedLength > Integer.MAX_VALUE - 8) {
+				throw new IllegalStateException("attribute length " + nestedLength + " is implausible");
+			}
 			int nestedAttributeStart = t.pos;
 			if (isNamed(b, utf8Offset, utf8Length, nestedName, STACK_MAP_NAME)) {
 				String problem = checkStackMapTable(b, nestedAttributeStart, (int) nestedLength, codeStart, codeLength,
@@ -334,8 +352,10 @@ final class BytecodeCodeCheck {
 				} else if (loadStore) {
 					if (pc + 4 > codeLength) return "truncated wide at offset " + pc;
 					int index = readU2(b, codeStart + pc + 2);
-					if (index >= maxLocals) {
-						return "wide local index " + index + " >= max_locals " + maxLocals + " at offset " + pc;
+					int slots = isTwoSlotLocal(modified) ? 2 : 1;
+					if (index + slots > maxLocals) {
+						return "wide local index " + index + (slots == 2 ? " (2-slot)" : "")
+						     + " >= max_locals " + maxLocals + " at offset " + pc;
 					}
 				} else {
 					return "wide at offset " + pc + " modifies illegal opcode 0x" + Integer.toHexString(modified);
@@ -349,8 +369,10 @@ final class BytecodeCodeCheck {
 		}
 		if (opcode >= 0x15 && opcode <= 0x19 || opcode >= 0x36 && opcode <= 0x3A || opcode == 0xA9) {
 			int index = b[codeStart + pc + 1] & 0xFF;
-			if (index >= maxLocals) {
-				return "local index " + index + " >= max_locals " + maxLocals + " at offset " + pc;
+			int slots = isTwoSlotLocal(opcode) ? 2 : 1;
+			if (index + slots > maxLocals) {
+				return "local index " + index + (slots == 2 ? " (2-slot)" : "")
+				     + " >= max_locals " + maxLocals + " at offset " + pc;
 			}
 		}
 		if (opcode == 0x84) {
@@ -398,6 +420,55 @@ final class BytecodeCodeCheck {
 		}
 		if (target < 0 || target >= codeLength) {
 			return "branch target " + target + " is outside code_length " + codeLength + " at offset " + pc;
+		}
+		return null;
+	}
+
+	/** {@code lload}, {@code dload}, {@code lstore}, {@code dstore} occupy two consecutive local slots. */
+	private static boolean isTwoSlotLocal(int opcode) {
+		return opcode == 0x16 || opcode == 0x18 || opcode == 0x37 || opcode == 0x39;
+	}
+
+	/**
+	 * Pass 2 over a decoded instruction stream: every branch and switch target must land on an instruction boundary
+	 * (JVMS 4.9.1), not inside the operand bytes of a multi-byte instruction.
+	 */
+	private static String checkTargetBoundaries(byte[] b, int codeStart, int codeLength, boolean[] instructionStarts) {
+		int pc = 0;
+		while (pc < codeLength) {
+			int opcode = b[codeStart + pc] & 0xFF;
+			if (opcode == 0xAA || opcode == 0xAB) {
+				int pad = (4 - ((pc + 1) % 4)) % 4;
+				int base = pc + 1 + pad;
+				int defaultTarget = pc + readInt(b, codeStart + base);
+				if (!instructionStarts[defaultTarget]) {
+					return "switch default target " + defaultTarget + " is not an instruction boundary at offset " + pc;
+				}
+				boolean table = (opcode == 0xAA);
+				int count = table
+					? readInt(b, codeStart + base + 8) - readInt(b, codeStart + base + 4) + 1
+					: readInt(b, codeStart + base + 4);
+				int step = table ? 4 : 8;
+				int first = base + 12;
+				for (int i = 0; i < count; i++) {
+					int target = pc + readInt(b, codeStart + first + i * step);
+					if (!instructionStarts[target]) {
+						return "switch target " + target + " is not an instruction boundary at offset " + pc;
+					}
+				}
+			} else if (opcode >= 0x99 && opcode <= 0xA8 || opcode == 0xC6 || opcode == 0xC7) {
+				int at = codeStart + pc + 1;
+				int target = pc + (short) ((b[at] & 0xFF) << 8 | (b[at + 1] & 0xFF));
+				if (!instructionStarts[target]) {
+					return "branch target " + target + " is not an instruction boundary at offset " + pc;
+				}
+			} else if (opcode == 0xC8 || opcode == 0xC9) {
+				int target = pc + readInt(b, codeStart + pc + 1);
+				if (!instructionStarts[target]) {
+					return "branch target " + target + " is not an instruction boundary at offset " + pc;
+				}
+			}
+			pc = nextPc(b, codeStart, codeLength, pc);
 		}
 		return null;
 	}

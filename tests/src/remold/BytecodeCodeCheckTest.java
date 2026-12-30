@@ -157,6 +157,152 @@ public class BytecodeCodeCheckTest {
 		assertTrue(problem.contains("truncated wide"), "refusal must report truncated wide: " + problem);
 	}
 
+	/** Regression: 2-slot local instructions (lload/dload/lstore/dstore) require index + 1 < max_locals. */
+	@Test
+	void twoSlotLocalIndexAtMaxLocalsMinusOneIsRejected() {
+		assertNotNull(
+			BytecodeCodeCheck.problem(twoSlotLocalClass(Opcodes.LLOAD, 4, 5)),
+			"lload 4 with max_locals=5 overflows slot 5 and must be refused");
+		assertNull(
+			BytecodeCodeCheck.problem(twoSlotLocalClass(Opcodes.LLOAD, 4, 6)),
+			"lload 4 with max_locals=6 fits slots 4..5 and must pass");
+
+		String wideProblem = BytecodeCodeCheck.problem(twoSlotLocalClass(Opcodes.DSTORE, 300, 301));
+		assertNotNull(wideProblem, "wide dstore 300 with max_locals=301 overflows slot 301 and must be refused");
+		assertTrue(wideProblem.contains("2-slot"), "refusal must indicate 2-slot local overflow: " + wideProblem);
+		assertNull(
+			BytecodeCodeCheck.problem(twoSlotLocalClass(Opcodes.DSTORE, 300, 302)),
+			"wide dstore 300 with max_locals=302 fits slots 300..301 and must pass");
+	}
+
+	/** Regression: branch target landing inside a multi-byte instruction's operand must be rejected. */
+	@Test
+	void midInstructionBranchTargetIsRejected() {
+		ClassWriter cw = new ClassWriter(0);
+		cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER, "probe/MidBranch", null, "java/lang/Object", null);
+		MethodVisitor body = cw.visitMethod(Opcodes.ACC_PUBLIC, "f", "()I", null, null);
+		body.visitCode();
+		Label target = new Label();
+		body.visitJumpInsn(Opcodes.GOTO, target); // pc=0..2
+		body.visitLabel(target);                  // pc=3
+		body.visitIntInsn(Opcodes.SIPUSH, 42);    // pc=3..5
+		body.visitInsn(Opcodes.IRETURN);          // pc=6
+		body.visitMaxs(1, 1);
+		body.visitEnd();
+		cw.visitEnd();
+
+		byte[] bytes = cw.toByteArray();
+		assertNull(BytecodeCodeCheck.problem(bytes), "precondition: valid branch passes");
+		int codeStart = firstCodeStart(bytes);
+		assertTrue((bytes[codeStart] & 0xFF) == 0xA7, "precondition: goto at pc=0");
+		bytes[codeStart + 2] = 0x04; // jump to pc=4 (operand byte of sipush)
+
+		String problem = BytecodeCodeCheck.problem(bytes);
+		assertNotNull(problem, "branch into operand byte must be refused");
+		assertTrue(problem.contains("branch target") && problem.contains("not an instruction boundary"),
+			"refusal must report mid-instruction branch target: " + problem);
+	}
+
+	/** Regression: switch target landing inside a multi-byte instruction's operand must be rejected. */
+	@Test
+	void midInstructionSwitchTargetIsRejected() {
+		ClassWriter cw = new ClassWriter(0);
+		cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER, "probe/MidSwitch", null, "java/lang/Object", null);
+		MethodVisitor body = cw.visitMethod(Opcodes.ACC_PUBLIC, "pick", "(I)I", null, null);
+		body.visitCode();
+		body.visitVarInsn(Opcodes.ILOAD, 1); // pc=0
+		Label def = new Label();
+		Label five = new Label();
+		body.visitLookupSwitchInsn(def, new int[]{5}, new Label[]{five}); // pc=1..19
+		body.visitLabel(five);               // pc=20
+		body.visitIntInsn(Opcodes.SIPUSH, 5); // pc=20..22
+		body.visitInsn(Opcodes.IRETURN);     // pc=23
+		body.visitLabel(def);                // pc=24
+		body.visitInsn(Opcodes.ICONST_0);    // pc=25
+		body.visitInsn(Opcodes.IRETURN);     // pc=26
+		body.visitMaxs(1, 2);
+		body.visitEnd();
+		cw.visitEnd();
+
+		byte[] bytes = cw.toByteArray();
+		assertNull(BytecodeCodeCheck.problem(bytes), "precondition: valid lookupswitch passes");
+		int codeStart = firstCodeStart(bytes);
+		assertTrue((bytes[codeStart + 1] & 0xFF) == 0xAB, "precondition: lookupswitch at pc=1");
+		// Shift the case offset by +1 so it lands on pc=21 (operand byte of sipush)
+		bytes[codeStart + 19] = (byte) ((bytes[codeStart + 19] & 0xFF) + 1);
+
+		String problem = BytecodeCodeCheck.problem(bytes);
+		assertNotNull(problem, "switch target into operand byte must be refused");
+		assertTrue(problem.contains("switch target") && problem.contains("not an instruction boundary"),
+			"refusal must report mid-instruction switch target: " + problem);
+	}
+
+	/** Regression: exception table start_pc / handler_pc landing mid-instruction must be rejected. */
+	@Test
+	void midInstructionExceptionTableOffsetsAreRejected() {
+		ClassWriter cw = new ClassWriter(0);
+		cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER, "probe/MidHandler", null, "java/lang/Object", null);
+		MethodVisitor body = cw.visitMethod(Opcodes.ACC_PUBLIC, "f", "()I", null, null);
+		body.visitCode();
+		Label tryStart = new Label();
+		Label tryEnd = new Label();
+		Label handler = new Label();
+		body.visitTryCatchBlock(tryStart, tryEnd, handler, "java/lang/Throwable");
+		body.visitLabel(tryStart);
+		body.visitIntInsn(Opcodes.SIPUSH, 1); // pc=0..2
+		body.visitLabel(tryEnd);
+		body.visitInsn(Opcodes.IRETURN);      // pc=3
+		body.visitLabel(handler);
+		body.visitInsn(Opcodes.POP);          // pc=4
+		body.visitIntInsn(Opcodes.SIPUSH, 2); // pc=5..7
+		body.visitInsn(Opcodes.IRETURN);      // pc=8
+		body.visitMaxs(1, 1);
+		body.visitEnd();
+		cw.visitEnd();
+
+		byte[] bytes = cw.toByteArray();
+		assertNull(BytecodeCodeCheck.problem(bytes), "precondition: valid exception table passes");
+		int codeStart = firstCodeStart(bytes);
+		int codeLength = ((bytes[codeStart - 4] & 0xFF) << 24) | ((bytes[codeStart - 3] & 0xFF) << 16)
+		               | ((bytes[codeStart - 2] & 0xFF) << 8) | (bytes[codeStart - 1] & 0xFF);
+		int et = codeStart + codeLength; // u2 count, u2 start_pc, u2 end_pc, u2 handler_pc
+
+		byte[] badHandler = bytes.clone();
+		badHandler[et + 7] = 6; // pc=6 is operand byte of sipush 2
+		String handlerProblem = BytecodeCodeCheck.problem(badHandler);
+		assertNotNull(handlerProblem, "exception handler_pc into operand byte must be refused");
+		assertTrue(handlerProblem.contains("exception handler pc") && handlerProblem.contains("not an instruction boundary"),
+			"refusal must report mid-instruction handler_pc: " + handlerProblem);
+
+		byte[] badStart = bytes.clone();
+		badStart[et + 3] = 1; // pc=1 is operand byte of sipush 1
+		String startProblem = BytecodeCodeCheck.problem(badStart);
+		assertNotNull(startProblem, "exception start_pc into operand byte must be refused");
+		assertTrue(startProblem.contains("exception table start_pc") && startProblem.contains("not an instruction boundary"),
+			"refusal must report mid-instruction start_pc: " + startProblem);
+	}
+
+	private static byte[] twoSlotLocalClass(int opcode, int localIndex, int maxLocals) {
+		ClassWriter cw = new ClassWriter(0);
+		cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER, "probe/TwoSlotLocal", null, "java/lang/Object", null);
+		boolean isLoad = (opcode == Opcodes.LLOAD || opcode == Opcodes.DLOAD);
+		String desc = isLoad ? (opcode == Opcodes.LLOAD ? "()J" : "()D") : "()V";
+		MethodVisitor body = cw.visitMethod(Opcodes.ACC_PUBLIC, "f", desc, null, null);
+		body.visitCode();
+		if (isLoad) {
+			body.visitVarInsn(opcode, localIndex);
+			body.visitInsn(opcode == Opcodes.LLOAD ? Opcodes.LRETURN : Opcodes.DRETURN);
+		} else {
+			body.visitInsn(opcode == Opcodes.LSTORE ? Opcodes.LCONST_0 : Opcodes.DCONST_0);
+			body.visitVarInsn(opcode, localIndex);
+			body.visitInsn(Opcodes.RETURN);
+		}
+		body.visitMaxs(2, maxLocals);
+		body.visitEnd();
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+
 	/** Mutating one instruction byte into a reserved opcode must flip the verdict for an otherwise-valid class. */
 	@Test
 	void reservedOpcodeInjectedIntoValidClassIsRejected() {

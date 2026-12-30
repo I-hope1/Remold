@@ -136,6 +136,7 @@ final class TwoPhaseCoordinator {
 					"restart required"));
 				// 从未执行过 redefine：只丢暂存补丁，不记"redefine failed"台账（discardPending 的语义）。
 				Class<?> c = loadedClassesMap.get(name);
+				if (c == null) c = findDefinitionClass(definitions, name);
 				if (c != null) {
 					InitFix.discardPending(c);
 					CustomMigrationCoordinator.discardPending(c);

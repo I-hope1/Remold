@@ -1,6 +1,7 @@
 package io.github.ihope1.remold.gradle;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -72,10 +73,10 @@ public final class RemoldResolvedConfig {
         this.executable = executable;
         this.executableHome = executableHome;
         this.agentFile = agentFile;
-        this.allWatchDirs = allWatchDirs != null ? Collections.unmodifiableList(allWatchDirs) : Collections.emptyList();
+        this.allWatchDirs = allWatchDirs != null ? Collections.unmodifiableList(new ArrayList<>(allWatchDirs)) : Collections.emptyList();
         this.watchPath = watchPath != null ? watchPath : "";
-        this.jvmArgs = jvmArgs != null ? Collections.unmodifiableList(jvmArgs) : Collections.emptyList();
-        this.appArgs = appArgs != null ? Collections.unmodifiableList(appArgs) : Collections.emptyList();
+        this.jvmArgs = jvmArgs != null ? Collections.unmodifiableList(new ArrayList<>(jvmArgs)) : Collections.emptyList();
+        this.appArgs = appArgs != null ? Collections.unmodifiableList(new ArrayList<>(appArgs)) : Collections.emptyList();
         this.runtimeClasspath = runtimeClasspath;
         this.targetJar = targetJar;
         this.buildMode = buildMode != null ? buildMode : "gradle";

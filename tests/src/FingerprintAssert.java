@@ -17,7 +17,8 @@ import java.nio.file.*;
  * 文件明明改了却永远不再尝试。修复后指纹只在该类**确实成功**后落账。</p>
  *
  * <p><b>为什么这样测</b>：直接驱动 {@code processChanges} 需要 Instrumentation 实例
- * （见 ConcurrencyAssert 的 KNOWN 说明）。但本缺陷的**核心机制**是纯粹的记账逻辑，
+ * （{@code RemoldAgent.inst} 只能由 agent 入口注入，见 {@link ConcurrencyAssert} 头部的
+ * 运行前提）。但本缺陷的**核心机制**是纯粹的记账逻辑，
  * 可以脱离 agent 验证：即"落账表里没有某个键时，比对必须判为 changed"。
  * 这里用真实的 {@link LongLongMap} + {@link CRC64} 复现该判定，
  * 并断言"未落账 ⇒ 判定为 changed"这一必要条件。</p>

@@ -20,10 +20,14 @@ import java.util.concurrent.atomic.AtomicInteger;
  * （{@link RemoldAgent#peakConcurrentHotswaps()}）。把 {@code HOTSWAP_LOCK} 摘掉后，
  * 峰值应为 2、本断言变红；加锁后恒为 1、变绿。</p>
  *
- * <p><b>当前状态</b>：探针与锁已落地，但本入口尚未接入一个能在进程内 attach agent 的
- * 真实夹具 —— 它需要 {@code Instrumentation} 实例，而 {@code RemoldAgent.inst} 只能由
- * agent 入口注入。因此这里先断言**可确定性验证的三件事**，并显式标注尚未覆盖的部分，
- * 避免"测试写了但没测到东西"这种更坏的情况。</p>
+ * <p><b>运行前提</b>：第 4 段走真实 agent 路径，它需要 {@code Instrumentation} 实例，而
+ * {@code RemoldAgent.inst} 只能由 agent 入口注入 —— 因此本入口必须在 {@code -javaagent} 下
+ * 运行（{@code :tests:concurrencyAssert} 的 JavaExec 已注入 agent，并挂在 {@code e2eProbe}
+ * 上）。agent 未挂载时第 4 段直接断言失败，不静默跳过。</p>
+ *
+ * <p><b>四段断言</b>：1) 不持锁调用 {@code triggerHotswapWith} 必须被拒；2) 并发探针复位后
+ * 峰值为 0；3) {@code HOTSWAP_LOCK} 可重入且异常路径后完全释放；4) 真实 agent 下 4 线程
+ * 并发触发 {@code triggerHotswap()}，实测峰值必须为 1。</p>
  */
 public class ConcurrencyAssert {
 

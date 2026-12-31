@@ -219,10 +219,7 @@ public final class RemoldConfigResolver {
                 }
                 if (agentFile == null || !agentFile.exists()) {
                     project.getLogger().lifecycle("[Remold] Local agent jar not found; downloading remold-agent.jar (version: " + ver + ")...");
-                    List<String> downloadUrls = Arrays.asList(
-                            "https://github.com/I-hope1/Remold/releases/download/v" + ver + "/remold-agent.jar",
-                            "https://github.com/I-hope1/Remold/releases/download/" + ver + "/remold-agent.jar"
-                    );
+                    List<String> downloadUrls = agentDownloadUrls(ver);
                     cacheDir.mkdirs();
                     for (String url : downloadUrls) {
                         if (downloadRemoteJar(url, cachedJar)) {
@@ -484,14 +481,15 @@ public final class RemoldConfigResolver {
             }
 
             jvmArgs.add("-Dremold.plugins=" + String.join(",", requestedPlugins));
-            if (!pluginJars.isEmpty()) {
-                StringBuilder pjBuilder = new StringBuilder();
-                for (File pj : pluginJars) {
-                    if (pjBuilder.length() > 0) pjBuilder.append(File.pathSeparator);
-                    pjBuilder.append(pj.getAbsolutePath());
-                }
-                jvmArgs.add("-Dremold.plugin.jars=" + pjBuilder.toString());
+        }
+
+        if (!pluginJars.isEmpty()) {
+            StringBuilder pjBuilder = new StringBuilder();
+            for (File pj : pluginJars) {
+                if (pjBuilder.length() > 0) pjBuilder.append(File.pathSeparator);
+                pjBuilder.append(pj.getAbsolutePath());
             }
+            jvmArgs.add("-Dremold.plugin.jars=" + pjBuilder.toString());
         }
 
         FileCollection runtimeClasspath = targetJar != null
@@ -776,12 +774,7 @@ public final class RemoldConfigResolver {
             }
 
             project.getLogger().lifecycle("[Remold] Downloading plugin: remold-plugin-" + targetModule + ".jar (version: " + ver + ")...");
-            List<String> pluginUrls = Arrays.asList(
-                    "https://github.com/I-hope1/Remold/releases/download/v" + ver + "/remold-plugin-" + targetModule + "-" + ver + ".jar",
-                    "https://github.com/I-hope1/Remold/releases/download/v" + ver + "/remold-plugin-" + targetModule + ".jar",
-                    "https://github.com/I-hope1/Remold/releases/download/" + ver + "/remold-plugin-" + targetModule + "-" + ver + ".jar",
-                    "https://github.com/I-hope1/Remold/releases/download/" + ver + "/remold-plugin-" + targetModule + ".jar"
-            );
+            List<String> pluginUrls = pluginDownloadUrls(targetModule, ver);
             cacheDir.mkdirs();
             for (String url : pluginUrls) {
                 if (downloadRemoteJar(url, cachedJar)) {
@@ -1037,6 +1030,36 @@ public final class RemoldConfigResolver {
         String v = version.trim();
         if (v.startsWith("v") || v.startsWith("V")) v = v.substring(1);
         return v;
+    }
+
+    static List<String> agentDownloadUrls(String ver) {
+        String bare = normalizeVersion(ver);
+        Set<String> urls = new LinkedHashSet<>();
+        if (!bare.isEmpty()) {
+            urls.add("https://github.com/I-hope1/Remold/releases/download/v" + bare + "/remold-agent.jar");
+            urls.add("https://github.com/I-hope1/Remold/releases/download/" + bare + "/remold-agent.jar");
+        }
+        if (ver != null && !ver.trim().isEmpty()) {
+            urls.add("https://github.com/I-hope1/Remold/releases/download/" + ver.trim() + "/remold-agent.jar");
+        }
+        return new ArrayList<>(urls);
+    }
+
+    static List<String> pluginDownloadUrls(String targetModule, String ver) {
+        String bare = normalizeVersion(ver);
+        Set<String> urls = new LinkedHashSet<>();
+        if (!bare.isEmpty()) {
+            urls.add("https://github.com/I-hope1/Remold/releases/download/v" + bare + "/remold-plugin-" + targetModule + "-" + bare + ".jar");
+            urls.add("https://github.com/I-hope1/Remold/releases/download/v" + bare + "/remold-plugin-" + targetModule + ".jar");
+            urls.add("https://github.com/I-hope1/Remold/releases/download/" + bare + "/remold-plugin-" + targetModule + "-" + bare + ".jar");
+            urls.add("https://github.com/I-hope1/Remold/releases/download/" + bare + "/remold-plugin-" + targetModule + ".jar");
+        }
+        if (ver != null && !ver.trim().isEmpty()) {
+            String trimmed = ver.trim();
+            urls.add("https://github.com/I-hope1/Remold/releases/download/" + trimmed + "/remold-plugin-" + targetModule + "-" + trimmed + ".jar");
+            urls.add("https://github.com/I-hope1/Remold/releases/download/" + trimmed + "/remold-plugin-" + targetModule + ".jar");
+        }
+        return new ArrayList<>(urls);
     }
 
     /**

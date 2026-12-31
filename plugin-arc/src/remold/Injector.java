@@ -1,5 +1,6 @@
 package remold;
 
+import arc.scene.Element;
 import remold.ref.UpdateRef;
 import org.objectweb.asm.*;
 import org.objectweb.asm.commons.AdviceAdapter;
@@ -44,12 +45,14 @@ public class Injector {
 
 	/** 批量处理所有任务 */
 	public static void batchProcess() {
+		if (todos.isEmpty()) return;
 		List<ClassDefinition> tasks = new ArrayList<>();
 		for (var entry : todos.entrySet()) {
 			Class<?> clazz           = entry.getKey();
+			boolean  passElement     = Element.class.isAssignableFrom(clazz);
 			byte[]   currentBytecode = fetchCurrentBytecode(clazz);
 			for (Todo todo : entry.getValue()) {
-				currentBytecode = injectForElement(currentBytecode, todo.methodName, todo.methodDesc, todo.lambdaType, todo.lambdaSlot, todo.wrapMethodName);
+				currentBytecode = injectForElement(currentBytecode, passElement, todo.methodName, todo.methodDesc, todo.lambdaType, todo.lambdaSlot, todo.wrapMethodName);
 			}
 			tasks.add(new ClassDefinition(clazz, currentBytecode));
 		}
@@ -94,8 +97,8 @@ public class Injector {
 	 * this.update = r;               ← 原样保留
 	 * @param lambdaSlot lambda 参数的slot（long，double占两位slot）
 	 */
-	private static byte[] injectForElement(
-	 byte[] bytes, String methodName, String methodDesc,
+	static byte[] injectForElement(
+	 byte[] bytes, boolean passElement, String methodName, String methodDesc,
 	 String lambdaType, int lambdaSlot, String wrapMethodName) {
 		// 拦截 setText(Lprov;) 入口
 		// var0=this(Label), var1=prov
@@ -114,10 +117,11 @@ public class Injector {
 				if (!methodName.equals(name) || !methodDesc.equals(descriptor)) { return mv; }
 
 				boolean isStatic = (access & Opcodes.ACC_STATIC) != 0;
+				boolean useElementArg = !isStatic && passElement;
 				return new AdviceAdapter(Opcodes.ASM9, mv, access, name, descriptor) {
 					@Override
 					protected void onMethodEnter() {
-						if (isStatic) {
+						if (!useElementArg) {
 							visitVarInsn(ALOAD, lambdaSlot); // load lambda
 							visitMethodInsn(
 							 INVOKESTATIC,

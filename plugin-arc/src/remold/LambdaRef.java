@@ -48,6 +48,17 @@ public class LambdaRef {
 		if (initialized) return;
 		initialized = true;
 
+		redefineCell();
+		CellPropertyRef.redefineCellProperties();
+		redefineEvents();
+
+		registerDefaultTasks();
+		Injector.batchProcess();
+
+		// redefineTable();
+	}
+
+	static void registerDefaultTasks() {
 		String runnableType      = internalName(Runnable.class);
 		String boolpType         = internalName(Boolp.class);
 		String provType          = internalName(Prov.class);
@@ -69,13 +80,9 @@ public class LambdaRef {
 		String clickListenerNative = getDescriptor(ClickListener.class);
 		String keyCodeNative       = getDescriptor(KeyCode.class);
 
-		redefineCell();
-		CellPropertyRef.redefineCellProperties();
-		redefineEvents();
-
 		// 子类在前面，父类在后
 		Injector.redefineTask(Button.class, "setDisabled", "(" + boolpNative + ")V", boolpType, 1, "wrapButtonDisabled");
-		Injector.redefineTask(Label.class, "setText", provNative);
+		Injector.redefineTask(Label.class, "setText", provType);
 		Injector.redefineTask(TextField.class, "setValidator", "(" + getDescriptor(TextFieldValidator.class) + ")V", internalName(TextFieldValidator.class), 1, "wrapValidator");
 		Injector.redefineTask(TextField.class, "setFilter", "(" + getDescriptor(TextFieldFilter.class) + ")V", internalName(TextFieldFilter.class), 1, "wrapFilter");
 		Injector.redefineTask(TextField.class, "setTextFieldListener", "(" + getDescriptor(TextFieldListener.class) + ")V", internalName(TextFieldListener.class), 1, "wrapTextFieldListener");
@@ -87,7 +94,7 @@ public class LambdaRef {
 		Injector.redefineTask(mindustry.ui.Bar.class, "<init>", "(Ljava/lang/String;Larc/graphics/Color;Larc/func/Floatp;)V", internalName(Floatp.class), 3, "wrap");
 		Injector.redefineTask(mindustry.ui.Bar.class, "<init>", "(" + provNative + provNative + "Larc/func/Floatp;)V", internalName(Floatp.class), 3, "wrap");
 
-		Injector.redefineTask(arc.scene.actions.Actions.class, "run", "(" + runnableNative + ")Larc/scene/actions/RunnableAction;", runnableType, 1, "wrap");
+		Injector.redefineTask(arc.scene.actions.Actions.class, "run", "(" + runnableNative + ")Larc/scene/actions/RunnableAction;", runnableType, 0, "wrap");
 		Injector.redefineTask(arc.scene.actions.RunnableAction.class, "setRunnable", "(" + runnableNative + ")V", runnableType, 1, "wrap");
 
 		Injector.redefineTask(Dialog.class, "shown", "(" + runnableNative + ")V", runnableType, 1, "wrapSilent");
@@ -99,9 +106,9 @@ public class LambdaRef {
 
 		Injector.redefineTask(Element.class, "dragged", "(" + floatc2Native + ")V", floatc2Type, 1, "wrapSilent");
 		Injector.redefineTask(Element.class, "scrolled", "(" + floatcNative + ")V", floatcType, 1, "wrapSilent");
-		Injector.redefineTask(Element.class, "addListener", "(" + eventListenerNative + ")V", eventListenerType, 1, "wrapListener");
+		Injector.redefineTask(Element.class, "addListener", "(" + eventListenerNative + ")Z", eventListenerType, 1, "wrapListener");
 		Injector.redefineTask(Element.class, "removeListener", "(" + eventListenerNative + ")Z", eventListenerType, 1, "unwrapListener");
-		Injector.redefineTask(Element.class, "addCaptureListener", "(" + eventListenerNative + ")V", eventListenerType, 1, "wrapCaptureListener");
+		Injector.redefineTask(Element.class, "addCaptureListener", "(" + eventListenerNative + ")Z", eventListenerType, 1, "wrapCaptureListener");
 		Injector.redefineTask(Element.class, "removeCaptureListener", "(" + eventListenerNative + ")Z", eventListenerType, 1, "unwrapCaptureListener");
 		Injector.redefineTask(Element.class, "clicked", "(" + runnableNative + ")" + clickListenerNative, runnableType, 1, "wrapSilent");
 		Injector.redefineTask(Element.class, "clicked", "(" + keyCodeNative + runnableNative + ")" + clickListenerNative, runnableType, 2, "wrapSilent");
@@ -115,11 +122,7 @@ public class LambdaRef {
 		Injector.redefineTask(Element.class, "changed", "(" + runnableNative + ")V", runnableType, 1, "wrapSilent");
 		Injector.redefineTask(Element.class, "update", "(" + runnableNative + ")" + elementType, runnableType, 1, "wrapUpdate");
 		Injector.redefineTask(Element.class, "visible", "(" + boolpNative + ")" + elementType, boolpType, 1, "wrapVisible");
-		Injector.redefineTask(Element.class, "touchable", "(" + provNative + ")" + elementType, provType, 1, "wrapTouchable");
-
-		Injector.batchProcess();
-
-		// redefineTable();
+		Injector.redefineTask(Element.class, "touchable", "(" + provNative + ")V", provType, 1, "wrapTouchable");
 	}
 	//region Events
 	private static void redefineEvents() {

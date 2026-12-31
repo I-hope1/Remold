@@ -172,6 +172,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Note（测试编写）**：仓库的兼容性注解处理器会把 `List.of(<数组变量>)` 的 varargs 展开改写成"单元素列表"，
   运行期抛 `ClassCastException`；新增测试请用显式循环/`Arrays.asList` 拆分，不要写 `List.of(x.split(...))`。
 
+- **Fixed（重叠监听目录挂载）**：同时监听父目录和嵌套的类输出目录时，挂载根原先取遍历中第一个匹配项。现在选择最具体的匹配根，避免把构建目录误当作类路径根。
+
 
 ## [0.3.0] - 2026-12-10
 

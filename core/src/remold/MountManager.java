@@ -193,16 +193,20 @@ public class MountManager {
 	}
 
 	//region ClassLoader Resolution
-	/** 在已注册的监控目录中查找匹配的根路径 */
+	/** 在已注册的监控目录中查找最具体的匹配根路径。 */
 	static Path findMatchingRoot(Path classFile) {
-		// 必须转化为规范化绝对路径进行比较，避免含 ".."/"." 时误判
 		Path absoluteClass = classFile.toAbsolutePath().normalize();
+		Path best = null;
+		Path bestNormalized = null;
 		for (Path root : RemoldAgent.activeWatchDirs) {
-			if (absoluteClass.startsWith(root.toAbsolutePath().normalize())) {
-				return root;
+			Path normalized = root.toAbsolutePath().normalize();
+			if (absoluteClass.startsWith(normalized)
+			    && (bestNormalized == null || normalized.getNameCount() > bestNormalized.getNameCount())) {
+				best = root;
+				bestNormalized = normalized;
 			}
 		}
-		return null;
+		return best;
 	}
 
 	/** 启发式算法：为新类寻找"宿主" ClassLoader */

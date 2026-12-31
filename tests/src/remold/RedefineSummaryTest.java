@@ -3,6 +3,8 @@ package remold;
 import org.junit.jupiter.api.Test;
 
 import java.lang.instrument.ClassDefinition;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -109,6 +111,20 @@ class RedefineSummaryTest {
 		assertEquals(2, summary.applied, "缺变更集时退化为'入参即变更'");
 		assertEquals(0, summary.noop);
 		assertTrue(summary.line().contains("HotSwap successful: 2 class(es) redefined."));
+	}
+
+	@Test
+	void legacyEntryDeduplicatesAndIgnoresMissingDefinitions() {
+		RedefineSummary repeated = RedefineSummary.of(null,
+			Arrays.asList(def(String.class), null, def(String.class), def(Long.class)), 0);
+		assertEquals(2, repeated.changed);
+		assertEquals(2, repeated.applied);
+		assertEquals(0, repeated.noop);
+
+		RedefineSummary empty = RedefineSummary.of(null,
+			Collections.singletonList(null), 0);
+		assertTrue(empty.nothingTookEffect());
+		assertNull(empty.line(), "missing definitions must not report success");
 	}
 
 	@Test

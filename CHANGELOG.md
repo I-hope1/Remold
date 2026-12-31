@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（旧入口热更摘要）**：未提供变更集时，摘要仍按类名去重并忽略空定义，避免重复计数或将空定义报告为成功。
+
 - **Fixed（Fabric 标准 Gradle 输出目录分组）**：`build/classes/<language>/<sourceSet>` 与 `build/resources/<sourceSet>` 原先按不同父目录划分，可能不生成 class path group，或把同语言的不同 source set 错分到同组。现在标准布局按 build 目录和 source set 归组，保留原有非标准目录与既有配置处理。
 
 - **Fixed（IDEA 空 JVM 参数项同步）**：Loom 的 Application/Gradle 运行配置以仅含 `name` 的自闭合 `<option>` 表示空 VM 参数时，原同步逻辑会跳过该项。现在按空参数合并并写入配置，保留既有显式空值、Gradle 任务列表与重复同步幂等性。

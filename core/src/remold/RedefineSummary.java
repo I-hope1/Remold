@@ -53,8 +53,14 @@ final class RedefineSummary {
 	                          int skipped) {
 		List<ClassDefinition> defs = appliedDefinitions == null ? List.of() : appliedDefinitions;
 		if (changedNames == null) {
-			// 旧入口：没有变更集信息时不得凭空判断"无实质变更"，一律按变更计（宁可虚高，不可假成功）。
-			return new RedefineSummary(defs.size(), defs.size(), 0, skipped);
+			// 旧入口没有变更集：有效定义一律按变更计，但仍按类名去重。
+			Set<String> names = new LinkedHashSet<>();
+			for (ClassDefinition def : defs) {
+				if (def != null && def.getDefinitionClass() != null) {
+					names.add(def.getDefinitionClass().getName());
+				}
+			}
+			return new RedefineSummary(names.size(), names.size(), 0, skipped);
 		}
 		Set<String> changed = new LinkedHashSet<>(changedNames);
 		// 按类名去重：两阶段路径会把同一类分别提交给阶段 A / 阶段 C，按调用次数累加会把

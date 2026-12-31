@@ -840,7 +840,7 @@ public class CellPropertyRef {
 	}
 
 	public static void afterRedefine(String slashName, byte[] newBytecode) {
-		if (!enabled) return;
+		if (!isEnabled()) return;
 		Map<String, List<List<PropertyCall>>> capturedOldModel = chainCache.get(slashName);
 		Runnable work = () -> {
 			boolean[] busy = BUSY.get();
@@ -3825,6 +3825,7 @@ public class CellPropertyRef {
 		if (origTable != null) {
 			try {
 				Injector.redefineOneClass(Table.class, origTable);
+				tableBuilderField = null;
 				info("[CellProperty] Table class rolled back to original bytecode");
 			} catch (Throwable t) {
 				error("[CellProperty] Table rollback failed", t);
@@ -3931,11 +3932,24 @@ public class CellPropertyRef {
 	public static void unregisterRebuildMethod(String className, String methodName) {
 		if (className == null || methodName == null) return;
 		String norm = className.replace('/', '.');
-		Set<String> s1 = REGISTERED_REBUILD_METHODS.get(norm);
-		if (s1 != null) s1.remove(methodName);
+		REGISTERED_REBUILD_METHODS.computeIfPresent(norm, (k, s) -> {
+			s.remove(methodName);
+			return s.isEmpty() ? null : s;
+		});
 		String slash = className.replace('.', '/');
+		REGISTERED_REBUILD_METHODS.computeIfPresent(slash, (k, s) -> {
+			s.remove(methodName);
+			return s.isEmpty() ? null : s;
+		});
+	}
+
+	private static boolean hasRegisteredRebuildMethod(Class<?> clazz) {
+		String name = clazz.getName();
+		Set<String> s1 = REGISTERED_REBUILD_METHODS.get(name);
+		if (s1 != null && !s1.isEmpty()) return true;
+		String slash = name.replace('.', '/');
 		Set<String> s2 = REGISTERED_REBUILD_METHODS.get(slash);
-		if (s2 != null) s2.remove(methodName);
+		return s2 != null && !s2.isEmpty();
 	}
 
 	public static void registerInstance(Object instance) {
@@ -3952,19 +3966,20 @@ public class CellPropertyRef {
 
 	public static boolean hasHotRebuild(Class<?> clazz) {
 		if (clazz == null) return false;
-		String name = clazz.getName();
-		String slash = name.replace('.', '/');
-		if (REGISTERED_REBUILD_METHODS.containsKey(name) || REGISTERED_REBUILD_METHODS.containsKey(slash)) {
-			return true;
-		}
 		Class<?> curr = clazz;
 		while (curr != null && curr != Object.class) {
+			if (hasRegisteredRebuildMethod(curr)) {
+				return true;
+			}
 			for (Method m : curr.getDeclaredMethods()) {
 				if (m.isAnnotationPresent(HotRebuild.class)) {
 					return true;
 				}
 			}
 			for (Class<?> iface : curr.getInterfaces()) {
+				if (hasRegisteredRebuildMethod(iface)) {
+					return true;
+				}
 				for (Method m : iface.getDeclaredMethods()) {
 					if (m.isAnnotationPresent(HotRebuild.class)) {
 						return true;
@@ -4524,6 +4539,7 @@ public class CellPropertyRef {
 		}
 
 		Injector.redefineOneClass(tableClass, injected);
+		tableBuilderField = null;
 		info("[CellProperty] Table class redefined with $remold$builder support");
 	}
 

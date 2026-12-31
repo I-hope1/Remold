@@ -406,6 +406,8 @@ class CellHelperTest {
 		assertTrue(host.rebuilt);
 
 		CellPropertyRef.unregisterRebuildMethod(UnannotatedHost.class.getName(), "customRebuild");
+		assertFalse(CellPropertyRef.hasHotRebuild(UnannotatedHost.class),
+			"Unregistering the last rebuild method must clear hasHotRebuild");
 		CellPropertyRef.unregisterInstance(host);
 	}
 
@@ -975,6 +977,126 @@ class CellHelperTest {
 		} finally {
 			CellPropertyRef.removeCell(cell1);
 			CellPropertyRef.removeCell(cell2);
+		}
+	}
+
+	interface RegisteredRebuildIface {
+		void ifaceRebuild();
+	}
+
+	static class RegisteredRebuildBase {
+		public void baseRebuild() { }
+	}
+
+	static class RegisteredRebuildSub extends RegisteredRebuildBase implements RegisteredRebuildIface {
+		@Override
+		public void ifaceRebuild() { }
+	}
+
+	static class FallbackRebuildHost {
+		static arc.func.Cons<arc.scene.ui.layout.Table> makeContainerBuilder(int[] counter) {
+			return t -> counter[0]++;
+		}
+
+		static Runnable makeCallback(int[] counter) {
+			return () -> counter[0]++;
+		}
+	}
+
+	@Test
+	void testUnregisterRebuildMethodRestoresFallbackRebuilds() throws Exception {
+		arc.scene.ui.layout.Table table = new arc.scene.ui.layout.Table();
+		arc.scene.Element elem = new arc.scene.Element();
+		int[] containerBuilds = {0};
+		int[] callbackBuilds = {0};
+
+		arc.func.Cons<arc.scene.ui.layout.Table> builder = FallbackRebuildHost.makeContainerBuilder(containerBuilds);
+		Runnable cb = FallbackRebuildHost.makeCallback(callbackBuilds);
+		String hostName = Injector.getHostClassName(builder);
+		assertNotNull(hostName);
+		assertEquals(hostName, Injector.getHostClassName(cb));
+		Class<?> hostClass = Class.forName(hostName);
+		String hostSlash = hostName.replace('.', '/');
+
+		CellPropertyRef.setTableBuilder(table, builder);
+		CellPropertyRef.registerElementCallback(elem, cb, "resized");
+
+		try {
+			CellPropertyRef.registerRebuildMethod(hostName, "dummyRebuild");
+			assertTrue(CellPropertyRef.hasHotRebuild(hostClass));
+			assertFalse(CellPropertyRef.triggerContainerRebuild(hostSlash));
+			assertFalse(CellPropertyRef.triggerCallbackRebuild(hostSlash));
+			assertEquals(0, containerBuilds[0]);
+			assertEquals(0, callbackBuilds[0]);
+
+			CellPropertyRef.unregisterRebuildMethod(hostName, "dummyRebuild");
+			assertFalse(CellPropertyRef.hasHotRebuild(hostClass));
+
+			assertTrue(CellPropertyRef.triggerContainerRebuild(hostSlash));
+			assertTrue(CellPropertyRef.triggerCallbackRebuild(hostSlash));
+			assertEquals(1, containerBuilds[0]);
+			assertEquals(1, callbackBuilds[0]);
+		} finally {
+			CellPropertyRef.unregisterRebuildMethod(hostName, "dummyRebuild");
+			CellPropertyRef.TRACKED_TABLES.remove(table);
+			CellPropertyRef.unregisterElementCallback(elem, null);
+		}
+	}
+
+	@Test
+	void testHasHotRebuildChecksSuperclassAndInterfaces() {
+		String baseName = RegisteredRebuildBase.class.getName();
+		String ifaceName = RegisteredRebuildIface.class.getName();
+		try {
+			assertFalse(CellPropertyRef.hasHotRebuild(RegisteredRebuildSub.class));
+
+			CellPropertyRef.registerRebuildMethod(baseName, "baseRebuild");
+			assertTrue(CellPropertyRef.hasHotRebuild(RegisteredRebuildSub.class),
+				"hasHotRebuild must inspect registered rebuild methods on superclasses");
+			CellPropertyRef.unregisterRebuildMethod(baseName, "baseRebuild");
+			assertFalse(CellPropertyRef.hasHotRebuild(RegisteredRebuildSub.class));
+
+			CellPropertyRef.registerRebuildMethod(ifaceName, "ifaceRebuild");
+			assertTrue(CellPropertyRef.hasHotRebuild(RegisteredRebuildSub.class),
+				"hasHotRebuild must inspect registered rebuild methods on interfaces");
+			CellPropertyRef.unregisterRebuildMethod(ifaceName, "ifaceRebuild");
+			assertFalse(CellPropertyRef.hasHotRebuild(RegisteredRebuildSub.class));
+		} finally {
+			CellPropertyRef.unregisterRebuildMethod(baseName, "baseRebuild");
+			CellPropertyRef.unregisterRebuildMethod(ifaceName, "ifaceRebuild");
+		}
+	}
+
+	@Test
+	void testAfterRedefineHonorsSystemPropertyEnableGate() throws Exception {
+		Field enabledField = CellPropertyRef.class.getDeclaredField("enabled");
+		enabledField.setAccessible(true);
+		Field overrideField = CellPropertyRef.class.getDeclaredField("enabledOverride");
+		overrideField.setAccessible(true);
+
+		boolean prevEnabled = enabledField.getBoolean(null);
+		Boolean prevOverride = (Boolean) overrideField.get(null);
+		String prevProp = System.getProperty("remold.agent.cell_property_ref");
+
+		SampleRebuildHost host = new SampleRebuildHost();
+		CellPropertyRef.registerInstance(host);
+		try {
+			enabledField.setBoolean(null, false);
+			overrideField.set(null, null);
+			System.setProperty("remold.agent.cell_property_ref", "true");
+
+			assertTrue(CellPropertyRef.isEnabled());
+			CellPropertyRef.afterRedefine(SampleRebuildHost.class.getName().replace('.', '/'), new byte[0]);
+			assertTrue(host.rebuilt, "afterRedefine must honor -Dremold.agent.cell_property_ref=true when enabled is false");
+		} finally {
+			CellPropertyRef.unregisterInstance(host);
+			enabledField.setBoolean(null, prevEnabled);
+			overrideField.set(null, prevOverride);
+			if (prevProp == null) {
+				System.clearProperty("remold.agent.cell_property_ref");
+			} else {
+				System.setProperty("remold.agent.cell_property_ref", prevProp);
+			}
 		}
 	}
 }

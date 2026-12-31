@@ -3,6 +3,8 @@ package remold.ref;
 import arc.Application;
 import arc.Core;
 import arc.func.Cons;
+import arc.scene.Element;
+import arc.scene.event.EventListener;
 import arc.struct.ObjectMap;
 import arc.struct.Seq;
 import org.junit.jupiter.api.AfterEach;
@@ -177,6 +179,74 @@ class UpdateRefLinkageGateTest {
 			"an eventsRun entry must be removable by content, as the branch comment states");
 		Seq<Cons<?>> after = map.get(type);
 		assertTrue(after == null || after.size == 0, "the registry entry must be gone after content-based removal");
+	}
+
+	@Test
+	@SuppressWarnings({"unchecked", "rawtypes"})
+	void eventConsRegisteredOnMultipleTypesPurgesAllOnFusion() {
+		ObjectMap<Object, Seq<Cons<?>>> map = new ObjectMap<>();
+		UpdateRef.EventCons<Object> consWrapper = new UpdateRef.EventCons<>((Cons<Object>) e -> {
+			throw new NoSuchMethodError("removedMethod");
+		}, null);
+
+		UpdateRef.eventsOn((Class) String.class, consWrapper, map);
+		UpdateRef.eventsOn((Class) Integer.class, consWrapper, map);
+		assertEquals(1, map.get(String.class).size);
+		assertEquals(1, map.get(Integer.class).size);
+
+		// Firing on the first event type fuses the shared UpdateRef and must purge both registries.
+		assertDoesNotThrow(() -> consWrapper.get("boom"));
+		UpdateRef.flushDeferredRemovals();
+		assertEquals(0, map.get(String.class).size, "first eventsOn type must be purged after fusion");
+		assertEquals(0, map.get(Integer.class).size, "second eventsOn type must also be purged after fusion");
+
+		// Same contract for eventsRun with an existing EventCons registered on two trigger keys.
+		UpdateRef.EventCons<Object> runWrapper = new UpdateRef.EventCons<>((Runnable) () -> {
+			throw new NoSuchMethodError("removedRunMethod");
+		}, null);
+		UpdateRef.eventsRun("triggerA", runWrapper, map);
+		UpdateRef.eventsRun("triggerB", runWrapper, map);
+		assertEquals(1, map.get("triggerA").size);
+		assertEquals(1, map.get("triggerB").size);
+
+		assertDoesNotThrow(runWrapper::run);
+		UpdateRef.flushDeferredRemovals();
+		assertEquals(0, map.get("triggerA").size, "first eventsRun trigger must be purged after fusion");
+		assertEquals(0, map.get("triggerB").size, "second eventsRun trigger must also be purged after fusion");
+	}
+
+	@Test
+	void duplicateEventRegistrationPurgesAllOccurrencesOnFusion() {
+		ObjectMap<Object, Seq<Cons<?>>> map = new ObjectMap<>();
+		UpdateRef.EventCons<String> consWrapper = new UpdateRef.EventCons<>((Cons<String>) e -> {
+			throw new NoSuchMethodError("removedDuplicate");
+		}, null);
+
+		UpdateRef.eventsOn(String.class, consWrapper, map);
+		UpdateRef.eventsOn(String.class, consWrapper, map);
+		assertEquals(2, map.get(String.class).size);
+
+		assertDoesNotThrow(() -> consWrapper.get("boom"));
+		UpdateRef.flushDeferredRemovals();
+		assertEquals(0, map.get(String.class).size, "all duplicate occurrences of a fused listener must be removed");
+	}
+
+	@Test
+	void unwrapListenerMatchesDistinctWrapperSharingOriginal() {
+		Element element = new Element();
+		EventListener original = event -> false;
+		EventListener stored = UpdateRef.wrapListener(element, original);
+		EventListener storedCapture = UpdateRef.wrapCaptureListener(element, original);
+		element.addListener(stored);
+		element.addCaptureListener(storedCapture);
+
+		EventListener distinctWrapper = UpdateRef.wrapListener(element, original);
+		assertNotSame(stored, distinctWrapper, "precondition: distinct wrapper instance");
+
+		assertSame(stored, UpdateRef.unwrapListener(element, distinctWrapper),
+			"unwrapListener must match stored wrapper by unwrapped original");
+		assertSame(storedCapture, UpdateRef.unwrapCaptureListener(element, distinctWrapper),
+			"unwrapCaptureListener must match stored capture wrapper by unwrapped original");
 	}
 
 	// endregion

@@ -1668,11 +1668,15 @@ public class UpdateRef {
 		if (element == null || listener == null) return listener;
 		var listeners = element.getListeners();
 		if (listeners == null) return listener;
+		Object targetKey = unwrapTargetKey(listener);
 		for (int i = 0; i < listeners.size; i++) {
 			EventListener item = listeners.get(i);
 			if (item == listener) return item;
-			if (item instanceof WrappedRef wr && (wr.getOriginal() == listener || Objects.equals(wr.getOriginal(), listener))) {
-				return item;
+			if (item instanceof WrappedRef wr && targetKey != null) {
+				Object orig = wr.getOriginal();
+				if (orig == targetKey || Objects.equals(orig, targetKey)) {
+					return item;
+				}
 			}
 		}
 		return listener;
@@ -1688,11 +1692,15 @@ public class UpdateRef {
 		if (element == null || listener == null) return listener;
 		var listeners = element.getCaptureListeners();
 		if (listeners == null) return listener;
+		Object targetKey = unwrapTargetKey(listener);
 		for (int i = 0; i < listeners.size; i++) {
 			EventListener item = listeners.get(i);
 			if (item == listener) return item;
-			if (item instanceof WrappedRef wr && (wr.getOriginal() == listener || Objects.equals(wr.getOriginal(), listener))) {
-				return item;
+			if (item instanceof WrappedRef wr && targetKey != null) {
+				Object orig = wr.getOriginal();
+				if (orig == targetKey || Objects.equals(orig, targetKey)) {
+					return item;
+				}
 			}
 		}
 		return listener;
@@ -1957,6 +1965,16 @@ public class UpdateRef {
 			this.isRunnable = ref != null && ref.getOriginal() instanceof Runnable;
 		}
 
+		private EventCons(Cons<T> original, ObjectMap<Object, Seq<Cons<?>>> map, Object type) {
+			this.ref = new UpdateRef(original, new RemoveEventAction(map, type, this));
+			this.isRunnable = false;
+		}
+
+		private EventCons(Runnable original, ObjectMap<Object, Seq<Cons<?>>> map, Object type) {
+			this.ref = new UpdateRef(original, new RemoveEventAction(map, type, this));
+			this.isRunnable = true;
+		}
+
 		@Override
 		public void run() {
 			if (isRunnable) {
@@ -1991,6 +2009,18 @@ public class UpdateRef {
 		}
 	}
 
+	private record RemoveEventAction(ObjectMap<Object, Seq<Cons<?>>> map, Object type, Cons<?> target) implements Runnable {
+		@Override
+		public void run() {
+			Seq<Cons<?>> s = map.get(type);
+			if (s != null) {
+				while (s.remove(target, true)) {
+					// purge all occurrences of this fused wrapper
+				}
+			}
+		}
+	}
+
 	/**
 	 * 代理 {@link Events#on(Class, Cons)}，由 ASM 重写的方法通过原生 GETSTATIC 指令自举传入 events 注册表。
 	 * @param type     事件类型 Class
@@ -2008,40 +2038,18 @@ public class UpdateRef {
 		if (eventsMap != map) eventsMap = map;
 		tryScheduleDeferredFlush();
 
-		if (listener instanceof EventCons ec) {
-			if (ec.getUpdateRef() != null && ec.getUpdateRef().isRemoved()) return;
-			map.get(type, () -> new Seq<>(Cons.class)).add(listener);
-			return;
-		}
-
 		if (listener instanceof WrappedRef wr) {
 			UpdateRef ref = wr.getUpdateRef();
 			if (ref != null && ref.isRemoved()) return;
-			// 若已受 UpdateRef 包装，不再重复代理，追加注销动作后直接注入注册表
+			// 若已受 UpdateRef 包装（含 EventCons），不再重复代理，追加注销动作后直接注入注册表
 			if (ref != null) {
-				ref.addOnRemove(() -> {
-					Seq<Cons<?>> s = map.get(type);
-					if (s != null) {
-						s.remove(listener, true);
-					}
-				});
+				ref.addOnRemove(new RemoveEventAction(map, type, listener));
 			}
 			map.get(type, () -> new Seq<>(Cons.class)).add(listener);
 			return;
 		}
 
-		EventCons<T>[] box = (EventCons<T>[]) new EventCons[1];
-		Runnable onRemove = () -> {
-			if (box[0] != null) {
-				Seq<Cons<?>> s = map.get(type);
-				if (s != null) {
-					s.remove(box[0], true);
-				}
-			}
-		};
-
-		EventCons<T> wrapper = new EventCons<>(listener, onRemove);
-		box[0] = wrapper;
+		EventCons<T> wrapper = new EventCons<>(listener, map, type);
 		map.get(type, () -> new Seq<>(Cons.class)).add(wrapper);
 	}
 
@@ -2062,20 +2070,14 @@ public class UpdateRef {
 		tryScheduleDeferredFlush();
 
 		if (listener instanceof EventCons ec) {
-			if (ec.getUpdateRef() != null && ec.getUpdateRef().isRemoved()) return;
+			UpdateRef ref = ec.getUpdateRef();
+			if (ref != null && ref.isRemoved()) return;
+			if (ref != null) {
+				ref.addOnRemove(new RemoveEventAction(map, type, ec));
+			}
 			map.get(type, () -> new Seq<>(Cons.class)).add(ec);
 			return;
 		}
-
-		EventCons<Object>[] box = (EventCons<Object>[]) new EventCons[1];
-		Runnable onRemove = () -> {
-			if (box[0] != null) {
-				Seq<Cons<?>> s = map.get(type);
-				if (s != null) {
-					s.remove(box[0], true);
-				}
-			}
-		};
 
 		EventCons<Object> wrapper;
 		if (listener instanceof WrappedRef wr) {
@@ -2093,18 +2095,17 @@ public class UpdateRef {
 			//      removeEventRun 仍能按内容命中该条目 —— 拿原 listener，或任何包着同一 original 的等价包装，
 			//      都不需要传入本方法内新造的实例。
 			//   2) 熔断之后内容匹配失效：clearFn() 把共享的 original 置空，两侧 itemKey 都是 null；
-			//      该情形下的移除由挂在本 ref 上的 addOnRemove 承担（按实例身份从注册表摘除，见上面的 box）。
+			//      该情形下的移除由挂在本 ref 上的 addOnRemove 承担（按实例身份从注册表摘除）。
 			//
 			// 也就是说注册表里这个条目是**正常可注销的**，并非"只剩熔断主动清理一条路"；
 			// 若要统一成 eventsOn 的形态（直接把 wr 塞进注册表），属于行为变更，需单独评估。
-			if (ref != null) {
-				ref.addOnRemove(onRemove);
-			}
 			wrapper = new EventCons<>(ref);
+			if (ref != null) {
+				ref.addOnRemove(new RemoveEventAction(map, type, wrapper));
+			}
 		} else {
-			wrapper = new EventCons<>(listener, onRemove);
+			wrapper = new EventCons<>(listener, map, type);
 		}
-		box[0] = wrapper;
 		map.get(type, () -> new Seq<>(Cons.class)).add(wrapper);
 	}
 

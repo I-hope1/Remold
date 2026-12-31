@@ -79,6 +79,13 @@ public final class StackCapture {
 		return cachedVM;
 	}
 
+	static synchronized void invalidateVM(VirtualMachine failed) {
+		if (failed != null && cachedVM == failed) {
+			cachedVM = null;
+			threadIDs.clear();
+		}
+	}
+
 	static <T> T withSuspend(Thread thread, Supplier<T> r) {
 		if (!CAPTURE_LOCALS || thread == Thread.currentThread()) {
 			return r.get();
@@ -87,8 +94,9 @@ public final class StackCapture {
 		if (port == null) {
 			return r.get();
 		}
+		VirtualMachine vm = null;
 		try {
-			VirtualMachine        vm   = getVM(port);
+			vm = getVM(port);
 			List<ThreadReference> list = vm.allThreads();
 			for (ThreadReference tr : list) {
 				if (threadID(tr) != thread.threadId()) continue;
@@ -101,6 +109,7 @@ public final class StackCapture {
 				}
 			}
 		} catch (Throwable e) {
+			invalidateVM(vm);
 			// System.err.println("[StackCapture] JDI bridge failed: " + e.getMessage());
 			// 回退到原生尝试
 			return r.get();
@@ -108,22 +117,25 @@ public final class StackCapture {
 		// 线程已退出或未被 JDWP 列表捕获时回退到直接调用，避免静默返回 null
 		return r.get();
 	}
-	private static long threadID(ThreadReference threadRef) {
+	static long threadID(ThreadReference threadRef) {
 		long uniqueId = threadRef.uniqueID();
 		Long cached = threadIDs.get(uniqueId);
 		if (cached != null) {
 			return cached;
 		}
 		ReferenceType threadType = threadRef.referenceType();
-
-		Field tidField = threadType.fieldByName("tid");
-		long  tid      = -1;
+		Field tidField = threadType != null ? threadType.fieldByName("tid") : null;
 		if (tidField != null) {
-			LongValue jdiTid = (LongValue) threadRef.getValue(tidField);
-			tid = jdiTid.value();
+			Value raw = threadRef.getValue(tidField);
+			if (raw instanceof LongValue jdiTid) {
+				long tid = jdiTid.value();
+				if (tid >= 0) {
+					threadIDs.put(uniqueId, tid);
+				}
+				return tid;
+			}
 		}
-		threadIDs.put(uniqueId, tid);
-		return tid;
+		return -1;
 	}
 	//endregion
 }

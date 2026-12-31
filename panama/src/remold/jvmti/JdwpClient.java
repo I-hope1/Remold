@@ -38,13 +38,19 @@ public class JdwpClient implements Closeable {
 			if (!Arrays.equals(resp, HANDSHAKE)) { throw new IOException("JDWP handshake failed"); }
 
 			// 查询 ID 尺寸 (VirtualMachine.IDSizes cmdSet=1 cmd=7)
-			byte[]     reply = sendCommand(1, 7, new byte[0]);
-			ByteBuffer buf   = ByteBuffer.wrap(reply);
+			byte[] reply = sendCommand(1, 7, new byte[0]);
+			if (reply.length < 20) {
+				throw new IOException("Truncated JDWP IDSizes reply: " + reply.length);
+			}
+			ByteBuffer buf = ByteBuffer.wrap(reply);
 			buf.getInt();              // fieldIDSize    (不需要)
 			buf.getInt();              // methodIDSize   (不需要)
 			objectIDSize = buf.getInt(); // objectIDSize  ← threadID 用这个
 			buf.getInt();              // referenceTypeIDSize
 			frameIDSize = buf.getInt(); // frameIDSize
+			if ((objectIDSize != 4 && objectIDSize != 8) || (frameIDSize != 4 && frameIDSize != 8)) {
+				throw new IOException("Unsupported JDWP ID sizes: objectIDSize=" + objectIDSize + ", frameIDSize=" + frameIDSize);
+			}
 			System.out.printf("[JDWP] objectIDSize=%d frameIDSize=%d%n",
 			 objectIDSize, frameIDSize);
 		} catch (Throwable t) {
@@ -67,7 +73,13 @@ public class JdwpClient implements Closeable {
 	public void allThreads(ThreadConsumer consumer) throws IOException {
 		byte[]     reply = sendCommand(1, 4, new byte[0]);
 		ByteBuffer buf   = ByteBuffer.wrap(reply);
-		int        count = buf.getInt();
+		if (buf.remaining() < Integer.BYTES) {
+			throw new IOException("Truncated JDWP AllThreads reply");
+		}
+		int count = buf.getInt();
+		if (count < 0 || (long) count * objectIDSize > buf.remaining()) {
+			throw new IOException("Invalid JDWP thread count: " + count);
+		}
 
 		// 先把所有 ID 读出来
 		long[] ids = new long[count];
@@ -197,10 +209,13 @@ public class JdwpClient implements Closeable {
 		return buf.array();
 	}
 
-	private static String readJdwpString(ByteBuffer buf) {
+	private static String readJdwpString(ByteBuffer buf) throws IOException {
+		if (buf.remaining() < Integer.BYTES) {
+			throw new IOException("Truncated JDWP string header");
+		}
 		int len = buf.getInt();
-		if (len < 0) {
-			throw new IllegalArgumentException("Negative JDWP string length: " + len);
+		if (len < 0 || len > buf.remaining()) {
+			throw new IOException("Invalid JDWP string length: " + len);
 		}
 		byte[] bytes = new byte[len];
 		buf.get(bytes);

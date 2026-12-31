@@ -390,12 +390,14 @@ public final class IdeaRunConfigGenerator {
         boolean windows = File.separatorChar == '\\';
         String root = rootDir.getAbsolutePath();
         String comparableArg = windows ? arg.replace('\\', '/') : arg;
-        String comparableRoot = windows ? root.replace('\\', '/') : root;
+        String comparableRoot = trimTrailingSlash(windows ? root.replace('\\', '/') : root);
         if (comparableRoot.isEmpty()) return arg;
         StringBuilder result = new StringBuilder(arg.length());
         int start = 0;
         for (int i = 0; i <= comparableArg.length() - comparableRoot.length();) {
-            if (comparableArg.regionMatches(windows, i, comparableRoot, 0, comparableRoot.length())) {
+            if (isPathBoundaryBefore(comparableArg, i)
+                    && comparableArg.regionMatches(windows, i, comparableRoot, 0, comparableRoot.length())
+                    && isPathBoundaryAfter(comparableArg, i + comparableRoot.length())) {
                 result.append(arg, start, i).append("$PROJECT_DIR$");
                 i += comparableRoot.length();
                 start = i;
@@ -408,7 +410,7 @@ public final class IdeaRunConfigGenerator {
 
     public static String makePortable(String p, File rootDir) {
         if (p == null) return "";
-        String rootPath = rootDir.getAbsolutePath().replace('\\', '/');
+        String rootPath = trimTrailingSlash(rootDir.getAbsolutePath().replace('\\', '/'));
         String norm = p.replace('\\', '/');
         if (rootPath.isEmpty()) return norm;
         // 不能拿 toLowerCase() 副本上的下标去切原串：小写折叠会改变长度（如 U+0130 → 两个码元），
@@ -417,7 +419,9 @@ public final class IdeaRunConfigGenerator {
         int start = 0;
         int scan = 0;
         while (scan <= norm.length() - rootPath.length()) {
-            if (!norm.regionMatches(true, scan, rootPath, 0, rootPath.length())) {
+            if (!isPathBoundaryBefore(norm, scan)
+                    || !norm.regionMatches(true, scan, rootPath, 0, rootPath.length())
+                    || !isPathBoundaryAfter(norm, scan + rootPath.length())) {
                 scan++;
                 continue;
             }
@@ -426,5 +430,28 @@ public final class IdeaRunConfigGenerator {
             start = scan;
         }
         return result.append(norm, start, norm.length()).toString();
+    }
+
+    private static String trimTrailingSlash(String path) {
+        int end = path.length();
+        while (end > 1 && path.charAt(end - 1) == '/') {
+            end--;
+        }
+        return end == path.length() ? path : path.substring(0, end);
+    }
+
+    private static boolean isPathBoundaryBefore(String text, int index) {
+        if (index <= 0) return true;
+        char prev = text.charAt(index - 1);
+        return prev == ':' || prev == '=' || prev == ';' || prev == ','
+                || prev == '"' || prev == '\'' || Character.isWhitespace(prev);
+    }
+
+    private static boolean isPathBoundaryAfter(String text, int afterEnd) {
+        if (afterEnd >= text.length()) return true;
+        char next = text.charAt(afterEnd);
+        return next == '/' || next == '\\' || next == File.pathSeparatorChar
+                || next == ':' || next == ';' || next == ','
+                || next == '"' || next == '\'' || Character.isWhitespace(next);
     }
 }

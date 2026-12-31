@@ -30,4 +30,20 @@ class IdeaRunConfigPortableRootTest {
         assertEquals(other.replace('\\', '/'),
                 IdeaRunConfigGenerator.makePortable(other, projectRoot.toFile()));
     }
+
+    @Test
+    void siblingDirectorySharingRootPrefixIsNotCorrupted() throws Exception {
+        Path projectRoot = Files.createDirectories(root.resolve("app"));
+        Path siblingJar = Files.createDirectories(root.resolve("app-extra").resolve("libs")).resolve("mod.jar");
+        String siblingPath = siblingJar.toString();
+
+        assertEquals(siblingPath.replace('\\', '/'),
+                IdeaRunConfigGenerator.makePortable(siblingPath, projectRoot.toFile()));
+
+        String arg = "-javaagent:" + projectRoot.resolve(".gradle/remold/remold-agent.jar")
+                + "=" + projectRoot.resolve("build/classes") + java.io.File.pathSeparator + siblingPath;
+        String portable = IdeaRunConfigGenerator.makePortableArgument(arg, projectRoot.toFile());
+        assertEquals("-javaagent:$PROJECT_DIR$/.gradle/remold/remold-agent.jar=$PROJECT_DIR$/build/classes"
+                + java.io.File.pathSeparator + siblingPath, portable);
+    }
 }

@@ -107,4 +107,41 @@ class GradlePluginGuardFixesTest {
         };
         assertEquals("-Dfoo=bar", IdeaRunConfigGenerator.makePortableArgument("-Dfoo=bar", emptyRoot));
     }
+
+    @Test
+    void explicitPluginJarIsPassedEvenWithoutNamedPlugins(@TempDir Path tempDir) throws Exception {
+        File agentJar = TestAgentJars.current(tempDir.toFile(), "0.3.0", "remold-agent.jar");
+        Path customPlugin = tempDir.resolve("custom-remold-plugin.jar");
+        Files.writeString(customPlugin, "dummy-plugin-jar", StandardCharsets.UTF_8);
+
+        Project project = ProjectBuilder.builder().withProjectDir(tempDir.toFile()).build();
+        project.getPluginManager().apply("java");
+
+        RemoldExtension ext = new RemoldExtension();
+        ext.setMainClass("com.example.Main");
+        ext.setAgentJar(agentJar.getAbsolutePath());
+        ext.pluginJar(customPlugin.toFile());
+
+        RemoldResolvedConfig resolved = new RemoldConfigResolver().resolve(project, ext);
+        boolean hasPluginJarsArg = resolved.getJvmArgs().stream()
+                .anyMatch(a -> a.startsWith("-Dremold.plugin.jars=") && a.contains("custom-remold-plugin.jar"));
+        assertTrue(hasPluginJarsArg,
+                "Explicit pluginJar(...) must emit -Dremold.plugin.jars even when plugins(...) is empty; got: "
+                        + resolved.getJvmArgs());
+    }
+
+    @Test
+    void downloadUrlsDoNotDuplicateVPrefixWhenVersionStartsWithV() {
+        List<String> agentUrls = RemoldConfigResolver.agentDownloadUrls("v0.3.0");
+        assertTrue(agentUrls.stream().noneMatch(u -> u.contains("/vv")),
+                "Agent download URLs must not contain double vv prefix: " + agentUrls);
+        assertEquals("https://github.com/I-hope1/Remold/releases/download/v0.3.0/remold-agent.jar",
+                agentUrls.get(0));
+
+        List<String> pluginUrls = RemoldConfigResolver.pluginDownloadUrls("arc", "v0.3.0");
+        assertTrue(pluginUrls.stream().noneMatch(u -> u.contains("/vv")),
+                "Plugin download URLs must not contain double vv prefix: " + pluginUrls);
+        assertEquals("https://github.com/I-hope1/Remold/releases/download/v0.3.0/remold-plugin-arc-0.3.0.jar",
+                pluginUrls.get(0));
+    }
 }

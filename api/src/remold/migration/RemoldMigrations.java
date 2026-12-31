@@ -32,6 +32,7 @@ public final class RemoldMigrations {
 		private final MigrationKey key;
 		private final MigrationFunction function;
 		private final MigrationConfig config;
+		private final AtomicBoolean active = new AtomicBoolean(true);
 
 		private RegisteredMigration(String className, MigrationKey key,
 		                            MigrationFunction function, MigrationConfig config) {
@@ -89,17 +90,16 @@ public final class RemoldMigrations {
 			}
 			list.add(entry);
 		}
-		final AtomicBoolean active = new AtomicBoolean(true);
 		final WeakReference<ClassLoader> weakKey = new WeakReference<ClassLoader>(mapKey);
 		return new MigrationHandle() {
 			@Override
 			public boolean isActive() {
-				return active.get();
+				return entry.active.get() && weakKey.get() != null;
 			}
 
 			@Override
 			public void close() {
-				if (!active.compareAndSet(true, false)) return;
+				if (!entry.active.compareAndSet(true, false)) return;
 				ClassLoader k = weakKey.get();
 				if (k == null) return;
 				synchronized (LOCK) {
@@ -140,7 +140,15 @@ public final class RemoldMigrations {
 	public static void clearForLoader(ClassLoader loader) {
 		ClassLoader mapKey = loader == null ? BOOTSTRAP_SENTINEL : loader;
 		synchronized (LOCK) {
-			REGISTRY.remove(mapKey);
+			Map<String, List<RegisteredMigration>> removed = REGISTRY.remove(mapKey);
+			if (removed != null) {
+				for (List<RegisteredMigration> list : removed.values()) {
+					if (list == null) continue;
+					for (RegisteredMigration entry : list) {
+						entry.active.set(false);
+					}
+				}
+			}
 		}
 	}
 }

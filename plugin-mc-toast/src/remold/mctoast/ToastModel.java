@@ -101,15 +101,24 @@ public final class ToastModel {
 		if (mixins == null || mixins.isEmpty()) {
 			return null;
 		}
-		if (mixins.size() == 1) {
-			return formatSingleMixin(mixins.get(0));
+		List<MixinChange> nonNull = new ArrayList<>(mixins.size());
+		for (MixinChange mixin : mixins) {
+			if (mixin != null) {
+				nonNull.add(mixin);
+			}
+		}
+		if (nonNull.isEmpty()) {
+			return null;
+		}
+		if (nonNull.size() == 1) {
+			return formatSingleMixin(nonNull.get(0));
 		}
 		int uniqueAdded = 0;
 		int uniqueRemoved = 0;
 		int injectAdded = 0;
 		int injectRemoved = 0;
 		boolean deltaKnown = true;
-		for (MixinChange mixin : mixins) {
+		for (MixinChange mixin : nonNull) {
 			if (!mixin.isDeltaKnown()) {
 				deltaKnown = false;
 				continue;
@@ -120,12 +129,12 @@ public final class ToastModel {
 			injectRemoved += mixin.getInjectHandlersRemoved();
 		}
 		if (!deltaKnown) {
-			return "Mixins (" + mixins.size() + "): delta unknown";
+			return "Mixins (" + nonNull.size() + "): delta unknown";
 		}
 		String delta = formatDelta(uniqueAdded, uniqueRemoved, injectAdded, injectRemoved);
 		return delta == null
-			? "Mixins (" + mixins.size() + "): no member delta"
-			: "Mixins (" + mixins.size() + "): " + delta;
+			? "Mixins (" + nonNull.size() + "): no member delta"
+			: "Mixins (" + nonNull.size() + "): " + delta;
 	}
 
 	private static String formatSingleMixin(MixinChange mixin) {
@@ -197,8 +206,11 @@ public final class ToastModel {
 		if (className == null || className.isEmpty()) {
 			return "?";
 		}
-		int dot = className.lastIndexOf('.');
-		return dot < 0 ? className : className.substring(dot + 1);
+		int sep = Math.max(className.lastIndexOf('.'), className.lastIndexOf('/'));
+		if (sep < 0) {
+			return className;
+		}
+		return sep == className.length() - 1 ? "?" : className.substring(sep + 1);
 	}
 
 	private static String joinLimited(List<String> values, int limit) {

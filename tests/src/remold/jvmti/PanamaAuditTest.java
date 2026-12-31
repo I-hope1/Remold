@@ -8,9 +8,15 @@ import java.io.*;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.WeakReference;
+import com.sun.jdi.LongValue;
+import com.sun.jdi.ReferenceType;
+import com.sun.jdi.ThreadReference;
+import com.sun.jdi.VirtualMachine;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.util.concurrent.atomic.AtomicReference;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -290,6 +296,219 @@ class PanamaAuditTest {
 				created = null;
 			}
 			assertTrue(awaitCleared(ctorWeak), "newObject leaked JNI local reference");
+		}
+	}
+
+	@Test
+	void crashVariableInterceptorCloseAllReleasesAllFrameGlobalRefs() throws Exception {
+		assertDoesNotThrow(() -> CrashVariableInterceptor.closeAll(null));
+		try (Arena arena = Arena.ofConfined()) {
+			JNIEnv env = JNIEnv.getInstance(arena);
+			GlobalRef ref1 = env.JavaObjectToJObject(new Object());
+			GlobalRef ref2 = env.JavaObjectToJObject(new Object());
+			FrameLocals f1 = new FrameLocals("com/example/A", 1L, "m1", "()V", 0, 0L,
+			 List.of(new LocalVariable("a", "Ljava/lang/Object;", 0, ref1, 1)));
+			FrameLocals f2 = new FrameLocals("com/example/B", 2L, "m2", "()V", 1, 0L,
+			 List.of(new LocalVariable("b", "Ljava/lang/Object;", 0, ref2, 2)));
+
+			List<FrameLocals> frames = new ArrayList<>();
+			frames.add(f1);
+			frames.add(null);
+			frames.add(f2);
+			CrashVariableInterceptor.closeAll(frames);
+
+			assertTrue(ref1.isClosed(), "First frame GlobalRef should be closed");
+			assertTrue(ref2.isClosed(), "Second frame GlobalRef should be closed");
+		}
+	}
+
+	@Test
+	void jdwpClientRejectsMalformedIdSizesThreadCountAndStringLength() throws Exception {
+		// 1. Truncated IDSizes reply
+		try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+			ExecutorService exec = Executors.newSingleThreadExecutor();
+			try {
+				Future<?> serverTask = exec.submit(() -> {
+					try (Socket s = server.accept()) {
+						DataInputStream in = new DataInputStream(s.getInputStream());
+						DataOutputStream out = new DataOutputStream(s.getOutputStream());
+						byte[] hs = new byte[14];
+						in.readFully(hs);
+						out.write(hs);
+						out.flush();
+						int id1 = readCommandId(in);
+						writeReply(out, id1, new byte[8]); // < 20 bytes
+					} catch (IOException ignored) { }
+				});
+				IOException ex = assertThrows(IOException.class, () -> new JdwpClient("127.0.0.1", server.getLocalPort()));
+				assertTrue(ex.getMessage().contains("Truncated JDWP IDSizes"));
+				serverTask.get(5, TimeUnit.SECONDS);
+			} finally {
+				exec.shutdownNow();
+			}
+		}
+
+		// 2. Oversized thread count in AllThreads reply
+		try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+			ExecutorService exec = Executors.newSingleThreadExecutor();
+			try {
+				Future<?> serverTask = exec.submit(() -> {
+					try (Socket s = server.accept()) {
+						DataInputStream in = new DataInputStream(s.getInputStream());
+						DataOutputStream out = new DataOutputStream(s.getOutputStream());
+						byte[] hs = new byte[14];
+						in.readFully(hs);
+						out.write(hs);
+						out.flush();
+						int id1 = readCommandId(in);
+						ByteBuffer idSizes = ByteBuffer.allocate(20);
+						idSizes.putInt(8).putInt(8).putInt(8).putInt(8).putInt(8);
+						writeReply(out, id1, idSizes.array());
+
+						int id2 = readCommandId(in);
+						ByteBuffer badCount = ByteBuffer.allocate(4);
+						badCount.putInt(1_000_000); // claims 1M threads with 0 trailing bytes
+						writeReply(out, id2, badCount.array());
+					} catch (IOException ignored) { }
+				});
+				try (JdwpClient client = new JdwpClient("127.0.0.1", server.getLocalPort())) {
+					IOException ex = assertThrows(IOException.class, () -> client.allThreads((n, id) -> { }));
+					assertTrue(ex.getMessage().contains("Invalid JDWP thread count"));
+				}
+				serverTask.get(5, TimeUnit.SECONDS);
+			} finally {
+				exec.shutdownNow();
+			}
+		}
+
+		// 3. Oversized string length in ThreadReference.Name reply
+		try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+			ExecutorService exec = Executors.newSingleThreadExecutor();
+			try {
+				Future<?> serverTask = exec.submit(() -> {
+					try (Socket s = server.accept()) {
+						DataInputStream in = new DataInputStream(s.getInputStream());
+						DataOutputStream out = new DataOutputStream(s.getOutputStream());
+						byte[] hs = new byte[14];
+						in.readFully(hs);
+						out.write(hs);
+						out.flush();
+						int id1 = readCommandId(in);
+						ByteBuffer idSizes = ByteBuffer.allocate(20);
+						idSizes.putInt(8).putInt(8).putInt(8).putInt(8).putInt(8);
+						writeReply(out, id1, idSizes.array());
+
+						int id2 = readCommandId(in);
+						ByteBuffer allThreads = ByteBuffer.allocate(12);
+						allThreads.putInt(1).putLong(7L);
+						writeReply(out, id2, allThreads.array());
+
+						int id3 = readCommandId(in);
+						ByteBuffer badStr = ByteBuffer.allocate(6);
+						badStr.putInt(500).put((byte) 'a').put((byte) 'b');
+						writeReply(out, id3, badStr.array());
+					} catch (IOException ignored) { }
+				});
+				try (JdwpClient client = new JdwpClient("127.0.0.1", server.getLocalPort())) {
+					IOException ex = assertThrows(IOException.class, () -> client.allThreads((n, id) -> { }));
+					assertTrue(ex.getMessage().contains("Invalid JDWP string length"));
+				}
+				serverTask.get(5, TimeUnit.SECONDS);
+			} finally {
+				exec.shutdownNow();
+			}
+		}
+	}
+
+	@Test
+	void stackCaptureThreadIdDoesNotCacheNegativeAndInvalidateVmClearsState() throws Exception {
+		long uniqueId = 987654321L;
+		com.sun.jdi.Field tidField = (com.sun.jdi.Field) Proxy.newProxyInstance(
+		 com.sun.jdi.Field.class.getClassLoader(),
+		 new Class<?>[]{com.sun.jdi.Field.class},
+		 (proxy, method, args) -> null);
+		ReferenceType refType = (ReferenceType) Proxy.newProxyInstance(
+		 ReferenceType.class.getClassLoader(),
+		 new Class<?>[]{ReferenceType.class},
+		 (proxy, method, args) -> "fieldByName".equals(method.getName()) ? tidField : null);
+		AtomicReference<Object> currentValue = new AtomicReference<>(null);
+		ThreadReference tr = (ThreadReference) Proxy.newProxyInstance(
+		 ThreadReference.class.getClassLoader(),
+		 new Class<?>[]{ThreadReference.class},
+		 (proxy, method, args) -> switch (method.getName()) {
+			 case "uniqueID" -> uniqueId;
+			 case "referenceType" -> refType;
+			 case "getValue" -> currentValue.get();
+			 default -> null;
+		 });
+		LongValue validTid = (LongValue) Proxy.newProxyInstance(
+		 LongValue.class.getClassLoader(),
+		 new Class<?>[]{LongValue.class},
+		 (proxy, method, args) -> "value".equals(method.getName()) ? 777L : null);
+
+		// First call: getValue returns null -> should return -1 without throwing and without poisoning cache
+		assertEquals(-1L, StackCapture.threadID(tr));
+
+		// Second call: getValue returns LongValue(777) -> should resolve and cache 777
+		currentValue.set(validTid);
+		assertEquals(777L, StackCapture.threadID(tr));
+
+		// Verify invalidateVM clears cachedVM and threadIDs only when matching
+		Field cachedVmField = StackCapture.class.getDeclaredField("cachedVM");
+		cachedVmField.setAccessible(true);
+		VirtualMachine fakeVm = (VirtualMachine) Proxy.newProxyInstance(
+		 VirtualMachine.class.getClassLoader(),
+		 new Class<?>[]{VirtualMachine.class},
+		 (proxy, method, args) -> null);
+		VirtualMachine otherVm = (VirtualMachine) Proxy.newProxyInstance(
+		 VirtualMachine.class.getClassLoader(),
+		 new Class<?>[]{VirtualMachine.class},
+		 (proxy, method, args) -> null);
+		Object prevVm = cachedVmField.get(null);
+		try {
+			cachedVmField.set(null, fakeVm);
+			StackCapture.invalidateVM(otherVm);
+			assertSame(fakeVm, cachedVmField.get(null));
+
+			StackCapture.invalidateVM(fakeVm);
+			assertNull(cachedVmField.get(null));
+
+			// Cache cleared: null value should again return -1 instead of stale 777
+			currentValue.set(null);
+			assertEquals(-1L, StackCapture.threadID(tr));
+		} finally {
+			cachedVmField.set(null, prevVm);
+		}
+	}
+
+	@Test
+	void jvmtiEnvWalkAndCatchClassCheckWorkWithoutLeaking() throws Exception {
+		JVMTIEnv jvmti = JVMTIEnv.getInstance();
+		List<String> frames = new ArrayList<>();
+		jvmti.walkThreadFrames(MemorySegment.NULL, 8, 1, (cls, method, sig, thisAddr) -> {
+			frames.add(cls + "." + method);
+			return true;
+		});
+		assertFalse(frames.isEmpty(), "JVMTI walkThreadFrames should observe active stack frames");
+		assertTrue(frames.stream().anyMatch(f -> f.contains("PanamaAuditTest")),
+		 "Observed frames should include PanamaAuditTest, got: " + frames);
+
+		try (Arena arena = Arena.ofConfined()) {
+			List<FrameLocals> captured = jvmti.captureThreadLocals(MemorySegment.NULL, 8, 1);
+			try {
+				assertFalse(captured.isEmpty(), "captureThreadLocals should return stack frames");
+				FrameLocals selfFrame = captured.stream()
+				 .filter(f -> f.className().contains("PanamaAuditTest"))
+				 .findFirst()
+				 .orElseThrow();
+				MemorySegment mid = MemorySegment.ofAddress(selfFrame.methodID());
+				assertTrue(CrashVariableInterceptor.isCatchMethodInClass(
+				 arena, jvmti, mid, "remold/jvmti/PanamaAuditTest"));
+				assertFalse(CrashVariableInterceptor.isCatchMethodInClass(
+				 arena, jvmti, mid, "java/lang/String"));
+			} finally {
+				CrashVariableInterceptor.closeAll(captured);
+			}
 		}
 	}
 

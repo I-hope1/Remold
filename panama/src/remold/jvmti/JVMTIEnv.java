@@ -674,16 +674,20 @@ public class JVMTIEnv {
 									if (err == JVMTI_ERROR_NONE) {
 										MemorySegment localRef = out.get(ValueLayout.ADDRESS, 0);
 										if (localRef.address() != 0L) {
-											MemorySegment ref = jniEnv.NewGlobalRef(localRef);
 											try {
-												hash = jniEnv.identityHashCode(ref);
-												if ("Ljava/lang/String;".equals(v.sig)) {
-													value = jniEnv.jObjectToJavaObject(ref);
-												} else {
-													value = LocalVariable.SLOT;
+												MemorySegment ref = jniEnv.NewGlobalRef(localRef);
+												try {
+													hash = jniEnv.identityHashCode(ref);
+													if ("Ljava/lang/String;".equals(v.sig)) {
+														value = jniEnv.jObjectToJavaObject(ref);
+													} else {
+														value = LocalVariable.SLOT;
+													}
+												} finally {
+													jniEnv.DeleteGlobalRef(ref);
 												}
 											} finally {
-												jniEnv.DeleteGlobalRef(ref);
+												jniEnv.DeleteLocalRef(localRef);
 											}
 										}
 									}
@@ -808,12 +812,16 @@ public class JVMTIEnv {
 							MemorySegment localRef = out.get(ValueLayout.ADDRESS, 0);
 							if (localRef.address() != 0) {
 								if (jniEnv == null) jniEnv = JNIEnv.getInstance(arena); // 仅在需要时分配
-								// 提升为global ref，避免GC
-								MemorySegment globalRef = jniEnv.NewGlobalRef(localRef);
 								try {
-									thisAddress = jniEnv.identityHashCode(globalRef) & 0xFFFFFFFFL;
+									// 提升为global ref，避免GC
+									MemorySegment globalRef = jniEnv.NewGlobalRef(localRef);
+									try {
+										thisAddress = jniEnv.identityHashCode(globalRef) & 0xFFFFFFFFL;
+									} finally {
+										jniEnv.DeleteGlobalRef(globalRef);
+									}
 								} finally {
-									jniEnv.DeleteGlobalRef(globalRef);
+									jniEnv.DeleteLocalRef(localRef);
 								}
 							}
 						}
@@ -872,12 +880,16 @@ public class JVMTIEnv {
 						if (err == JVMTI_ERROR_NONE) {
 							MemorySegment localRef = out.get(ValueLayout.ADDRESS, 0);
 							if (localRef.address() != 0) {
-								// 提升为global ref，避免GC
-								MemorySegment globalRef = jniEnv.NewGlobalRef(localRef);
 								try {
-									thisAddress = jniEnv.identityHashCode(globalRef) & 0xFFFFFFFFL;
+									// 提升为global ref，避免GC
+									MemorySegment globalRef = jniEnv.NewGlobalRef(localRef);
+									try {
+										thisAddress = jniEnv.identityHashCode(globalRef) & 0xFFFFFFFFL;
+									} finally {
+										jniEnv.DeleteGlobalRef(globalRef);
+									}
 								} finally {
-									jniEnv.DeleteGlobalRef(globalRef);
+									jniEnv.DeleteLocalRef(localRef);
 								}
 							}
 						}
@@ -940,7 +952,13 @@ public class JVMTIEnv {
 			rc = getMethodDeclaringClass(methodId, classOut);
 			if (rc == JVMTI_ERROR_NONE) {
 				MemorySegment jclass = classOut.get(ValueLayout.ADDRESS, 0);
-				className = fetchClassSig(arena, jclass);
+				if (jclass.address() != 0L) {
+					try {
+						className = fetchClassSig(arena, jclass);
+					} finally {
+						JNIEnv.getInstance(arena).DeleteLocalRef(jclass);
+					}
+				}
 			}
 
 			// -- GetMethodModifiers --

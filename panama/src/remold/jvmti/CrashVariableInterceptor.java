@@ -85,11 +85,11 @@ public class CrashVariableInterceptor {
 				THROWABLE_REF.set(new WeakReference<>(root));
 
 				var locals = JVMTIEnv.getInstance().captureThreadLocals(MemorySegment.NULL, 32, 3);
-				sb.setLength(0);
-				sb.append(th.getClass().getName()).append(": ").append(th.getMessage()).append('\n');
-				boolean isFirstFrame = false;
-				for (FrameLocals frame : locals) {
-					try (frame) {
+				try {
+					sb.setLength(0);
+					sb.append(th.getClass().getName()).append(": ").append(th.getMessage()).append('\n');
+					boolean isFirstFrame = false;
+					for (FrameLocals frame : locals) {
 						if (frame.methodID() == method.address()) isFirstFrame = true;
 						if (!isFirstFrame) continue;
 
@@ -120,8 +120,10 @@ public class CrashVariableInterceptor {
 							sb.append('\n');
 						}
 					}
+					System.out.println(sb);
+				} finally {
+					closeAll(locals);
 				}
-				System.out.println(sb);
 				/* StackCapture.captureInto(jniEnv, Thread.currentThread(), ((className, methodName, methodSig, thisAddress) -> {
 					System.out.println(methodSig);
 				})); */
@@ -167,11 +169,26 @@ public class CrashVariableInterceptor {
 			MemorySegment classOut = arena.allocate(ValueLayout.ADDRESS);
 			int           rc       = jvmtiEnv.getMethodDeclaringClass(catchMethod, classOut);
 			if (rc != JVMTI_ERROR_NONE) return false;
-			MemorySegment declaringClass  = classOut.get(ValueLayout.ADDRESS, 0);
-			String        actualSignature = jvmtiEnv.fetchClassSig(arena, declaringClass);
-			return targetClassSignature.equals(actualSignature);
+			MemorySegment declaringClass = classOut.get(ValueLayout.ADDRESS, 0);
+			if (declaringClass.address() == 0L) return false;
+			try {
+				String actualSignature = jvmtiEnv.fetchClassSig(arena, declaringClass);
+				return targetClassSignature.equals(actualSignature);
+			} finally {
+				JNIEnv.getInstance(arena).DeleteLocalRef(declaringClass);
+			}
 		} catch (Throwable t) {
 			return false;
+		}
+	}
+
+	static void closeAll(Iterable<FrameLocals> frames) {
+		if (frames == null) return;
+		for (FrameLocals frame : frames) {
+			if (frame == null) continue;
+			try {
+				frame.close();
+			} catch (Throwable ignored) { }
 		}
 	}
 	/* public static boolean isBoxClass(Class<?> c) {

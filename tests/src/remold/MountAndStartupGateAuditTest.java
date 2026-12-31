@@ -7,6 +7,7 @@ import java.lang.ref.WeakReference;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
@@ -75,6 +76,30 @@ class MountAndStartupGateAuditTest {
 			} else {
 				MountManager.rootToLoader.put(normalizedRoot, prevBinding);
 			}
+		}
+	}
+
+	@Test
+	void mountManagerPrefersMostSpecificOverlappingRoot(@TempDir Path tempDir) {
+		Path broad = tempDir.resolve("build").toAbsolutePath().normalize();
+		Path nested = broad.resolve("classes/java/main");
+		Path classFile = nested.resolve("pkg/Foo.class");
+		var previous = new ArrayList<>(RemoldAgent.activeWatchDirs);
+		try {
+			RemoldAgent.activeWatchDirs.clear();
+			RemoldAgent.activeWatchDirs.add(broad);
+			RemoldAgent.activeWatchDirs.add(nested);
+			assertEquals(nested, MountManager.findMatchingRoot(classFile),
+				"an ancestor registered first must not hide the classpath root");
+
+			RemoldAgent.activeWatchDirs.clear();
+			RemoldAgent.activeWatchDirs.add(nested);
+			RemoldAgent.activeWatchDirs.add(broad);
+			assertEquals(nested, MountManager.findMatchingRoot(classFile));
+			assertEquals(broad, MountManager.findMatchingRoot(broad.resolve("other/Foo.class")));
+		} finally {
+			RemoldAgent.activeWatchDirs.clear();
+			RemoldAgent.activeWatchDirs.addAll(previous);
 		}
 	}
 

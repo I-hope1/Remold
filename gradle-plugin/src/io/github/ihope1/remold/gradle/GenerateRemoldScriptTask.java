@@ -188,8 +188,15 @@ public abstract class GenerateRemoldScriptTask extends DefaultTask {
                 + "\"\nif [ ! -f \"$JAVA_EXE\" ]; then\n    JAVA_EXE=\"java\"\nfi\nexec \"$JAVA_EXE\" \"@$DIR/remold/remold.args\" \"$@\"\n";
         try {
             Files.write(shFile.toPath(), shContent.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            // Swallowing this used to end the task with the "Generated native launch script" banner while
+            // nothing had been written; the .bat branch above already fails the build the same way.
+            throw new GradleException("[Remold] Failed to write shell script: " + shFile.getAbsolutePath(), e);
+        }
+        try {
             shFile.setExecutable(true, false);
-        } catch (Exception ignored) {
+        } catch (RuntimeException ignored) {
+            // Best effort: some file systems do not support the executable bit.
         }
 
         getLogger().lifecycle("[Remold] Generated native launch script:");

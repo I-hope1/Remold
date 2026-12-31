@@ -1,6 +1,9 @@
 package remold.migration;
 
 import org.junit.jupiter.api.Test;
+import remold.HotswapBatchReport;
+
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -78,5 +81,49 @@ class MigrationApiAuditTest {
 			() -> MigrationReport.builder("com.example.Demo", null)
 		);
 		assertTrue(ex.getMessage().contains("status"));
+	}
+
+	@Test
+	void clearForLoaderMarksExistingMigrationHandlesInactive() {
+		ClassLoader loader = new ClassLoader(null) { };
+		MigrationKey key = MigrationKey.of("schema-v1", "schema-v2");
+		MigrationHandle handle = RemoldMigrations.register(
+			loader,
+			"com.example.ClearHandleProbe",
+			key,
+			(snap, ctx) -> MigrationResult.empty()
+		);
+		try {
+			assertTrue(handle.isActive());
+			assertEquals(1, RemoldMigrations.lookup(loader, "com.example.ClearHandleProbe").size());
+
+			RemoldMigrations.clearForLoader(loader);
+
+			assertFalse(handle.isActive(), "clearForLoader must mark evicted handles inactive");
+			assertTrue(RemoldMigrations.lookup(loader, "com.example.ClearHandleProbe").isEmpty());
+		} finally {
+			handle.close();
+		}
+	}
+
+	@Test
+	void mixinChangeZeroesDeltaFieldsWhenDeltaIsUnknown() {
+		HotswapBatchReport.MixinChange unknown = new HotswapBatchReport.MixinChange(
+			"com.example.DemoMixin",
+			false,
+			3, 2, 4, 1,
+			5, 6,
+			List.of("fieldA"),
+			List.of("onTick")
+		);
+		assertFalse(unknown.isDeltaKnown());
+		assertEquals(0, unknown.getUniqueFieldsAdded());
+		assertEquals(0, unknown.getUniqueFieldsRemoved());
+		assertEquals(0, unknown.getInjectHandlersAdded());
+		assertEquals(0, unknown.getInjectHandlersRemoved());
+		assertTrue(unknown.getAddedUniqueFields().isEmpty());
+		assertTrue(unknown.getAddedInjectHandlers().isEmpty());
+		assertEquals(5, unknown.getUniqueFieldCount());
+		assertEquals(6, unknown.getInjectHandlerCount());
 	}
 }

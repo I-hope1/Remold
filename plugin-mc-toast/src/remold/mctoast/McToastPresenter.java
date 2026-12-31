@@ -480,7 +480,7 @@ public final class McToastPresenter {
 
 		DrawApi drawApi(Class<?> contextClass, Class<?> fontClass) {
 			DrawApi api = this.drawApi;
-			if (api != null) {
+			if (api != null && api.matches(contextClass, fontClass)) {
 				return api;
 			}
 			Method fill = findMethod(contextClass, new String[] { "fill" },
@@ -499,7 +499,7 @@ public final class McToastPresenter {
 				}
 				drawTextHasShadow = false;
 			}
-			api = new DrawApi(fill, drawText, drawTextHasShadow);
+			api = new DrawApi(contextClass, fontClass, fill, drawText, drawTextHasShadow);
 			this.drawApi = api;
 			return api;
 		}
@@ -525,27 +525,35 @@ public final class McToastPresenter {
 
 		FontApi fontApi(Class<?> fontClass) {
 			FontApi api = this.fontApi;
-			if (api != null) {
+			if (api != null && api.matches(fontClass)) {
 				return api;
 			}
 			Method width = findMethod(fontClass, new String[] { "getWidth", "width" }, String.class);
 			Method trim = findMethod(fontClass, new String[] { "trimToWidth", "plainSubstrByWidth" },
 				String.class, int.class);
-			api = new FontApi(width, trim);
+			api = new FontApi(fontClass, width, trim);
 			this.fontApi = api;
 			return api;
 		}
 	}
 
 	private static final class DrawApi {
+		final Class<?> contextClass;
+		final Class<?> fontClass;
 		final Method fill;
 		final Method drawText;
 		final boolean drawTextHasShadow;
 
-		DrawApi(Method fill, Method drawText, boolean drawTextHasShadow) {
+		DrawApi(Class<?> contextClass, Class<?> fontClass, Method fill, Method drawText, boolean drawTextHasShadow) {
+			this.contextClass = contextClass;
+			this.fontClass = fontClass;
 			this.fill = fill;
 			this.drawText = drawText;
 			this.drawTextHasShadow = drawTextHasShadow;
+		}
+
+		boolean matches(Class<?> ctxCls, Class<?> fntCls) {
+			return this.contextClass == ctxCls && this.fontClass == fntCls;
 		}
 
 		void fill(Object ctx, int x1, int y1, int x2, int y2, int color) throws Exception {
@@ -567,12 +575,18 @@ public final class McToastPresenter {
 	}
 
 	private static final class FontApi {
+		final Class<?> fontClass;
 		final Method getWidth;
 		final Method trimToWidth;
 
-		FontApi(Method getWidth, Method trimToWidth) {
+		FontApi(Class<?> fontClass, Method getWidth, Method trimToWidth) {
+			this.fontClass = fontClass;
 			this.getWidth = getWidth;
 			this.trimToWidth = trimToWidth;
+		}
+
+		boolean matches(Class<?> fntCls) {
+			return this.fontClass == fntCls;
 		}
 
 		String trim(Object font, String text, int maxWidth) {
@@ -710,12 +724,14 @@ public final class McToastPresenter {
 		private void renderCardSafely(Object drawContext, Object font) {
 			try {
 				renderCard(drawContext, font, this.model);
-			} catch (Exception e) {
+			} catch (Throwable e) {
 				// draw/render happens after the scheduled add, on the host render thread.
-				// Hide this card rather than propagating a rendering error into the host.
+				// Hide this card rather than propagating a rendering error (including LinkageError) into the host.
 				this.renderFailed = true;
 				this.visibility = binding.hideVisibility;
-				warnOnce("Failed to render HotSwap Toast: " + e);
+				Throwable cause = (e instanceof java.lang.reflect.InvocationTargetException && e.getCause() != null)
+					? e.getCause() : e;
+				warnOnce("Failed to render HotSwap Toast: " + cause);
 			}
 		}
 

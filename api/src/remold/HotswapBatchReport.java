@@ -132,14 +132,14 @@ public final class HotswapBatchReport {
 		                   List<String> addedUniqueFields, List<String> addedInjectHandlers) {
 			this.mixinClass = mixinClass;
 			this.deltaKnown = deltaKnown;
-			this.uniqueFieldsAdded = nonNegative(uniqueFieldsAdded);
-			this.uniqueFieldsRemoved = nonNegative(uniqueFieldsRemoved);
-			this.injectHandlersAdded = nonNegative(injectHandlersAdded);
-			this.injectHandlersRemoved = nonNegative(injectHandlersRemoved);
+			this.uniqueFieldsAdded = deltaKnown ? nonNegative(uniqueFieldsAdded) : 0;
+			this.uniqueFieldsRemoved = deltaKnown ? nonNegative(uniqueFieldsRemoved) : 0;
+			this.injectHandlersAdded = deltaKnown ? nonNegative(injectHandlersAdded) : 0;
+			this.injectHandlersRemoved = deltaKnown ? nonNegative(injectHandlersRemoved) : 0;
 			this.uniqueFieldCount = nonNegative(uniqueFieldCount);
 			this.injectHandlerCount = nonNegative(injectHandlerCount);
-			this.addedUniqueFields = immutableCopy(addedUniqueFields);
-			this.addedInjectHandlers = immutableCopy(addedInjectHandlers);
+			this.addedUniqueFields = deltaKnown ? immutableCopy(addedUniqueFields) : Collections.emptyList();
+			this.addedInjectHandlers = deltaKnown ? immutableCopy(addedInjectHandlers) : Collections.emptyList();
 		}
 
 		public String getMixinClass() {

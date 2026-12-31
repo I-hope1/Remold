@@ -27,6 +27,13 @@ public final class IdeaRunConfigGenerator {
         return generate(project.getRootDir(), project.getName(), conf, shouldAutoDeploy, isLoom);
     }
 
+    /**
+     * Generates {@code .idea/runConfigurations/Run_with_Remold.xml} and merges the Remold JVM arguments
+     * into the existing Fabric Loom run configurations.
+     *
+     * @return the written configuration file, or {@code null} when it could not be written - callers must
+     *         not report a ready run configuration in that case
+     */
     public static File generate(File rootDir, String projectName, RemoldResolvedConfig conf, boolean shouldAutoDeploy, boolean isLoom) {
         File ideaRunDir = new File(rootDir, ".idea/runConfigurations");
         if (!ideaRunDir.exists()) {
@@ -116,14 +123,18 @@ public final class IdeaRunConfigGenerator {
         }
         sb.append("</component>\n");
 
+        boolean written = true;
         try {
             Files.write(xmlFile.toPath(), sb.toString().getBytes(StandardCharsets.UTF_8));
         } catch (IOException e) {
+            // A failed write must not be reported as a generated configuration: callers log the returned
+            // path and tell the user the run configuration is ready.
+            written = false;
             LOGGER.warn("[Remold] Failed to write " + xmlFile.getAbsolutePath() + ": " + e.getMessage());
         }
 
         syncLoomRunConfigs(rootDir, conf, ideaRunDir);
-        return xmlFile;
+        return written ? xmlFile : null;
     }
 
     public static void syncLoomRunConfigs(Project project, RemoldResolvedConfig conf, File ideaRunDir) {

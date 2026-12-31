@@ -7,8 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- **Fixed（重叠监听目录挂载）**：同时监听父目录和嵌套的类输出目录时，挂载根原先取遍历中第一个匹配项。现在选择最具体的匹配根，避免把构建目录误当作类路径根。
-
 - **Fixed（Fabric 标准 Gradle 输出目录分组）**：`build/classes/<language>/<sourceSet>` 与 `build/resources/<sourceSet>` 原先按不同父目录划分，可能不生成 class path group，或把同语言的不同 source set 错分到同组。现在标准布局按 build 目录和 source set 归组，保留原有非标准目录与既有配置处理。
 
 - **Fixed（IDEA 空 JVM 参数项同步）**：Loom 的 Application/Gradle 运行配置以仅含 `name` 的自闭合 `<option>` 表示空 VM 参数时，原同步逻辑会跳过该项。现在按空参数合并并写入配置，保留既有显式空值、Gradle 任务列表与重复同步幂等性。
@@ -171,6 +169,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   同步）。构建时刻只存在于产物之外，不再作为 stamp 字段。
 - **Note（测试编写）**：仓库的兼容性注解处理器会把 `List.of(<数组变量>)` 的 varargs 展开改写成"单元素列表"，
   运行期抛 `ClassCastException`；新增测试请用显式循环/`Arrays.asList` 拆分，不要写 `List.of(x.split(...))`。
+
+- **Fixed（重叠监听目录挂载）**：同时监听父目录和嵌套的类输出目录时，挂载根原先取遍历中第一个匹配项。现在选择最具体的匹配根，避免把构建目录误当作类路径根。
 
 
 ## [0.3.0] - 2026-12-10

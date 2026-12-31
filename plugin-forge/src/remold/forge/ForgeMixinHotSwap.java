@@ -196,6 +196,41 @@ final class ForgeMixinHotSwap {
 		WORKER.execute(() -> flushPendingTargets(inst));
 	}
 
+	/**
+	 * 从 JVM 已加载类快照中按 {@link remold.ClassCopySelector} 仲裁选出目标类的权威副本。
+	 *
+	 * <p>ModLauncher / NeoForge 宿主加载器与 System/AppClassLoader 可能同时持有同名类副本；
+	 * 必须优先选宿主权威副本而非按遍历顺序覆盖，否则会把裸副本送进重织入链路。</p>
+	 */
+	static Map<String, Class<?>> selectLoadedTargets(Class<?>[] allLoaded, java.util.Collection<String> wantedNames) {
+		Map<String, Class<?>> loaded = new HashMap<>();
+		if (allLoaded == null || wantedNames == null || wantedNames.isEmpty()) {
+			return loaded;
+		}
+		Set<String> wanted = new HashSet<>(wantedNames);
+		Map<String, List<Class<?>>> duplicates = new HashMap<>();
+		for (Class<?> candidate : allLoaded) {
+			if (candidate == null) continue;
+			String name = candidate.getName();
+			if (!wanted.contains(name)) continue;
+			Class<?> previous = loaded.putIfAbsent(name, candidate);
+			if (previous != null && previous != candidate) {
+				duplicates.computeIfAbsent(name, k -> {
+					List<Class<?>> list = new ArrayList<>();
+					list.add(previous);
+					return list;
+				}).add(candidate);
+				loaded.put(name, remold.ClassCopySelector.prefer(previous, candidate));
+			}
+		}
+		for (Map.Entry<String, List<Class<?>>> e : duplicates.entrySet()) {
+			RemoldAgent.warn("[Forge/NeoForge] Multiple loaded copies of " + e.getKey() + " found: "
+				+ remold.ClassCopySelector.describe(e.getValue())
+				+ "; using " + loaded.get(e.getKey()).getClassLoader());
+		}
+		return loaded;
+	}
+
 	private static void flushPendingTargets(InstrumentationHolder inst) {
 		List<String> batch;
 		synchronized (PENDING_LOCK) {
@@ -206,13 +241,7 @@ final class ForgeMixinHotSwap {
 			PENDING.clear();
 		}
 
-		Map<String, Class<?>> loaded = new HashMap<>();
-		Set<String> wanted = new HashSet<>(batch);
-		for (Class<?> candidate : inst.allLoadedClasses()) {
-			if (wanted.contains(candidate.getName())) {
-				loaded.put(candidate.getName(), candidate);
-			}
-		}
+		Map<String, Class<?>> loaded = selectLoadedTargets(inst.allLoadedClasses(), batch);
 
 		for (String name : batch) {
 			Class<?> targetClass = loaded.get(name);

@@ -6,6 +6,7 @@ import remold.util.LibTool;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.lang.reflect.Method;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -235,5 +236,60 @@ public class LibToolTest {
 				assertNotNull(item);
 			}
 		}
+	}
+
+	static final class Slot63Dummy {
+		final String label;
+		Slot63Dummy(String label) { this.label = label; }
+	}
+
+	@Test
+	void nativeBatchScanRejectsArrayTargetsFailClosed() throws Exception {
+		if (!LibTool.initialized()) {
+			LibTool.init();
+		}
+		if (!LibTool.batchScanIsNative()) {
+			return;
+		}
+		// Keep live array instances on the heap so a silent miss is unambiguously distinguishable from fail-closed rejection.
+		String[] liveStrings = new String[]{"remold-array-guard"};
+		int[] liveInts = new int[]{42, 99};
+
+		Method nBatchBits = LibTool.class.getDeclaredMethod("nHasLiveInstancesBatchBits", Class[].class, boolean[].class);
+		nBatchBits.setAccessible(true);
+		boolean[] alive = new boolean[2];
+		int status = (int) nBatchBits.invoke(null, new Class<?>[]{String[].class, int[].class}, alive);
+		assertEquals(103, status, "nHasLiveInstancesBatchBits must reject array classes with JVMTI_ERROR_ILLEGAL_ARGUMENT (103)");
+
+		Method nBatchGet = LibTool.class.getDeclaredMethod("nGetInstancesBatch", Class[].class, long[].class);
+		nBatchGet.setAccessible(true);
+		Object batch = nBatchGet.invoke(null, new Class<?>[]{String[].class, int[].class}, null);
+		assertNull(batch, "nGetInstancesBatch must return null (fail-closed) when array target classes are passed");
+
+		assertEquals(0L, LibTool.taggedObjectCount(), "rejected array batch scan must leave zero JVMTI tags");
+		assertEquals(1, liveStrings.length);
+		assertEquals(2, liveInts.length);
+	}
+
+	@Test
+	void nativeBatchScanSupportsMax64TargetsIncludingBit63() throws Exception {
+		if (!LibTool.initialized()) {
+			LibTool.init();
+		}
+		if (!LibTool.batchScanIsNative()) {
+			return;
+		}
+		Slot63Dummy live63 = new Slot63Dummy("slot-63");
+		Class<?>[] targets = new Class<?>[64];
+		Arrays.fill(targets, EphemeralDummy.class);
+		targets[63] = Slot63Dummy.class;
+
+		Method nBatchGet = LibTool.class.getDeclaredMethod("nGetInstancesBatch", Class[].class, long[].class);
+		nBatchGet.setAccessible(true);
+		Object[] rows = (Object[]) nBatchGet.invoke(null, targets, null);
+		assertNotNull(rows, "nGetInstancesBatch must succeed for k=64 targets");
+		assertEquals(64, rows.length);
+		assertTrue(Arrays.asList((Object[]) rows[63]).contains(live63), "target at index 63 (high bit) must contain its live instance");
+		assertEquals(0L, LibTool.taggedObjectCount(), "k=64 batch scan must leave zero JVMTI tags");
 	}
 }

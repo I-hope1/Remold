@@ -521,6 +521,13 @@ static jvmtiError batchScanInternal(jvmtiEnv* jvmti, JNIEnv* env, jclass* target
         jclass t = targets[i];
         if (!t || !env->IsAssignableFrom(t, obj_clazz)) {
             verdict = JVMTI_ERROR_ILLEGAL_ARGUMENT;
+            continue;
+        }
+        jboolean is_array_class = JNI_FALSE;
+        if (auto e = jvmti->IsArrayClass(t, &is_array_class); e != JVMTI_ERROR_NONE) {
+            verdict = e;
+        } else if (is_array_class) {
+            verdict = JVMTI_ERROR_ILLEGAL_ARGUMENT;
         } else if (env->IsAssignableFrom(class_clazz, t) || env->IsAssignableFrom(obj_array_clazz, t)) {
             verdict = JVMTI_ERROR_NOT_AVAILABLE;
         }
@@ -532,21 +539,9 @@ static jvmtiError batchScanInternal(jvmtiEnv* jvmti, JNIEnv* env, jclass* target
     NativeLockGuard lock(g_heap_mutex);
 
     // ---- 1) 已加载类 → target 掩码（含全部已加载子类/实现类） ----
-    jint class_count = 0;
-    jclass* loaded = nullptr;
-    if (auto e = jvmti->GetLoadedClasses(&class_count, &loaded); e != JVMTI_ERROR_NONE) {
-        return e;
-    }
-    SCOPE_EXIT([&] {
-        if (loaded) {
-            jvmti->Deallocate(reinterpret_cast<unsigned char*>(loaded));
-            loaded = nullptr;
-        }
-    });
-
-    // 已加载类数组里每个 jclass 都是 JNI **局部引用**（大进程动辄上万级）。这里逐轮释放：
-    // 命中的类转成全局引用留下（数量级远小于已加载类总数），未命中的当场 DeleteLocalRef。
-    // 整段再套一层局部帧兜住临时引用，避免频繁热更把局部引用表顶爆。
+    // 已加载类数组里每个 jclass 都是 JNI **局部引用**（大进程动辄上万级）。先压入局部帧再调
+    // GetLoadedClasses，确保所有临时类引用（含中途异常退出时的剩余条目）都归属本帧；循环内仍逐轮
+    // DeleteLocalRef 控制峰值。
     //
     // 关键约束：这层帧**必须只覆盖枚举期**。JVMTI 的 GetObjectsWithTags 返回的 jobject 也是
     // 在「当前帧」里分配的局部引用，若把枚举帧留到函数退出才弹，回收到的对象引用会随帧失效，
@@ -562,6 +557,23 @@ static jvmtiError batchScanInternal(jvmtiEnv* jvmti, JNIEnv* env, jclass* target
         }
     };
     SCOPE_EXIT([&] { popEnumFrame(); });
+
+    jint class_count = 0;
+    jclass* loaded = nullptr;
+    if (auto e = jvmti->GetLoadedClasses(&class_count, &loaded); e != JVMTI_ERROR_NONE) {
+        return e;
+    }
+    SCOPE_EXIT([&] {
+        if (loaded) {
+            if (!enum_frame_open) {
+                for (jint i = 0; i < class_count; ++i) {
+                    if (loaded[i]) env->DeleteLocalRef(loaded[i]);
+                }
+            }
+            jvmti->Deallocate(reinterpret_cast<unsigned char*>(loaded));
+            loaded = nullptr;
+        }
+    });
 
     // 每类掩码按 64 位字扁平存放：mask_words = ceil(k / 64)。存在性探测支持 K > 64，
     // 集合路径仍要求 K ≤ 64（对象 tag 槽位与检索 tag 数都压在 kMaxBatchTargets）。
@@ -908,19 +920,28 @@ getInstancesInternal(jvmtiEnv* jvmti, JNIEnv* env, jclass klass, InstanceQueryTi
                 jobject o = instances ? instances[i] : nullptr;
                 if (o) {
                     const jint b = static_cast<jint>(out_tags[i] - base);
-                    env->SetObjectArrayElement(result, static_cast<jsize>(bucket_pos[b]++), o);
-                    ++idx;
+                    env->SetObjectArrayElement(result, static_cast<jsize>(bucket_pos[b]), o);
+                    if (env->ExceptionCheck()) {
+                        env->ExceptionClear();
+                    } else {
+                        bucket_pos[b]++;
+                        ++idx;
+                    }
                 }
             }
         } else {
             for (jint i = 0; i < collected; ++i) {
                 jobject o = instances ? instances[i] : nullptr;
                 if (o) {
-                    env->SetObjectArrayElement(result, idx++, o);
+                    env->SetObjectArrayElement(result, idx, o);
+                    if (env->ExceptionCheck()) {
+                        env->ExceptionClear();
+                    } else {
+                        ++idx;
+                    }
                 }
             }
         }
-        if (env->ExceptionCheck()) env->ExceptionClear();
     } else {
         const bool direct_clear_inline = (collected <= kTagClearWalkThreshold);
         for (jint i = 0; i < collected; ++i) {
@@ -958,7 +979,9 @@ getInstancesInternal(jvmtiEnv* jvmti, JNIEnv* env, jclass klass, InstanceQueryTi
             if (!tags_cleared) clearTagRange(jvmti, klass, base, used_buckets);
             return std::unexpected(JVMTI_ERROR_OUT_OF_MEMORY);
         }
-        for (jsize i = 0; i < idx; ++i) {
+        jsize write_idx = 0;
+        const jsize scan_limit = can_place_by_bucket ? static_cast<jsize>(collected) : idx;
+        for (jsize i = 0; i < scan_limit && write_idx < idx; ++i) {
             jobject e = env->GetObjectArrayElement(result, i);
             if (env->ExceptionCheck()) {
                 env->ExceptionClear();
@@ -966,8 +989,12 @@ getInstancesInternal(jvmtiEnv* jvmti, JNIEnv* env, jclass klass, InstanceQueryTi
                 continue;
             }
             if (e) {
-                env->SetObjectArrayElement(trimmed, i, e);
-                if (env->ExceptionCheck()) env->ExceptionClear();
+                env->SetObjectArrayElement(trimmed, write_idx, e);
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                } else {
+                    ++write_idx;
+                }
                 env->DeleteLocalRef(e);
             }
         }
@@ -1401,10 +1428,10 @@ JNIEXPORT jobjectArray JNICALL Java_remold_util_LibTool_nGetInstancesBatch(
         if (!out.objects || !out.objects[i]) continue;
         const jlong rel = out.tags ? (out.tags[i] - out.object_tag_base) : -1;
         if (rel < 0 || rel >= static_cast<jlong>(out.active_masks.size())) continue;
-        const jlong mask = out.active_masks[static_cast<size_t>(rel)];
-        slots[static_cast<size_t>(i)] = mask;
+        const uint64_t mask = static_cast<uint64_t>(out.active_masks[static_cast<size_t>(rel)]);
+        slots[static_cast<size_t>(i)] = static_cast<jlong>(mask);
         for (jint t = 0; t < k; ++t) {
-            if ((mask & (jlong{1} << t)) != 0) counts[static_cast<size_t>(t)]++;
+            if ((mask & (uint64_t{1} << t)) != 0) counts[static_cast<size_t>(t)]++;
         }
     }
 
@@ -1432,9 +1459,9 @@ JNIEXPORT jobjectArray JNICALL Java_remold_util_LibTool_nGetInstancesBatch(
     for (jint i = 0; i < out.count; ++i) {
         jobject o = out.objects ? out.objects[i] : nullptr;
         if (!o) continue;
-        const jlong mask = slots[static_cast<size_t>(i)];
+        const uint64_t mask = static_cast<uint64_t>(slots[static_cast<size_t>(i)]);
         for (jint t = 0; t < k; ++t) {
-            if ((mask & (jlong{1} << t)) == 0) continue;
+            if ((mask & (uint64_t{1} << t)) == 0) continue;
             env->SetObjectArrayElement(rows[static_cast<size_t>(t)],
                                        static_cast<jsize>(cursors[static_cast<size_t>(t)]++), o);
             if (env->ExceptionCheck()) {

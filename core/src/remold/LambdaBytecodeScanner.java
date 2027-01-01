@@ -716,10 +716,22 @@ final class LambdaBytecodeScanner {
 		List<String> out = new ArrayList<>(captured.size());
 		if (!isStatic) out.add(RECEIVER_NAME);  // 接收者没有源码名
 		for (int i = 0; i < n; i++) out.add(paramNames[i]);
-		if (!out.isEmpty() && isReceiverType(captured.get(0), owner)) {
-			boolean structural = captureSlots != null && !captureSlots.isEmpty() && !hostIsStatic;
-			boolean receiver = structural ? captureSlots.get(0) == 0 : isReceiverName(out.get(0));
-			if (receiver) out.set(0, RECEIVER_NAME);
+		if (isStatic && !out.isEmpty() && isReceiverType(captured.get(0), owner)) {
+			boolean receiver;
+			if (hostIsStatic) {
+				receiver = false;
+			} else if (captureSlots != null && !captureSlots.isEmpty()) {
+				receiver = captureSlots.get(0) == 0;
+			} else {
+				receiver = isReceiverName(out.get(0));
+			}
+			if (receiver) {
+				out.set(0, RECEIVER_NAME);
+			} else if (RECEIVER_NAME.equals(out.get(0))) {
+				// wrapForParamNames 无法看到宿主静态性与槽号，对无 LVT 的同类型首形参填了 RECEIVER_NAME 占位；
+				// 既然宿主静态或槽号已证伪它不是 this，必须还原为 null（缺 LVT），避免严格门禁与桥接误判。
+				out.set(0, null);
+			}
 		}
 		return out;
 	}
@@ -743,11 +755,17 @@ final class LambdaBytecodeScanner {
 	private static int getReceiverOffset(SyntheticInfo info, String owner) {
 		if (info == null) return 0;
 		if (!info.isStatic()) return 1;
-		if (info.captureNames != null && !info.captureNames.isEmpty() && isReceiverName(info.captureNames.get(0))) {
-			return 1;
+		// 静态合成方法的第 0 位捕获只有在类型是本类自身、且宿主非静态时才可能是前置的 this 接收者；
+		// 绝不能仅因 captureNames.get(0) == null（缺 -g 的普通 int/String 捕获）就误判为接收者。
+		if (info.captured == null || info.captured.isEmpty() || !isReceiverType(info.captured.get(0), owner)) {
+			return 0;
 		}
-		if (info.captured != null && !info.captured.isEmpty() && isReceiverType(info.captured.get(0), owner)
-		    && info.captureSlots != null && !info.captureSlots.isEmpty() && info.captureSlots.get(0) == 0) {
+		boolean hostIsStatic = info.hostMethod != null && (info.hostMethod.access & Opcodes.ACC_STATIC) != 0;
+		if (hostIsStatic) return 0;
+		if (info.captureSlots != null && !info.captureSlots.isEmpty()) {
+			return info.captureSlots.get(0) == 0 ? 1 : 0;
+		}
+		if (info.captureNames != null && !info.captureNames.isEmpty() && isReceiverName(info.captureNames.get(0))) {
 			return 1;
 		}
 		return 0;

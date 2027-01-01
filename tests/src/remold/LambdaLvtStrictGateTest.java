@@ -102,6 +102,66 @@ class LambdaLvtStrictGateTest {
 		}
 		""";
 
+	private static final String SINGLE_CAPTURE_V1 = """
+		package remold.test;
+		public class SingleCaptureHost {
+		    public java.util.function.IntSupplier create(int a) {
+		        int x = a * 2;
+		        return () -> x + 1;
+		    }
+		}
+		""";
+
+	private static final String SINGLE_CAPTURE_V2 = """
+		package remold.test;
+		public class SingleCaptureHost {
+		    public java.util.function.IntSupplier create(int a) {
+		        int x = a * 2;
+		        return () -> x + 2;
+		    }
+		}
+		""";
+
+	private static final String STATIC_HOST_OWN_TYPE_V1 = """
+		package remold.test;
+		public class StaticHostOwnType {
+		    public int base() { return 10; }
+		    public static java.util.function.IntSupplier create(StaticHostOwnType arg) {
+		        return () -> arg.base() + 1;
+		    }
+		}
+		""";
+
+	private static final String STATIC_HOST_OWN_TYPE_V2 = """
+		package remold.test;
+		public class StaticHostOwnType {
+		    public int base() { return 10; }
+		    public static java.util.function.IntSupplier create(StaticHostOwnType arg) {
+		        return () -> arg.base() + 2;
+		    }
+		}
+		""";
+
+	private static final String INSTANCE_HOST_OWN_TYPE_PARAM_V1 = """
+		package remold.test;
+		public class InstanceHostOwnTypeParam {
+		    public int base() { return 10; }
+		    public java.util.function.IntSupplier create(InstanceHostOwnTypeParam other) {
+		        return () -> other.base() + 1;
+		    }
+		}
+		""";
+
+	private static final String INSTANCE_HOST_OWN_TYPE_PARAM_V2 = """
+		package remold.test;
+		public class InstanceHostOwnTypeParam {
+		    public int base() { return 10; }
+		    public java.util.function.IntSupplier create(InstanceHostOwnTypeParam other) {
+		        return () -> other.base() + 2;
+		    }
+		}
+		""";
+
 	private static Map<String, byte[]> compileWithDebug(Map<String, String> sources, String debugOption) {
 		JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
 		StandardJavaFileManager std = compiler.getStandardFileManager(null, null, null);
@@ -273,5 +333,56 @@ class LambdaLvtStrictGateTest {
 		LambdaAligner.AlignmentResult res = LambdaAligner.LAST_RESULT;
 		assertNotNull(res);
 		assertTrue(res.missingLvtLambdas.isEmpty(), "仅捕获 this 的 lambda 即使无 -g 也不应误报，实际为: " + res.missingLvtLambdas);
+	}
+
+	@Test
+	@DisplayName("回归：无 -g 时单捕获静态 lambda 不能被 getReceiverOffset 误判为接收者而绕过 Strict 门禁")
+	void strictModeRejectsSingleCaptureStaticLambdaWithoutLvt() {
+		RemoldAgent.LAMBDA_STRICT = true;
+
+		byte[] v1 = compileWithDebug(Map.of("remold.test.SingleCaptureHost", SINGLE_CAPTURE_V1), "-g:none")
+			.get("remold.test.SingleCaptureHost");
+		byte[] v2 = compileWithDebug(Map.of("remold.test.SingleCaptureHost", SINGLE_CAPTURE_V2), "-g:none")
+			.get("remold.test.SingleCaptureHost");
+
+		LambdaAlignmentStrictException ex = assertThrows(LambdaAlignmentStrictException.class, () ->
+			LambdaAligner.align(v1, v2, null, null, null)
+		);
+		assertEquals("remold.test.SingleCaptureHost", ex.className);
+		assertTrue(ex.reason.contains("lambda$create$0"), "单捕获无 LVT 的静态 lambda 必须触发严格门禁，实际为: " + ex.reason);
+	}
+
+	@Test
+	@DisplayName("回归：静态宿主捕获本类形参（槽 0）且无 -g 时不能误当成 this 而绕过 Strict 门禁")
+	void strictModeRejectsStaticHostCapturingOwnTypeParamWithoutLvt() {
+		RemoldAgent.LAMBDA_STRICT = true;
+
+		byte[] v1 = compileWithDebug(Map.of("remold.test.StaticHostOwnType", STATIC_HOST_OWN_TYPE_V1), "-g:none")
+			.get("remold.test.StaticHostOwnType");
+		byte[] v2 = compileWithDebug(Map.of("remold.test.StaticHostOwnType", STATIC_HOST_OWN_TYPE_V2), "-g:none")
+			.get("remold.test.StaticHostOwnType");
+
+		LambdaAlignmentStrictException ex = assertThrows(LambdaAlignmentStrictException.class, () ->
+			LambdaAligner.align(v1, v2, null, null, null)
+		);
+		assertEquals("remold.test.StaticHostOwnType", ex.className);
+		assertTrue(ex.reason.contains("lambda$create$0"), "静态宿主捕获本类形参且缺 LVT 必须触发严格门禁，实际为: " + ex.reason);
+	}
+
+	@Test
+	@DisplayName("回归：实例宿主捕获非 this 的本类形参（槽 1）且无 -g 时不能误当成 this 而绕过 Strict 门禁")
+	void strictModeRejectsInstanceHostCapturingOwnTypeParamWithoutLvt() {
+		RemoldAgent.LAMBDA_STRICT = true;
+
+		byte[] v1 = compileWithDebug(Map.of("remold.test.InstanceHostOwnTypeParam", INSTANCE_HOST_OWN_TYPE_PARAM_V1), "-g:none")
+			.get("remold.test.InstanceHostOwnTypeParam");
+		byte[] v2 = compileWithDebug(Map.of("remold.test.InstanceHostOwnTypeParam", INSTANCE_HOST_OWN_TYPE_PARAM_V2), "-g:none")
+			.get("remold.test.InstanceHostOwnTypeParam");
+
+		LambdaAlignmentStrictException ex = assertThrows(LambdaAlignmentStrictException.class, () ->
+			LambdaAligner.align(v1, v2, null, null, null)
+		);
+		assertEquals("remold.test.InstanceHostOwnTypeParam", ex.className);
+		assertTrue(ex.reason.contains("lambda$create$0"), "实例宿主捕获槽 1 本类形参且缺 LVT 必须触发严格门禁，实际为: " + ex.reason);
 	}
 }

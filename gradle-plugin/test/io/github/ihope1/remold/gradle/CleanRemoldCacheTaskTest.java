@@ -113,6 +113,31 @@ class CleanRemoldCacheTaskTest {
                 "-Premold.cleanGlobalCache=true must opt the task into the shared-cache cleanup");
     }
 
+    @Test
+    void deletesDanglingProjectCacheLinkWithoutFollowingIt() throws Exception {
+        Project project = ProjectBuilder.builder().withProjectDir(tempDir).build();
+        project.getPluginManager().apply("java");
+        project.getPluginManager().apply(RemoldPlugin.class);
+        CleanRemoldCacheTask task = (CleanRemoldCacheTask) project.getTasks().getByName("cleanRemoldCache");
+
+        java.nio.file.Path link = tempDir.toPath().resolve("dangling-cache");
+        java.nio.file.Path target = tempDir.toPath().resolve("missing-target");
+        try {
+            Files.createSymbolicLink(link, target);
+        } catch (UnsupportedOperationException | SecurityException | java.io.IOException e) {
+            // Symlinks may be unavailable on some filesystems or without Windows privileges.
+            return;
+        }
+        Assertions.assertTrue(Files.isSymbolicLink(link));
+        Assertions.assertFalse(Files.exists(link));
+        task.setProjectCacheDir(link.toFile());
+        task.setBuildCacheDir(null);
+        task.cleanRemoldCache();
+        Assertions.assertFalse(Files.exists(link, java.nio.file.LinkOption.NOFOLLOW_LINKS),
+                "dangling project cache links must be removed");
+        Assertions.assertFalse(Files.exists(target));
+    }
+
     private static void seed(File dir, String fileName) throws Exception {
         Assertions.assertTrue(dir.mkdirs() || dir.isDirectory());
         write(new File(dir, fileName));

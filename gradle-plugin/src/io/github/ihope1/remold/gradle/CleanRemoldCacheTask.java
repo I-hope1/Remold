@@ -2,6 +2,7 @@ package io.github.ihope1.remold.gradle;
 
 import java.io.File;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 
 import org.gradle.api.DefaultTask;
 import org.gradle.api.tasks.Internal;
@@ -106,9 +107,9 @@ public abstract class CleanRemoldCacheTask extends DefaultTask {
     }
 
     private static boolean remove(File dir, String label, StringBuilder removed) {
-        if (dir == null || !dir.exists()) return false;
+        if (dir == null || !Files.exists(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) return false;
         IOExceptionlessDelete.delete(dir);
-        if (dir.exists()) {
+        if (Files.exists(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             throw new org.gradle.api.GradleException("[Remold] Failed to delete cache directory: " + dir.getAbsolutePath());
         }
         if (removed.length() > 0) removed.append(", ");

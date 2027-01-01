@@ -182,7 +182,6 @@ final class BatchHotswapExecutor {
 		Set<String> injectedClasses = new HashSet<>();
 		// 两阶段需要"补丁分析使用的阶段 C 字节"与"JVM 当前生效的旧字节"两份输入。
 		Map<String, byte[]> oldEffectiveBytes = new HashMap<>();
-		boolean             needsTwoPhase     = false;
 
 		Map<String, byte[]> newBatchBytes = new LinkedHashMap<>(changedFiles.size());
 		Map<String, Path>   classToPath   = new HashMap<>(changedFiles.size());
@@ -722,6 +721,7 @@ final class BatchHotswapExecutor {
 				continue;
 			}
 
+			Class<?> preparedCustomMigration = null;
 			try {
 				if (isBlacklisted(className)) {
 					if (DEBUG) log("[SKIP-BLACKLIST] " + className);
@@ -990,6 +990,9 @@ final class BatchHotswapExecutor {
 									? "restart required" : "fix migration binding and retry"));
 							continue;
 						}
+						if (customVerdict.kind() == CustomMigrationCoordinator.PrepareKind.READY) {
+							preparedCustomMigration = targetClass;
+						}
 						long initFixT0 = System.nanoTime();
 						if (!fullNodesLoaded && InitFix.needsMethodBodies(targetClass, diff)) {
 							ClassDiffUtil.ensureFullClassNodes(diff, oldBytecode, newBytecode);
@@ -1003,6 +1006,7 @@ final class BatchHotswapExecutor {
 					if (oldBytecode != null) oldEffectiveBytes.put(className, oldBytecode);
 
 					definitions.add(new ClassDefinition(targetClass, newBytecode));
+					preparedCustomMigration = null;
 					// 登记为"待重定义"：成败由 applyRedefinitions 决定。
 					// 若最终失败，文件会被放回 pendingChanges 以便下次重试。
 					//
@@ -1099,6 +1103,9 @@ final class BatchHotswapExecutor {
 					}
 				}
 			} catch (Throwable e) {
+				if (preparedCustomMigration != null) {
+					CustomMigrationCoordinator.discardPending(preparedCustomMigration);
+				}
 				error("Failed to process " + path, e);
 			}
 		}
@@ -1112,15 +1119,7 @@ final class BatchHotswapExecutor {
 		// 兜底：任何**已经拿到跳过裁决**的类都不许再进 redefine。级联失效发生在批次里多处（拒绝门、对齐失败、
 		// 匿名类族连坐），逐处摘不够——探针实测过"宿主被踢出、匿名类仍单独换上新体"这种半生效。
 		pruneSkippedDefinitions(definitions, transactions, skips, retryCandidates);
-		if (TWO_PHASE) {
-			for (ClassDefinition definition : definitions) {
-				Class<?> cls = definition.getDefinitionClass();
-				if (CustomMigrationCoordinator.hasPending(cls) || InitFix.requiresTwoPhase(cls)) {
-					needsTwoPhase = true;
-					break;
-				}
-			}
-		}
+		boolean useTwoPhase = shouldUseTwoPhase(definitions, TWO_PHASE);
 
 		// 注解默认值变化的**事务共退**：本轮整体作废（连坐），避免"注解类型换上了新默认值、
 		// 已加载的消费者仍读旧默认值"这种半套状态。记账动作在
@@ -1138,25 +1137,16 @@ final class BatchHotswapExecutor {
 		long alignDiffMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - alignDiffStartNanos);
 
 		long redefineWallStartNanos = PERF_LOG ? System.nanoTime() : 0L;
-		RedefineOutcome outcome;
-		if (needsTwoPhase && TWO_PHASE) {
-			outcome = applyTwoPhase(definitions, oldEffectiveBytes, changedNames, transactions.values(), skips, injectedClasses);
-		} else {
-			if (HeapFieldWatch.enabled() && !definitions.isEmpty()) {
-				HeapFieldWatch.snapshot("before-redefine", batchWatchLabel(definitions));
-			}
-			outcome = applyRedefinitions(definitions, changedNames, transactions.values(), skips);
-			if (HeapFieldWatch.enabled() && !outcome.successful().isEmpty()) {
-				HeapFieldWatch.snapshot("after-redefine", batchWatchLabel(definitions));
-			}
-		}
+		RedefineOutcome outcome = executeBatchRedefinitions(
+			definitions, oldEffectiveBytes, changedNames, transactions.values(), skips, injectedClasses, TWO_PHASE
+		);
 		Set<String>     redefinedOk = outcome.successful();
 		Set<String>     rolledBack  = outcome.rolledBack();
 		// PR1 旁路记录（写入点）：只在本批最终重定义结果确定之后提交；对齐期的暂存不在这里。
 		if (Boolean.getBoolean("remold.vcs.enabled")) {
 			try {
 				commitVcsBatch(definitions, redefinedOk, rolledBack, lambdaStrictRejected,
-				 needsTwoPhase && TWO_PHASE);
+				 useTwoPhase);
 			} catch (Throwable t) {
 				warn("[VCS] side-channel record skipped: " + t);
 			}
@@ -1250,7 +1240,7 @@ final class BatchHotswapExecutor {
 			InitFix.endBatchBytecodeView();
 		}
 		BATCH_STAGE_B_MILLIS.addAndGet(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - stageBStart));
-		if (HeapFieldWatch.enabled() && !(needsTwoPhase && TWO_PHASE) && !successfulDefinitions.isEmpty()) {
+		if (HeapFieldWatch.enabled() && !(useTwoPhase) && !successfulDefinitions.isEmpty()) {
 			HeapFieldWatch.snapshot("after-field-patch", batchWatchLabel(successfulDefinitions));
 		}
 
@@ -1270,7 +1260,7 @@ final class BatchHotswapExecutor {
 		notifyBatchListeners(successfulDefinitions, BatchReportScope.finish(redefinedNames));
 		long listenEndNanos = PERF_LOG ? System.nanoTime() : 0L;
 		if (!definitions.isEmpty() || injectedCount > 0) {
-			boolean twoPhaseMode = needsTwoPhase && TWO_PHASE;
+			boolean twoPhaseMode = useTwoPhase;
 			long totalMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - batchStartNanos);
 			long redefMs = BATCH_REDEFINE_MILLIS.get();
 			long stageBMs = BATCH_STAGE_B_MILLIS.get();
@@ -1390,6 +1380,50 @@ final class BatchHotswapExecutor {
 	 */
 	static void stageInventedNames(long alignScope, String className, Set<String> inventedNames) {
 		pendingInvented.put(alignScope, className, inventedNames);
+	}
+
+	/**
+	 * Decides whether a batch must execute through {@link TwoPhaseCoordinator#applyTwoPhase}.
+	 *
+	 * <p>Staged Custom Migration plans always force two-phase Stage A/B/C execution (matching
+	 * {@link DynamicRedefineExecutor}), even when {@code -Dremold.twophase=false}, so migration
+	 * execution and {@link InitFix} field-claim cleanup are never silently bypassed.</p>
+	 */
+	static boolean shouldUseTwoPhase(List<ClassDefinition> definitions, boolean twoPhaseEnabled) {
+		if (definitions == null) return false;
+		for (ClassDefinition definition : definitions) {
+			Class<?> cls = definition == null ? null : definition.getDefinitionClass();
+			if (cls == null) continue;
+			if (CustomMigrationCoordinator.hasPending(cls)) return true;
+			if (twoPhaseEnabled && InitFix.requiresTwoPhase(cls)) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Executes batch redefinitions via two-phase Stage A/B/C when {@link #shouldUseTwoPhase} holds,
+	 * or single-phase {@link #applyRedefinitions} otherwise.
+	 */
+	static RedefineOutcome executeBatchRedefinitions(
+		List<ClassDefinition> definitions,
+		Map<String, byte[]> oldEffectiveBytes,
+		Set<String> changedNames,
+		Collection<AlignmentTransaction> transactions,
+		RoundSkips skips,
+		Set<String> injectedClasses,
+		boolean twoPhaseEnabled
+	) {
+		if (shouldUseTwoPhase(definitions, twoPhaseEnabled)) {
+			return applyTwoPhase(definitions, oldEffectiveBytes, changedNames, transactions, skips, injectedClasses);
+		}
+		if (HeapFieldWatch.enabled() && !definitions.isEmpty()) {
+			HeapFieldWatch.snapshot("before-redefine", batchWatchLabel(definitions));
+		}
+		RedefineOutcome outcome = applyRedefinitions(definitions, changedNames, transactions, skips);
+		if (HeapFieldWatch.enabled() && !outcome.successful().isEmpty()) {
+			HeapFieldWatch.snapshot("after-redefine", batchWatchLabel(definitions));
+		}
+		return outcome;
 	}
 
 	/**

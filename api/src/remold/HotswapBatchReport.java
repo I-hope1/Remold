@@ -317,9 +317,9 @@ public final class HotswapBatchReport {
 			return valueReplayRejectedFields;
 		}
 
-		/** @return 本轮是否真的修补过任何字段（含值类型重放通道的活动） */
+		/** @return 本轮是否有可观察的修补、未完成字段或值类型重放活动 */
 		public boolean hasActivity() {
-			return patchedFields > 0 || liveInstances > 0 || !patchedClasses.isEmpty()
+			return patchedFields > 0 || liveInstances > 0 || incompleteFields > 0 || !patchedClasses.isEmpty()
 				|| valueReplayApplied > 0 || valueReplaySkipped > 0
 				|| valueReplayFailed > 0 || valueReplayRejected > 0;
 		}

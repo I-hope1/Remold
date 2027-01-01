@@ -169,17 +169,22 @@ final class LambdaCaptureBridge {
 				case OLD:
 					return true;                                  // 由按名匹配时的"同类型"检查保证
 				case CONST:
-					// null 可以喂给任意引用类型（ACONST_NULL 与目标类型无关）。
-					if (constant == null) {
-						return want.getSort() == Type.OBJECT || want.getSort() == Type.ARRAY;
-					}
-					return typeOf(constant).equals(want);
+					return constantMatches(constant, want);
 				case RUNTIME_CALL:
 					// desc 是<b>方法</b>描述符，取返回值类型；GETSTATIC/GETFIELD 的 desc 是字段类型。
 					return Type.getReturnType(desc).equals(want);
 				default:
 					return Type.getType(desc).equals(want);
 			}
+		}
+
+		/** 常量 {@code constant} 压栈后能否满足形参/目标类型 {@code want}。 */
+		static boolean constantMatches(Object constant, Type want) {
+			// null 可以喂给任意引用类型（ACONST_NULL 与目标类型无关）。
+			if (constant == null) {
+				return want.getSort() == Type.OBJECT || want.getSort() == Type.ARRAY;
+			}
+			return typeOf(constant).equals(want);
 		}
 
 		/** 一个已折出的常量对应的类型（用于逐位校验实参/返回值）。 */
@@ -764,7 +769,7 @@ final class LambdaCaptureBridge {
 			Object[] args = foldValues(host, real, storeAt - 1, argTypes.length, 0, new HashSet<>(), jumpTargets);
 			if (args == null) return null;                        // 实参不是常量：无从重放
 			for (int i = 0; i < argTypes.length; i++) {
-				if (!ParamSource.typeOf(args[i]).equals(argTypes[i])) return null;
+				if (!ParamSource.constantMatches(args[i], argTypes[i])) return null;
 			}
 			return ParamSource.runtimeCall(m.owner, m.name, m.desc, m.itf, args);
 		}
@@ -941,7 +946,10 @@ final class LambdaCaptureBridge {
 		if (st.size() != count) return null;
 		Object[] out = new Object[count];
 		Iterator<Object> it = st.descendingIterator();  // 栈底 → 栈顶
-		for (int i = 0; i < count; i++) out[i] = it.next();
+		for (int i = 0; i < count; i++) {
+			Object v = it.next();
+			out[i] = v == NULL_CONSTANT ? null : v;
+		}
 		return out;
 	}
 
@@ -960,14 +968,14 @@ final class LambdaCaptureBridge {
 		if (isConstPush(n)) {
 			Object c = constValue(n);
 			if (c == NOT_A_CONSTANT) return false;
-			st.push(c);
+			st.push(c == null ? NULL_CONSTANT : c);
 			return true;
 		}
 		if (n instanceof VarInsnNode v && isLoadOpcode(op)) {
 			if (op == Opcodes.ALOAD) return false;               // 引用型局部变量：不在折叠范围
 			Object c = foldSlot(host, real, v.var, useAt, depth + 1, seen, jumpTargets);
 			if (c == NOT_A_CONSTANT) return false;
-			st.push(c);
+			st.push(c == null ? NULL_CONSTANT : c);
 			return true;
 		}
 		try {
@@ -1207,6 +1215,8 @@ final class LambdaCaptureBridge {
 
 	/** "不是常量"的哨兵——{@code ACONST_NULL} 的合法取值是 {@code null}，不能拿它当失败信号。 */
 	private static final Object NOT_A_CONSTANT = new Object();
+	/** {@link ArrayDeque} 拒绝 {@code null}，折叠栈上用此哨兵代表 {@code ACONST_NULL}，出栈时还原为 {@code null}。 */
+	private static final Object NULL_CONSTANT = new Object();
 
 	private static Object constValue(AbstractInsnNode n) {
 		int op = n.getOpcode();

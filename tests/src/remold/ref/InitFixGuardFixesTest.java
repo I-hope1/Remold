@@ -295,6 +295,62 @@ class InitFixGuardFixesTest {
 	}
 
 	@Test
+	void discardPendingRevokesReinitAppliedForDroppedFieldsOnly() {
+		assertReinitAppliedScopedOnTermination(InitFix::discardPending, false);
+	}
+
+	@Test
+	void afterRedefineFailedRevokesReinitAppliedForFailedFieldsOnly() {
+		assertReinitAppliedScopedOnTermination(InitFix::afterRedefineFailed, true);
+	}
+
+	@Test
+	void cleanupStalePatchesRevokesReinitAppliedForExpiredFieldsOnly() {
+		assertReinitAppliedScopedOnTermination(host -> {
+			InitFix.setPendingTtlNanos(0L);
+			try {
+				InitFix.sweepStalePatches();
+			} finally {
+				InitFix.setPendingTtlNanos(TimeUnit.SECONDS.toNanos(30));
+			}
+		}, true);
+	}
+
+	private static void assertReinitAppliedScopedOnTermination(
+		java.util.function.Consumer<Class<?>> terminatePending, boolean expectLedgerEntry) {
+		assertEquals(1, StaticReinitHost.s, "ensure StaticReinitHost is initialized");
+		String hostInternal = Type.getInternalName(StaticReinitHost.class);
+		byte[] v1 = staticReinitHostBytes(hostInternal, 1, 10, 100);
+		byte[] v2 = staticReinitHostBytes(hostInternal, 1, 11, 100);
+		byte[] v3 = staticReinitHostBytes(hostInternal, 2, 11, 100);
+		byte[] v4 = staticReinitHostBytes(hostInternal, 2, 11, 200);
+
+		// Round 1: kept changes 10 -> 11 and applies cleanly.
+		InitFix.transform(StaticReinitHost.class, v2, ClassDiffUtil.diff(v1, v2));
+		assertNotNull(InitFix.pendingPlanForTest(StaticReinitHost.class), "premise: round 1 creates a pending patch");
+		InitFix.afterRedefine(StaticReinitHost.class);
+		assertEquals(11, StaticReinitHost.kept, "premise: round 1 applied kept=11");
+
+		// Round 2: s changes 1 -> 2 while kept stays 11, then the pending patch is terminated without applying.
+		InitFix.transform(StaticReinitHost.class, v3, ClassDiffUtil.diff(v2, v3));
+		assertNotNull(InitFix.pendingPlanForTest(StaticReinitHost.class), "premise: round 2 creates a pending patch for s");
+		terminatePending.accept(StaticReinitHost.class);
+		assertNull(InitFix.pendingPlanForTest(StaticReinitHost.class), "termination must remove pending patch");
+		assertEquals(expectLedgerEntry, InitFix.ledgerSnapshot(StaticReinitHost.class).containsKey("s"),
+			"ledger expectation for terminated round");
+
+		// Round 3: another edit arrives with s=2 and kept=11 unchanged relative to v3.
+		// s must be retried (REINIT_APPLIED revoked), while kept must stay skipped (prior round's record preserved).
+		InitFix.transform(StaticReinitHost.class, v4, ClassDiffUtil.diff(v3, v4));
+		assertNotNull(InitFix.pendingPlanForTest(StaticReinitHost.class),
+			"unapplied @RemoldReinit field s must be rescheduled in the next round");
+		assertEquals(InitFix.FieldStatus.ACCEPTED,
+			InitFix.getLastReport(StaticReinitHost.class).staticFields().get("s").status());
+		assertEquals(InitFix.FieldStatus.NOTHING_TO_PATCH,
+			InitFix.getLastReport(StaticReinitHost.class).staticFields().get("kept").status());
+	}
+
+	@Test
 	void extraBytesConcurrentRegisterAndLookupIsThreadSafe() throws Exception {
 		ByteLoader loader = new ByteLoader();
 		int writers = 4;

@@ -2860,7 +2860,8 @@ public class InitFix {
 						if (task.replay()) continue;
 						fields.add(task.fieldName());
 					}
-					stale.add(new StalePatch(new WeakReference<>(k), fields,
+					List<String> reinitFields = new ArrayList<>(e.getValue().plan().reinitFields().keySet());
+					stale.add(new StalePatch(new WeakReference<>(k), fields, reinitFields,
 					 TimeUnit.NANOSECONDS.toSeconds(age)));
 					return true;
 				}
@@ -2871,8 +2872,11 @@ public class InitFix {
 		for (StalePatch s : stale) {
 			Class<?> host = s.host().get();
 			if (host == null) continue;   // 宿主已被回收：台账（弱键）也随之消失，无需记账
-			// 补丁已过期、一个字段都没写进去：撤回"已应用"记录，下一轮重新判定而不是凭旧指纹跳过。
-			reinitAppliedClear(host);
+			// 补丁已过期、一个字段都没写进去：仅撤回本轮计划里的 @RemoldReinit 记录，
+			// 保留前序轮次已应用的字段，下一轮重新判定未应用字段而不是整类清空。
+			for (String reinitField : s.reinitFields()) {
+				reinitAppliedRemove(host, reinitField);
+			}
 			valueReplayAppliedClear(host);
 			for (String f : s.fields()) {
 				// 只在台账尚无该字段时补记：不覆盖更具体的原因。
@@ -2883,8 +2887,9 @@ public class InitFix {
 		}
 	}
 
-	/** 被 TTL 清扫摘除的补丁：宿主弱键 + 未补字段名 + 年龄（秒）。 */
-	private record StalePatch(WeakReference<Class<?>> host, List<String> fields, long ageSeconds) { }
+	/** 被 TTL 清扫摘除的补丁：宿主弱键 + 未补字段名 + 本轮 @RemoldReinit 字段名 + 年龄（秒）。 */
+	private record StalePatch(WeakReference<Class<?>> host, List<String> fields,
+	                          List<String> reinitFields, long ageSeconds) { }
 
 	/**
 	 * 识别本轮<b>新增实例字段里遮蔽了祖先同名字段</b>的那些，返回 {@code 字段名 -> 祖先声明类内部名}。

@@ -238,8 +238,11 @@ final class InitFixRuntimeDriver {
 		if (clazz == null) return;
 		PendingPatch dropped = PENDING.remove(clazz);
 		if (dropped == null) return;
-		// 类没重定义 ⇒ 本轮什么都没写进去：作废"已应用"指纹，下一轮必须重新判定。
-		reinitAppliedClear(clazz);
+		// 类没重定义 ⇒ 本轮什么都没写进去：仅撤回本轮计划里的 @RemoldReinit 指纹，
+		// 保留前序轮次已应用的记录，避免无关 @RemoldReinit 字段在下轮被重复覆盖。
+		for (String reinitField : dropped.plan().reinitFields().keySet()) {
+			reinitAppliedRemove(clazz, reinitField);
+		}
 		valueReplayAppliedClear(clazz);
 		log("Dropped pending field init patch for " + clazz.getName()
 		    + " (the class was kept out of the batch by a gate; nothing was redefined)");
@@ -249,8 +252,11 @@ final class InitFixRuntimeDriver {
 		if (clazz == null) return;
 		PendingPatch dropped = PENDING.remove(clazz);
 		if (dropped != null) {
-			// 补丁一个字段都没写进去，"已应用"记录跟着作废：下一轮必须重新判定，不能凭旧指纹跳过。
-			reinitAppliedClear(clazz);
+			// 补丁一个字段都没写进去：仅撤回本轮计划里的 @RemoldReinit 指纹，
+			// 保留前序轮次已应用的记录，避免无关 @RemoldReinit 字段在下轮被重复覆盖。
+			for (String reinitField : dropped.plan().reinitFields().keySet()) {
+				reinitAppliedRemove(clazz, reinitField);
+			}
 			valueReplayAppliedClear(clazz);
 			// docs/initfix/02-closure-and-ledger.md §2 的核心场景：redefine 失败，但补丁计划已经生成、类结构随时可能推进；
 			// 这些字段一个都没补，必须记账，否则它们再也不会出现在 Diff 里。

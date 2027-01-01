@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（初始扫描归档扩展名）**：`AgentWatchCoordinator.initializeAgentState` 扫描监听目录时按 `Locale.ROOT` 忽略 `.jar` / `.zip` / `.class` 大小写并过滤非普通文件，与实时监听及构建触发扫描保持一致。
+
 - **Fixed（监听归档扩展名）**：显式传入的 `.JAR` / `.ZIP` 文件现在与目录监听一致，按不区分大小写的扩展名注册。
 
 - **Fixed（监听路径解析）**：跳过格式非法的单个路径，继续注册同一参数中的有效目录与 jar。

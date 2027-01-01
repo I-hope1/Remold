@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（不完整的 InitFix 报告）**：仅包含失败或放弃字段的统计也算可观察活动，避免报告和 Toast 被静默丢弃。
+
 - **Fixed（Shell 启动脚本路径）**：工作目录和 Java 可执行文件路径使用 Shell 字面量引用，保留路径中的引号和变量符号。
 
 - **Fixed（初始扫描归档扩展名）**：`AgentWatchCoordinator.initializeAgentState` 扫描监听目录时按 `Locale.ROOT` 忽略 `.jar` / `.zip` / `.class` 大小写并过滤非普通文件，与实时监听及构建触发扫描保持一致。

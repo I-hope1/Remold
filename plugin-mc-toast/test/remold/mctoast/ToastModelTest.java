@@ -99,4 +99,14 @@ class ToastModelTest {
 		assertEquals("InitFix: 5 instances / 3 fields (alpha, beta + 1 more), 1 incomplete", lines.get(2));
 		assertTrue(lines.size() <= ToastModel.MAX_SUMMARY_LINES);
 	}
+
+	@Test
+	void reportsIncompleteOnlyInitFixBatch() {
+		assertTrue(!InitFixStats.EMPTY.hasActivity(), "empty stats must remain quiet");
+		InitFixStats stats = new InitFixStats(Collections.emptyList(), 0, 0, 2, Collections.emptyList());
+		HotswapBatchReport report = new HotswapBatchReport(12L, null, null, stats);
+		assertTrue(report.hasObservableActivity(), "incomplete fields must remain observable");
+		assertEquals(Collections.singletonList("InitFix: 0 fields, 2 incomplete"),
+			ToastModel.from(report).getSummaryLines());
+	}
 }

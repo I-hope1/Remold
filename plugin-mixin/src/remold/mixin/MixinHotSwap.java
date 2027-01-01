@@ -383,6 +383,13 @@ public final class MixinHotSwap {
 			MixinRetarget.rollback(transformer, dotClassName, retarget);
 			MixinTargetPublisher.publishNow();
 		}
+		if (transformer != null) {
+			// 迁移/新登记前曾驱逐过 ClassInfo.cache 中的 Mixin 条目；回滚后必须把已注册 Mixin 的
+			// MixinInfo.getClassInfo()（isMixin=true）重新锚回缓存，否则下一次目标重织入会经
+			// ClassInfo.forName 懒加载出普通 ClassInfo（isMixin=false），跳过 Mixin->Target
+			// 描述符重映射并在运行期抛 NoSuchMethodError。
+			remold.reflect.mixin.MixinClassInfoRegistry.reassert(transformer);
+		}
 	}
 
 	/**

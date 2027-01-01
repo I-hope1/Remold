@@ -539,6 +539,12 @@ public final class AnonClassAligner {
 				}
 			}
 
+			// 全量旧类按名字父级索引：供 Level > 1 按 targetParent 查候选子级（含跨层级改名后的父子衔接）。
+			Map<String, List<AnonInfo>> allOldByParent = new LinkedHashMap<>();
+			for (AnonInfo o : oldInfos) {
+				allOldByParent.computeIfAbsent(getParentName(hostSlash, o.name), k -> new ArrayList<>()).add(o);
+			}
+
 			// 自顶向下逐层推进（Top-down Cascading Progression）
 			for (int level = 1; level <= maxLevel; level++) {
 				checkTimeout(hostSlash, startNanos);
@@ -575,9 +581,9 @@ public final class AnonClassAligner {
 						newByParent.computeIfAbsent(getParentName(hostSlash, n.name), k -> new ArrayList<>()).add(n);
 					}
 
-					Map<String, List<AnonInfo>> oldByParent = new LinkedHashMap<>();
-					for (AnonInfo o : oldLevelInfos) {
-						oldByParent.computeIfAbsent(getParentName(hostSlash, o.name), k -> new ArrayList<>()).add(o);
+					Set<String> alreadyMatchedOld = new HashSet<>();
+					for (AnonInfo matchedOld : matchedNewToOld.values()) {
+						alreadyMatchedOld.add(matchedOld.name);
 					}
 
 					for (Map.Entry<String, List<AnonInfo>> entry : newByParent.entrySet()) {
@@ -589,7 +595,11 @@ public final class AnonClassAligner {
 						}
 						dbg("  level " + level + " scope " + newParent + " -> " + targetParent + " (new=" + newChildren.size() + ")");
 
-						List<AnonInfo>          oldCandidateChildren = oldByParent.getOrDefault(targetParent, Collections.emptyList());
+						List<AnonInfo> rawOldChildren = allOldByParent.getOrDefault(targetParent, Collections.emptyList());
+						List<AnonInfo> oldCandidateChildren = new ArrayList<>(rawOldChildren.size());
+						for (AnonInfo o : rawOldChildren) {
+							if (!alreadyMatchedOld.contains(o.name)) oldCandidateChildren.add(o);
+						}
 						Map<AnonInfo, AnonInfo> childMatches         = matchHierarchical(oldCandidateChildren, newChildren, stats,
 						 hostSlash, startNanos, oldHostNode, newHostNode, anonNodeResolver);
 						for (Map.Entry<AnonInfo, AnonInfo> m : childMatches.entrySet()) {
@@ -612,17 +622,18 @@ public final class AnonClassAligner {
 						}
 					}
 				}
-			}
 
-			// ---- 跨作用域的声明点补配（局部变量改名）----
-			//
-			// kotlinc 把局部变量名拼进类名，改名后旧 `$m$first$1` 与新 `$m$renamedFirst$1` 的
-			// **名字父级不同**，于是被分到不同作用域：两侧在同一层级里根本见不到彼此，逐层配对永远配不上
-			// （真机读数：level 1 old=0 new=0，改名后的类落在 level 3、作用域是个不存在的父级）。
-			// 这里在逐层推进结束后，对**仍未被认领**的类补一次"同声明点"配对：外层方法 + 描述符 + 序号
-			// 在剩余集里各自唯一、拓扑签名一致、布局门兼容。只在放不进任何既有作用域时生效，不改既有层级语义。
-			if (!RemoldAgent.ANON_STRICT) {
-				matchRenamedAcrossScopes(oldInfos, newInfos, matchedNewToOld, renameMap, stats, hostSlash);
+				// ---- 跨作用域的声明点补配（局部变量改名）----
+				//
+				// kotlinc 把局部变量名拼进类名，改名后旧 `$m$first$1` 与新 `$m$renamedFirst$1` 的
+				// **名字父级不同**，于是被分到不同作用域：两侧在同一层级里根本见不到彼此，逐层配对永远配不上
+				// （真机读数：level 1 old=0 new=0，改名后的类落在 level 3、作用域是个不存在的父级）。
+				// 必须在**本层结束后、下一层开始前**补配：若等全部层级跑完再改写外层类的 renameMap，
+				// 其嵌套子类在 level+1 已按旧自留名分配槽位，不仅错失父子级联配对，还会触发
+				// validateRenameMap 的前缀不变量拒绝整组宿主。
+				if (!RemoldAgent.ANON_STRICT) {
+					matchRenamedAcrossScopes(oldInfos, newInfos, level, matchedNewToOld, renameMap, stats, hostSlash);
+				}
 			}
 
 			// 收集孤儿类
@@ -2319,7 +2330,7 @@ public final class AnonClassAligner {
 	 * 不会改变任何已有配对。</p>
 	 */
 	private static void matchRenamedAcrossScopes(
-	 List<AnonInfo> oldInfos, List<AnonInfo> newInfos,
+	 List<AnonInfo> oldInfos, List<AnonInfo> newInfos, int targetLevel,
 	 Map<AnonInfo, AnonInfo> matchedNewToOld, Map<String, String> renameMap,
 	 AlignmentStats stats, String hostSlash) {
 
@@ -2365,6 +2376,7 @@ public final class AnonClassAligner {
 			if (olds == null || olds.size() != 1) continue;
 			AnonInfo n = e.getValue().get(0);
 			AnonInfo o = olds.get(0);
+			if (targetLevel > 0 && getHierarchyLevel(hostSlash, n.name) != targetLevel) continue;
 			if (n.name.equals(o.name)) continue;                       // 同名不归本层管
 			if (n.orderIndex < 0 || o.orderIndex != n.orderIndex) continue;
 			if (!Objects.equals(n.superName, o.superName) || !Objects.equals(n.interfaces, o.interfaces)) continue;

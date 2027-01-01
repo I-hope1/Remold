@@ -46,4 +46,15 @@ class IdeaRunConfigPortableRootTest {
         assertEquals("-javaagent:$PROJECT_DIR$/.gradle/remold/remold-agent.jar=$PROJECT_DIR$/build/classes"
                 + java.io.File.pathSeparator + siblingPath, portable);
     }
+
+    @Test
+    void differentlyCasedSiblingIsNotTheProjectOnUnix() throws Exception {
+        Path projectRoot = Files.createDirectories(root.resolve("CaseProject"));
+        String other = root.resolve("caseproject").resolve("build").resolve("mod.jar").toString();
+        String expected = java.io.File.separatorChar == '\\'
+                ? "$PROJECT_DIR$/build/mod.jar" : other.replace('\\', '/');
+        assertEquals(expected, IdeaRunConfigGenerator.makePortable(other, projectRoot.toFile()));
+        assertEquals("$PROJECT_DIR$/build/mod.jar", IdeaRunConfigGenerator.makePortable(
+                projectRoot.resolve("build/mod.jar").toString(), projectRoot.toFile()));
+    }
 }

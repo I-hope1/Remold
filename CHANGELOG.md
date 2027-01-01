@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（IDEA 路径可移植化）**：Unix 上不再将仅大小写不同的兄弟目录误替换为 `$PROJECT_DIR$`。
+
 - **Fixed（字节码来源诊断）**：来源异常的 cause 链成环时停止遍历，继续查询后续来源；诊断异常也不会中断查询。
 
 - **Fixed（不完整的 InitFix 报告）**：仅包含失败或放弃字段的统计也算可观察活动，避免报告和 Toast 被静默丢弃。

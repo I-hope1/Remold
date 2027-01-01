@@ -414,13 +414,13 @@ public final class IdeaRunConfigGenerator {
         String norm = p.replace('\\', '/');
         if (rootPath.isEmpty()) return norm;
         // 不能拿 toLowerCase() 副本上的下标去切原串：小写折叠会改变长度（如 U+0130 → 两个码元），
-        // 下标会错位；regionMatches 在不改变长度的前提下做大小写不敏感匹配。
+        // 下标会错位；regionMatches 保留原索引；仅在 Windows 上忽略大小写。
         StringBuilder result = new StringBuilder(norm.length());
         int start = 0;
         int scan = 0;
         while (scan <= norm.length() - rootPath.length()) {
             if (!isPathBoundaryBefore(norm, scan)
-                    || !norm.regionMatches(true, scan, rootPath, 0, rootPath.length())
+                    || !norm.regionMatches(File.separatorChar == '\\', scan, rootPath, 0, rootPath.length())
                     || !isPathBoundaryAfter(norm, scan + rootPath.length())) {
                 scan++;
                 continue;

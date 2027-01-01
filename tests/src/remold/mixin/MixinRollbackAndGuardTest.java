@@ -6,15 +6,26 @@ import java.lang.instrument.Instrumentation;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.tree.ClassNode;
+import org.spongepowered.asm.mixin.MixinEnvironment;
+import org.spongepowered.asm.mixin.transformer.IMixinTransformer;
+import org.spongepowered.asm.mixin.transformer.ext.IExtensionRegistry;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -168,9 +179,221 @@ class MixinRollbackAndGuardTest {
 		}
 	}
 
+	@Test
+	void rollbackPreReloadReanchorsRegisteredMixinClassInfoIntoCache() throws Exception {
+		String mixinDot = "com.example.rollback.ReanchorMixin";
+		String mixinInternal = "com/example/rollback/ReanchorMixin";
+		FakeClassInfo canonical = new FakeClassInfo(true);
+		FakeClassInfo stale = new FakeClassInfo(false);
+		FakeConfig config = new FakeConfig(new FakeMixinInfo(mixinDot, canonical));
+
+		IsolatedClassInfoLoader loader = new IsolatedClassInfoLoader(MixinRollbackAndGuardTest.class.getClassLoader());
+		Class<?> fakeClassInfoType = loader.loadClass("org.spongepowered.asm.mixin.transformer.ClassInfo");
+		@SuppressWarnings("unchecked")
+		Map<Object, Object> cache = (Map<Object, Object>) fakeClassInfoType.getField("cache").get(null);
+		Class<?> processorType = loader.loadClass("remold.mixin.testfixture.IsolatedProcessor");
+		Object processor = processorType.getConstructor(List.class).newInstance(Collections.singletonList(config));
+		StubTransformer transformer = new StubTransformer(processor);
+
+		// Case 1: entry was evicted from ClassInfo.cache before a failed retarget/reload.
+		assertTrue(cache.isEmpty(), "precondition: ClassInfo.cache starts evicted");
+		MixinHotSwap.rollbackPreReload(
+			transformer,
+			mixinDot,
+			Collections.emptyList(),
+			MixinClassInfoSync.SyncToken.EMPTY,
+			null,
+			null,
+			true
+		);
+		assertSame(canonical, cache.get(mixinInternal),
+			"rollbackPreReload must re-anchor registered MixinInfo.getClassInfo() after cache eviction");
+
+		// Case 2: cache entry was lazily replaced with a plain non-mixin ClassInfo (isMixin=false).
+		cache.put(mixinInternal, stale);
+		MixinHotSwap.rollbackPreReload(
+			transformer,
+			mixinDot,
+			Collections.emptyList(),
+			MixinClassInfoSync.SyncToken.EMPTY,
+			null,
+			null,
+			true
+		);
+		assertSame(canonical, cache.get(mixinInternal),
+			"rollbackPreReload must replace stale non-mixin ClassInfo with MixinInfo.getClassInfo()");
+	}
+
 	static final class IllegalClassLoadError extends Error {
 		IllegalClassLoadError(String message) {
 			super(message);
+		}
+	}
+
+	private static final class FakeClassInfo {
+		@SuppressWarnings("unused")
+		private final boolean isMixin;
+
+		FakeClassInfo(boolean isMixin) {
+			this.isMixin = isMixin;
+		}
+	}
+
+	private static final class FakeMixinInfo {
+		private final String className;
+		private final FakeClassInfo classInfo;
+
+		FakeMixinInfo(String className, FakeClassInfo classInfo) {
+			this.className = className;
+			this.classInfo = classInfo;
+		}
+
+		@SuppressWarnings("unused")
+		String getClassName() {
+			return this.className;
+		}
+
+		@SuppressWarnings("unused")
+		FakeClassInfo getClassInfo() {
+			return this.classInfo;
+		}
+	}
+
+	private static final class FakeConfig {
+		final List<FakeMixinInfo> mixins = new ArrayList<>();
+
+		FakeConfig(FakeMixinInfo info) {
+			this.mixins.add(info);
+		}
+	}
+
+	private static final class StubTransformer implements IMixinTransformer {
+		@SuppressWarnings("unused")
+		final Object processor;
+
+		StubTransformer(Object processor) {
+			this.processor = processor;
+		}
+
+		@Override
+		public void audit(MixinEnvironment environment) {
+		}
+
+		@Override
+		public List<String> reload(String name, ClassNode classNode) {
+			return Collections.emptyList();
+		}
+
+		@Override
+		public boolean computeFramesForClass(MixinEnvironment environment, String name, ClassNode classNode) {
+			return false;
+		}
+
+		@Override
+		public byte[] transformClassBytes(String name, String transformedName, byte[] basicClass) {
+			return basicClass;
+		}
+
+		@Override
+		public byte[] transformClass(MixinEnvironment environment, String name, byte[] classBytes) {
+			return classBytes;
+		}
+
+		@Override
+		public boolean transformClass(MixinEnvironment environment, String name, ClassNode classNode) {
+			return false;
+		}
+
+		@Override
+		public byte[] generateClass(MixinEnvironment environment, String name) {
+			return null;
+		}
+
+		@Override
+		public boolean generateClass(MixinEnvironment environment, String name, ClassNode classNode) {
+			return false;
+		}
+
+		@Override
+		public IExtensionRegistry getExtensions() {
+			return null;
+		}
+	}
+
+	/**
+	 * Child-first loader defining an isolated {@code ClassInfo} (with a static {@code cache} map)
+	 * and a matching {@code IsolatedProcessor} so {@code MixinClassInfoRegistry.reassert} resolves
+	 * the test cache without initializing Sponge Mixin's real {@code ClassInfo}.
+	 */
+	private static final class IsolatedClassInfoLoader extends ClassLoader {
+		private static final String CLASS_INFO = "org.spongepowered.asm.mixin.transformer.ClassInfo";
+		private static final String PROCESSOR = "remold.mixin.testfixture.IsolatedProcessor";
+
+		IsolatedClassInfoLoader(ClassLoader parent) {
+			super(parent);
+		}
+
+		@Override
+		protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+			synchronized (getClassLoadingLock(name)) {
+				Class<?> loaded = findLoadedClass(name);
+				if (loaded == null) {
+					if (CLASS_INFO.equals(name)) {
+						byte[] bytes = generateFakeClassInfoBytes();
+						loaded = defineClass(name, bytes, 0, bytes.length);
+					} else if (PROCESSOR.equals(name)) {
+						byte[] bytes = generateProcessorBytes();
+						loaded = defineClass(name, bytes, 0, bytes.length);
+					} else {
+						return super.loadClass(name, resolve);
+					}
+				}
+				if (resolve) {
+					resolveClass(loaded);
+				}
+				return loaded;
+			}
+		}
+
+		private static byte[] generateFakeClassInfoBytes() {
+			ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+			cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL,
+				"org/spongepowered/asm/mixin/transformer/ClassInfo", null, "java/lang/Object", null);
+			cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+				"cache", "Ljava/util/Map;", null, null).visitEnd();
+			MethodVisitor clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+			clinit.visitCode();
+			clinit.visitTypeInsn(Opcodes.NEW, "java/util/HashMap");
+			clinit.visitInsn(Opcodes.DUP);
+			clinit.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/util/HashMap", "<init>", "()V", false);
+			clinit.visitFieldInsn(Opcodes.PUTSTATIC,
+				"org/spongepowered/asm/mixin/transformer/ClassInfo", "cache", "Ljava/util/Map;");
+			clinit.visitInsn(Opcodes.RETURN);
+			clinit.visitMaxs(0, 0);
+			clinit.visitEnd();
+			cw.visitEnd();
+			return cw.toByteArray();
+		}
+
+		private static byte[] generateProcessorBytes() {
+			ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
+			cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL,
+				"remold/mixin/testfixture/IsolatedProcessor", null, "java/lang/Object", null);
+			cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL,
+				"configs", "Ljava/util/List;", null, null).visitEnd();
+			MethodVisitor init = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "(Ljava/util/List;)V", null, null);
+			init.visitCode();
+			init.visitVarInsn(Opcodes.ALOAD, 0);
+			init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+			init.visitVarInsn(Opcodes.ALOAD, 0);
+			init.visitVarInsn(Opcodes.ALOAD, 1);
+			init.visitFieldInsn(Opcodes.PUTFIELD,
+				"remold/mixin/testfixture/IsolatedProcessor", "configs", "Ljava/util/List;");
+			init.visitInsn(Opcodes.RETURN);
+			init.visitMaxs(0, 0);
+			init.visitEnd();
+			cw.visitEnd();
+			return cw.toByteArray();
 		}
 	}
 }

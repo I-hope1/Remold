@@ -2,6 +2,7 @@ package remold;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.IdentityHashMap;
 import remold.util.Names;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -143,10 +144,15 @@ public final class BytecodeSources {
 
 	private static void reportFailure(Function<String, byte[]> source, Throwable failure) {
 		if (!DIAGNOSED.compareAndSet(false, true)) return;
-		Throwable root = failure;
-		while (root.getCause() != null && root.getCause() != root) root = root.getCause();
-		String message = root.getMessage();
 		try {
+			Throwable root = failure;
+			IdentityHashMap<Throwable, Boolean> seen = new IdentityHashMap<>();
+			while (seen.put(root, Boolean.TRUE) == null) {
+				Throwable cause = root.getCause();
+				if (cause == null || seen.containsKey(cause)) break;
+				root = cause;
+			}
+			String message = root.getMessage();
 			RemoldAgent.warn("BytecodeSources lookup failed for one registered source ("
 				+ source.getClass().getName() + "): " + root.getClass().getSimpleName()
 				+ (message == null ? "" : ": " + message)

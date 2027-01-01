@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（字节码来源诊断）**：来源异常的 cause 链成环时停止遍历，继续查询后续来源；诊断异常也不会中断查询。
+
 - **Fixed（不完整的 InitFix 报告）**：仅包含失败或放弃字段的统计也算可观察活动，避免报告和 Toast 被静默丢弃。
 
 - **Fixed（Shell 启动脚本路径）**：工作目录和 Java 可执行文件路径使用 Shell 字面量引用，保留路径中的引号和变量符号。

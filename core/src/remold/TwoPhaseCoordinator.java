@@ -341,15 +341,19 @@ final class TwoPhaseCoordinator {
 		// Test seam (default null): when armed, every stage C redefine call of this round fails on purpose.
 		// Test-only seam: null in every shipped build (see RedefineOperation). Read once per round.
 		RedefineOperation stageCOp = STAGE_C_OPERATION;
+		Map<String, Throwable> stageCFailures = new HashMap<>();
 		RedefineOutcome stageCOutcome = applyRedefinitions(stageCDefinitions, changedNames, activeTransactions, skips,
-		                                                   stageCOp);
+		                                                   stageCOp, stageCFailures);
 		for (ClassDefinition def : stageCDefinitions) {
 			Class<?> clazz = def.getDefinitionClass();
 			if (stageCOutcome.successful().contains(clazz.getName())) {
 				CustomMigrationCoordinator.onStageCLanded(clazz);
 			} else if (CustomMigrationCoordinator.hasPending(clazz)) {
-				CustomMigrationCoordinator.onStageCFailed(clazz,
-					new IllegalStateException("Stage C redefine did not apply for " + clazz.getName()));
+				Throwable cause = stageCFailures.get(clazz.getName());
+				if (cause == null) {
+					cause = new IllegalStateException("Stage C redefine did not apply for " + clazz.getName());
+				}
+				CustomMigrationCoordinator.onStageCFailed(clazz, cause);
 			}
 		}
 		if (PERF_LOG) {
@@ -554,6 +558,9 @@ final class TwoPhaseCoordinator {
 						 e.getClass().getSimpleName(),
 						 "see the stack trace above; the file is requeued"));
 						InitFix.afterRedefineFailed(def.getDefinitionClass());
+						if (CustomMigrationCoordinator.hasPending(def.getDefinitionClass())) {
+							CustomMigrationCoordinator.onStageAFailed(def.getDefinitionClass(), e);
+						}
 					}
 				}
 			}
@@ -631,6 +638,15 @@ final class TwoPhaseCoordinator {
 	                                                  Collection<AlignmentTransaction> transactions,
 	                                                  RoundSkips skips,
 	                                                  RedefineOperation stageCOp) {
+		return applyRedefinitions(definitions, changedNames, transactions, skips, stageCOp, null);
+	}
+
+	static RedefineOutcome applyRedefinitions(List<ClassDefinition> definitions,
+	                                                  Collection<String> changedNames,
+	                                                  Collection<AlignmentTransaction> transactions,
+	                                                  RoundSkips skips,
+	                                                  RedefineOperation stageCOp,
+	                                                  Map<String, Throwable> failuresOut) {
 		Set<String> successfulClasses = new HashSet<>();
 		Set<String> rolledBackClasses = new HashSet<>();
 		LAST_REDEFINE_VM_LEVEL_FAILURE = false;
@@ -745,6 +761,7 @@ final class TwoPhaseCoordinator {
 					}
 					redefined = true;
 				} catch (Throwable e) {
+					if (failuresOut != null) failuresOut.put(className, e);
 					if (isVmLevelRedefineFailure(e)) {
 						markVmLevelFailure(className, e);
 					} else {

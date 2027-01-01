@@ -4127,10 +4127,15 @@ public class LambdaAligner {
 			if (!a.desc.equals(b.desc)) return false;
 			// 同签名但捕获顺序被换过：原地配对会让老实例按<b>旧顺序</b>喂新方法体，而新体按
 			// <b>新顺序</b>解读 —— 静默错值。必须让它们"配不上"，由阶段二改名 + 捕获桥重排实参。
-			return !isPermutedPair(a, b);
+			return !isPermutedPair(a, b, sa ? 0 : 1);
 		}
 		if (owner == null) return false;
-		return normalizeStaticShape(owner, sa, a.desc).equals(normalizeStaticShape(owner, sb, b.desc));
+		if (!normalizeStaticShape(owner, sa, a.desc).equals(normalizeStaticShape(owner, sb, b.desc))) {
+			return false;
+		}
+		// 实例形态与 forceStaticLambdas 静态形态互转时，captured[0] 两侧均为接收者，
+		// 必须统一从下标 0 比较完整捕获身份，拦截捕获换序避免静默错值。
+		return !isPermutedPair(a, b, 0);
 	}
 
 	/**
@@ -4140,12 +4145,12 @@ public class LambdaAligner {
 	 * 槽号（同样要求全部来自形参）。变量整体改名时集合不同，那是"同一位置换了变量"，原地配对
 	 * 仍然正确，不拦。</p>
 	 */
-	private static boolean isPermutedPair(SyntheticInfo a, SyntheticInfo b) {
-		Boolean byNames = permutationOf(captureIdentity(a), captureIdentity(b));
+	private static boolean isPermutedPair(SyntheticInfo a, SyntheticInfo b, int first) {
+		Boolean byNames = permutationOf(captureIdentity(a, first), captureIdentity(b, first));
 		if (byNames != null) return byNames;
 		// 变量名集合因改名/局部调试信息不完整而不相等时，再用"宿主形参槽号"这条独立证据判一次：
 		// 只要两侧槽号集合相同、顺序不同，就仍然是换序（不能因为名字变了就放行原地配对）。
-		Boolean bySlots = permutationOf(captureSlotIdentity(a), captureSlotIdentity(b));
+		Boolean bySlots = permutationOf(captureSlotIdentity(a, first), captureSlotIdentity(b, first));
 		return bySlots != null && bySlots;
 	}
 
@@ -4163,8 +4168,7 @@ public class LambdaAligner {
 	}
 
 	/** 捕获位的"身份"序列（名字优先，其次宿主形参槽号）；取不到返回 {@code null}。 */
-	private static List<String> captureIdentity(SyntheticInfo info) {
-		int first = info.isStatic() ? 0 : 1;
+	private static List<String> captureIdentity(SyntheticInfo info, int first) {
 		if (info.captured == null || info.captured.size() <= first) return null;
 		List<String> names = info.captureNames;
 		if (names != null && names.size() == info.captured.size()) {
@@ -4177,12 +4181,11 @@ public class LambdaAligner {
 			}
 			if (complete) return byName;
 		}
-		return captureSlotIdentity(info);
+		return captureSlotIdentity(info, first);
 	}
 
 	/** 仅按"宿主形参槽号"构造捕获身份序列；含局部槽或信息不足时返回 {@code null}。 */
-	private static List<String> captureSlotIdentity(SyntheticInfo info) {
-		int first = info.isStatic() ? 0 : 1;
+	private static List<String> captureSlotIdentity(SyntheticInfo info, int first) {
 		if (info.captured == null || info.captured.size() <= first) return null;
 		if (info.captureSlots == null || info.captureSlots.size() != info.captured.size()) return null;
 		if (info.hostParamEndSlot < 0) return null;

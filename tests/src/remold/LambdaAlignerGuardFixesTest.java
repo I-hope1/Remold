@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Handle;
+import org.objectweb.asm.Label;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
@@ -186,6 +187,130 @@ class LambdaAlignerGuardFixesTest {
 		Map<String, MethodNode> methods = readMethods(aligned);
 		assertTrue(LambdaOrphanEmitter.isGhostMethod(methods.get("lambda$build$0()V")));
 		assertTrue(LambdaOrphanEmitter.isGhostMethod(methods.get("lambda$build$1()V")));
+	}
+
+	@Test
+	void instanceToForceStaticPermutedCapturesWithLvtDoesNotPairInPlace() {
+		String owner = "remold/test/InstanceToForceStaticPermuteLvtFixture";
+		byte[] oldBytes = buildTwoIntCaptureLambdaClass(owner, false, false, true, 1);
+		byte[] newBytes = buildTwoIntCaptureLambdaClass(owner, true, true, true, 2);
+
+		byte[] aligned = LambdaAligner.align(oldBytes, newBytes);
+		LambdaAligner.AlignmentResult result = LambdaAligner.lastResultFor(owner);
+
+		assertNotNull(result);
+		assertFalse(result.methodMapping.containsKey("lambda$calc$0:(II)I"),
+			"Permuted instance->forceStatic captures must not pair in-place");
+		Map<String, MethodNode> methods = readMethods(aligned);
+		MethodNode oldSlot = methods.get("lambda$calc$0(II)I");
+		assertNotNull(oldSlot, "Old instance slot should be preserved as a ghost instead of silent swap");
+		assertTrue(LambdaOrphanEmitter.isGhostMethod(oldSlot),
+			"Expected ghost preservation for permuted instance->forceStatic transition");
+	}
+
+	@Test
+	void forceStaticToInstancePermutedCapturesWithLvtDoesNotPairInPlace() {
+		String owner = "remold/test/ForceStaticToInstancePermuteLvtFixture";
+		byte[] oldBytes = buildTwoIntCaptureLambdaClass(owner, true, false, true, 1);
+		byte[] newBytes = buildTwoIntCaptureLambdaClass(owner, false, true, true, 2);
+
+		byte[] aligned = LambdaAligner.align(oldBytes, newBytes);
+		LambdaAligner.AlignmentResult result = LambdaAligner.lastResultFor(owner);
+
+		assertNotNull(result);
+		assertFalse(result.methodMapping.containsKey("lambda$calc$0:(L" + owner + ";II)I"),
+			"Permuted forceStatic->instance captures must not pair in-place");
+		Map<String, MethodNode> methods = readMethods(aligned);
+		MethodNode oldSlot = methods.get("lambda$calc$0(L" + owner + ";II)I");
+		assertNotNull(oldSlot);
+		assertTrue(LambdaOrphanEmitter.isGhostMethod(oldSlot),
+			"Unbridgeable forceStatic->instance permuted slot should degrade to ghost instead of silent swap");
+	}
+
+	@Test
+	void instanceToForceStaticPermutedCapturesWithoutLvtFallsBackToSlotsWhileUnpermutedPairs() {
+		String ownerPermuted = "remold/test/InstanceToForceStaticPermuteNoLvtFixture";
+		byte[] oldPerm = buildTwoIntCaptureLambdaClass(ownerPermuted, false, false, false, 1);
+		byte[] newPerm = buildTwoIntCaptureLambdaClass(ownerPermuted, true, true, false, 2);
+
+		byte[] alignedPerm = LambdaAligner.align(oldPerm, newPerm);
+		LambdaAligner.AlignmentResult permRes = LambdaAligner.lastResultFor(ownerPermuted);
+
+		assertNotNull(permRes);
+		assertFalse(permRes.methodMapping.containsKey("lambda$calc$0:(II)I"),
+			"Without LVT, permuted host-param slots across instance->forceStatic must not pair in-place");
+		Map<String, MethodNode> permMethods = readMethods(alignedPerm);
+		assertTrue(LambdaOrphanEmitter.isGhostMethod(permMethods.get("lambda$calc$0(II)I")));
+
+		// Control: same order (this, a, b) across instance -> forceStatic must still pair in-place.
+		String ownerSame = "remold/test/InstanceToForceStaticSameOrderNoLvtFixture";
+		byte[] oldSame = buildTwoIntCaptureLambdaClass(ownerSame, false, false, false, 1);
+		byte[] newSame = buildTwoIntCaptureLambdaClass(ownerSame, true, false, false, 2);
+
+		LambdaAligner.align(oldSame, newSame);
+		LambdaAligner.AlignmentResult sameRes = LambdaAligner.lastResultFor(ownerSame);
+		assertNotNull(sameRes);
+		assertEquals("lambda$calc$0:(L" + ownerSame + ";II)I",
+			sameRes.methodMapping.get("lambda$calc$0:(II)I"),
+			"Non-permuted instance->forceStatic lambda should still pair in-place");
+	}
+
+	private static byte[] buildTwoIntCaptureLambdaClass(String owner, boolean forceStatic,
+	                                                    boolean swapCaptures, boolean withLvt, int salt) {
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		cw.visit(Opcodes.V17, Opcodes.ACC_PUBLIC, owner, null, "java/lang/Object", null);
+		cw.visitField(Opcodes.ACC_PUBLIC, "base", "I", null, null).visitEnd();
+		addDefaultCtor(cw);
+
+		// Host: public java.util.function.IntSupplier calc(int a, int b)
+		MethodVisitor host = cw.visitMethod(Opcodes.ACC_PUBLIC, "calc",
+			"(II)Ljava/util/function/IntSupplier;", null, null);
+		host.visitCode();
+		host.visitVarInsn(Opcodes.ALOAD, 0);
+		host.visitVarInsn(Opcodes.ILOAD, swapCaptures ? 2 : 1);
+		host.visitVarInsn(Opcodes.ILOAD, swapCaptures ? 1 : 2);
+		String implDesc = forceStatic ? "(L" + owner + ";II)I" : "(II)I";
+		int implTag = forceStatic ? Opcodes.H_INVOKESTATIC : Opcodes.H_INVOKESPECIAL;
+		host.visitInvokeDynamicInsn(
+			"getAsInt",
+			"(L" + owner + ";II)Ljava/util/function/IntSupplier;",
+			LAMBDA_METAFACTORY,
+			Type.getType("()I"),
+			new Handle(implTag, owner, "lambda$calc$0", implDesc, false),
+			Type.getType("()I")
+		);
+		host.visitInsn(Opcodes.ARETURN);
+		host.visitMaxs(0, 0);
+		host.visitEnd();
+
+		int access = Opcodes.ACC_PRIVATE | Opcodes.ACC_SYNTHETIC | (forceStatic ? Opcodes.ACC_STATIC : 0);
+		MethodVisitor lam = cw.visitMethod(access, "lambda$calc$0", implDesc, null, null);
+		lam.visitCode();
+		Label start = new Label();
+		Label end = new Label();
+		lam.visitLabel(start);
+		lam.visitVarInsn(Opcodes.ALOAD, 0);
+		lam.visitFieldInsn(Opcodes.GETFIELD, owner, "base", "I");
+		lam.visitVarInsn(Opcodes.ILOAD, 1);
+		lam.visitInsn(Opcodes.IADD);
+		lam.visitVarInsn(Opcodes.ILOAD, 2);
+		lam.visitInsn(Opcodes.ISUB);
+		lam.visitIntInsn(Opcodes.BIPUSH, salt);
+		lam.visitInsn(Opcodes.IADD);
+		lam.visitInsn(Opcodes.IRETURN);
+		lam.visitLabel(end);
+		if (withLvt) {
+			if (!forceStatic) {
+				lam.visitLocalVariable("this", "L" + owner + ";", null, start, end, 0);
+			}
+			lam.visitLocalVariable(swapCaptures ? "b" : "a", "I", null, start, end, 1);
+			lam.visitLocalVariable(swapCaptures ? "a" : "b", "I", null, start, end, 2);
+		}
+		lam.visitMaxs(0, 0);
+		lam.visitEnd();
+
+		cw.visitEnd();
+		return cw.toByteArray();
 	}
 
 	private static byte[] buildPutFieldLambdaClass(String owner, String fieldName, String lambdaName) {

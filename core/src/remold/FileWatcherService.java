@@ -316,7 +316,12 @@ final class FileWatcherService {
 				Path triggeredDir = (Path) key.watchable();
 
 				for (WatchEvent<?> event : key.pollEvents()) {
-					if (event.kind() == StandardWatchEventKinds.OVERFLOW) continue;
+					if (event.kind() == StandardWatchEventKinds.OVERFLOW) {
+						// Events, including directory creations, may have been lost.
+						// Re-register the tree and sweep it through the recovery path.
+						warn("[Watch] Event overflow at " + triggeredDir + "; re-registering and scanning");
+						return;
+					}
 
 					Path context = (Path) event.context();
 					Path fullPath = triggeredDir.resolve(context);

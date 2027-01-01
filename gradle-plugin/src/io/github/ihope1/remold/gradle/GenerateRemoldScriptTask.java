@@ -152,10 +152,10 @@ public abstract class GenerateRemoldScriptTask extends DefaultTask {
         String workDirCdSh = "";
         if (workingDir != null) {
             String winWorkDir = workingDir.getAbsolutePath();
-            String unixWorkDir = winWorkDir.replace('\\', '/');
+            String unixWorkDir = File.separatorChar == '\\' ? winWorkDir.replace('\\', '/') : winWorkDir;
             workDirCdBat = "if not exist \"" + winWorkDir + "\" mkdir \"" + winWorkDir + "\"\r\n"
                     + "cd /d \"" + winWorkDir + "\"\r\n";
-            workDirCdSh = "mkdir -p \"" + unixWorkDir + "\"\ncd \"" + unixWorkDir + "\"\n";
+            workDirCdSh = "mkdir -p -- " + shellQuote(unixWorkDir) + "\ncd -- " + shellQuote(unixWorkDir) + "\n";
         }
 
         StringBuilder envBat = new StringBuilder();
@@ -183,9 +183,8 @@ public abstract class GenerateRemoldScriptTask extends DefaultTask {
         String shContent = "#!/usr/bin/env bash\nDIR=\"$(cd \"$(dirname \"${BASH_SOURCE[0]}\")\" && pwd)\"\n"
                 + workDirCdSh
                 + envSh
-                + "JAVA_EXE=\""
-                + executable
-                + "\"\nif [ ! -f \"$JAVA_EXE\" ]; then\n    JAVA_EXE=\"java\"\nfi\nexec \"$JAVA_EXE\" \"@$DIR/remold/remold.args\" \"$@\"\n";
+                + "JAVA_EXE=" + shellQuote(String.valueOf(executable))
+                + "\nif [ ! -f \"$JAVA_EXE\" ]; then\n    JAVA_EXE=\"java\"\nfi\nexec \"$JAVA_EXE\" \"@$DIR/remold/remold.args\" \"$@\"\n";
         try {
             Files.write(shFile.toPath(), shContent.getBytes(StandardCharsets.UTF_8));
         } catch (IOException e) {
@@ -204,6 +203,10 @@ public abstract class GenerateRemoldScriptTask extends DefaultTask {
         getLogger().lifecycle("  - Linux/macOS: " + shFile.getAbsolutePath());
         getLogger().lifecycle("  - Args file: " + argsFile.getAbsolutePath());
         getLogger().lifecycle("[Remold] Run the script directly to launch the application without Gradle daemon overhead.");
+    }
+
+    private static String shellQuote(String value) {
+        return "'" + value.replace("'", "'\\''") + "'";
     }
 
     static String formatArgFileToken(String token) {

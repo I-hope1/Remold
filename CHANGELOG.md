@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（监听归档扩展名）**：显式传入的 `.JAR` / `.ZIP` 文件现在与目录监听一致，按不区分大小写的扩展名注册。
+
 - **Fixed（监听路径解析）**：跳过格式非法的单个路径，继续注册同一参数中的有效目录与 jar。
 
 - **Fixed（重叠目录下的 jar 类路径）**：按最具体的监听根生成 jar 类的虚拟路径，避免父目录先注册时错误推断加载器。

@@ -8,6 +8,7 @@ import java.nio.file.Paths;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -132,7 +133,7 @@ final class WatchPathRegistry {
 			String ps = p.toString();
 			if (Files.isDirectory(p)) {
 				outDirs.add(p);
-			} else if ((ps.endsWith(".jar") || ps.endsWith(".zip")) && Files.isRegularFile(p)) {
+			} else if (isArchivePath(ps) && Files.isRegularFile(p)) {
 				outJars.add(p);
 			} else if (ps.endsWith("out" + File.separator + "production") || ps.endsWith("out/production") || ps.endsWith("out\\production")) {
 				if ("gradle".equalsIgnoreCase(BUILD_MODE)) {
@@ -170,6 +171,11 @@ final class WatchPathRegistry {
 				}
 			}
 		}
+	}
+
+	private static boolean isArchivePath(String path) {
+		String lower = path.toLowerCase(Locale.ROOT);
+		return lower.endsWith(".jar") || lower.endsWith(".zip");
 	}
 
 	/** 整体替换某个来源的目录与 jar 集合（空集合等价于移除该来源），随后重新聚合。 */

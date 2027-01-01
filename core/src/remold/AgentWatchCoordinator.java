@@ -145,14 +145,15 @@ final class AgentWatchCoordinator {
 		for (Path root : activeWatchDirs) {
 			try (Stream<Path> walk = Files.walk(root)) {
 				walk.filter(p -> {
-					String s = p.toString().replace('\\', '/');
+					if (!Files.isRegularFile(p)) return false;
 					if (isWatchPathIgnored(p)) return false;
+					String lower = p.toString().toLowerCase(Locale.ROOT);
 					// jar/zip 只取 root 直属子文件（depth == 1），.class 全量递归
-					if (s.endsWith(".jar") || s.endsWith(".zip")) return Objects.equals(p.getParent(), root);
-					return s.endsWith(".class");
+					if (lower.endsWith(".jar") || lower.endsWith(".zip")) return Objects.equals(p.getParent(), root);
+					return lower.endsWith(".class");
 				}).forEach(path -> {
-					String ps = path.toString();
-					if (ps.endsWith(".jar") || ps.endsWith(".zip")) {
+					String lower = path.toString().toLowerCase(Locale.ROOT);
+					if (lower.endsWith(".jar") || lower.endsWith(".zip")) {
 						// 对 jar/zip：解压后做 hash 对比，out-of-sync 的类批量加入 pendingChanges
 						Path   absJar = path.toAbsolutePath();
 						String stem   = absJar.getFileName().toString().replaceAll("[^a-zA-Z0-9_-]", "_");

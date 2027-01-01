@@ -12,6 +12,7 @@ import org.objectweb.asm.tree.IntInsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LineNumberNode;
+import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
@@ -33,6 +34,7 @@ import static org.junit.jupiter.api.Assertions.*;
  *   <li>{@code IINC} mutation invalidating constant folding in {@code storeOf}</li>
  *   <li>Control-flow merge labels blocking false constant synthesis (e.g. {@code cond ? 1 : 2})</li>
  *   <li>Multi-{@code PUTFIELD} constructor writes blocking {@code paramViaField}</li>
+ *   <li>{@code ACONST_NULL} folding in {@code foldValues} / {@code evalOne} and {@code RUNTIME_CALL} reference arg matching</li>
  * </ul>
  */
 class LambdaCaptureBridgeEdgeCaseTest {
@@ -211,6 +213,78 @@ class LambdaCaptureBridgeEdgeCaseTest {
 		assertNotNull(plan, "a proven constant assignment before both loads remains foldable");
 		assertEquals(LambdaCaptureBridge.ParamSource.CONST, plan[1].kind);
 		assertEquals(10, plan[1].constant);
+	}
+
+	@Test
+	void synthesizeRuntimeCallWithNullReferenceArgDoesNotThrowAndMatchesStringParam() {
+		// Previously ArrayDeque.push(null) threw NullPointerException in evalOne when folding ACONST_NULL,
+		// and ParamSource.typeOf(null) returned Ljava/lang/Object; which rejected non-Object reference params.
+		String owner = "com/example/NullArgConst";
+		String name = "lenOrZero";
+		String desc = "(Ljava/lang/String;)I";
+		RuntimeConstants.register(owner, name, desc);
+		try {
+			MethodNode host = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "run", "(Ljava/lang/String;)V", null, null);
+			host.instructions.add(new InsnNode(Opcodes.ACONST_NULL));
+			host.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, owner, name, desc, false));
+			host.instructions.add(new VarInsnNode(Opcodes.ISTORE, 1));
+			host.instructions.add(new InsnNode(Opcodes.RETURN));
+
+			LambdaCaptureBridge.ParamSource[] plan = planAddedIntCapture(host, 1, 1, false);
+			assertNotNull(plan, "runtime constant call with null String arg must fold without NPE");
+			assertEquals(LambdaCaptureBridge.ParamSource.RUNTIME_CALL, plan[1].kind);
+			assertEquals(1, plan[1].args.length);
+			assertNull(plan[1].args[0]);
+		} finally {
+			RuntimeConstants.unregister(owner, name, desc);
+		}
+	}
+
+	@Test
+	void synthesizeRuntimeCallWithNullAndFoldedIntArgsPreservesOrder() {
+		String owner = "com/example/NullArgConst";
+		String name = "combine";
+		String desc = "(Ljava/lang/String;I)I";
+		RuntimeConstants.register(owner, name, desc);
+		try {
+			MethodNode host = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "run", "(Ljava/lang/String;)V", null, null);
+			host.instructions.add(new InsnNode(Opcodes.ACONST_NULL));
+			host.instructions.add(new IntInsnNode(Opcodes.BIPUSH, 3));
+			host.instructions.add(new InsnNode(Opcodes.ICONST_4));
+			host.instructions.add(new InsnNode(Opcodes.IADD));
+			host.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, owner, name, desc, false));
+			host.instructions.add(new VarInsnNode(Opcodes.ISTORE, 1));
+			host.instructions.add(new InsnNode(Opcodes.RETURN));
+
+			LambdaCaptureBridge.ParamSource[] plan = planAddedIntCapture(host, 1, 1, false);
+			assertNotNull(plan, "mixed null + folded int args must fold cleanly");
+			assertEquals(LambdaCaptureBridge.ParamSource.RUNTIME_CALL, plan[1].kind);
+			assertEquals(2, plan[1].args.length);
+			assertNull(plan[1].args[0]);
+			assertEquals(7, plan[1].args[1]);
+		} finally {
+			RuntimeConstants.unregister(owner, name, desc);
+		}
+	}
+
+	@Test
+	void synthesizeRuntimeCallWithNullArgRejectsPrimitiveParamWithoutNpe() {
+		String owner = "com/example/NullArgConst";
+		String name = "onlyInt";
+		String desc = "(I)I";
+		RuntimeConstants.register(owner, name, desc);
+		try {
+			MethodNode host = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "run", "(Ljava/lang/String;)V", null, null);
+			host.instructions.add(new InsnNode(Opcodes.ACONST_NULL));
+			host.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, owner, name, desc, false));
+			host.instructions.add(new VarInsnNode(Opcodes.ISTORE, 1));
+			host.instructions.add(new InsnNode(Opcodes.RETURN));
+
+			LambdaCaptureBridge.ParamSource[] plan = planAddedIntCapture(host, 1, 1, false);
+			assertNull(plan, "null constant must be rejected for primitive int parameter without throwing NPE");
+		} finally {
+			RuntimeConstants.unregister(owner, name, desc);
+		}
 	}
 
 	// These fixtures are compiled by the test toolchain, not hand-assembled.

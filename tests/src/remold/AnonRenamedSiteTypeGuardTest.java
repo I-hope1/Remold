@@ -107,6 +107,68 @@ class AnonRenamedSiteTypeGuardTest {
 		assertEquals(0, res.stats.declarationSitePairs);
 	}
 
+	@Test
+	void acrossScopesRenameCascadesToNestedChildWithoutPrefixInvariantRejection() {
+		// Kotlin local-var anon renamed at level 3 (`Host$work$first$1` -> `Host$work$renamedFirst$1`)
+		// with a nested child at level 4 (`...$1$1`). Previously matchRenamedAcrossScopes ran only after
+		// the entire level loop, so level 4 resolved targetParent against the temporary self-name,
+		// missed the old nested child, and then failed validateRenameMap's prefix invariant.
+		String oldParent = HOST + "$work$first$1";
+		String oldChild  = oldParent + "$1";
+		String newParent = HOST + "$work$renamedFirst$1";
+		String newChild  = newParent + "$1";
+
+		Map<String, byte[]> oldAnons = new LinkedHashMap<>();
+		oldAnons.put(oldParent, anon(oldParent, HOST, "work", "()V",
+			"java/lang/Object", new String[]{"java/lang/Runnable"}, "run", "()V", "parent-v1"));
+		oldAnons.put(oldChild, anon(oldChild, oldParent, "run", "()V",
+			"java/lang/Object", new String[]{"java/lang/Runnable"}, "run", "()V", "child-v1"));
+
+		Map<String, byte[]> newAnons = new LinkedHashMap<>();
+		newAnons.put(newParent, anon(newParent, HOST, "work", "()V",
+			"java/lang/Object", new String[]{"java/lang/Runnable"}, "run", "()V", "parent-v2-edited"));
+		newAnons.put(newChild, anon(newChild, newParent, "run", "()V",
+			"java/lang/Object", new String[]{"java/lang/Runnable"}, "run", "()V", "child-v1"));
+
+		AnonClassAligner.Result res = align(oldAnons, newAnons);
+
+		assertEquals(oldParent, res.renameMap.get(newParent),
+			"renamed parent must map to old parent slot: " + res.renameMap);
+		assertEquals(oldChild, res.renameMap.get(newChild),
+			"nested child must cascade onto old child slot under renamed parent: " + res.renameMap);
+		assertTrue(res.orphanOldClasses.isEmpty(),
+			"neither renamed parent nor nested child should be orphaned: " + res.orphanOldClasses);
+		assertEquals(1, res.stats.declarationSitePairs);
+	}
+
+	@Test
+	void acrossScopesRenameAllocatesBrandNewNestedChildUnderTargetParentPrefix() {
+		// Same renamed parent at level 3, plus a brand-new nested child at level 4 (absent from oldAnons).
+		// The new child must be allocated under the parent's target name (`oldParent + "$1"`) so
+		// validateRenameMap's prefix invariant holds instead of rejecting the whole host group.
+		String oldParent = HOST + "$work$first$1";
+		String newParent = HOST + "$work$renamedFirst$1";
+		String newChild  = newParent + "$1";
+
+		Map<String, byte[]> oldAnons = new LinkedHashMap<>();
+		oldAnons.put(oldParent, anon(oldParent, HOST, "work", "()V",
+			"java/lang/Object", new String[]{"java/lang/Runnable"}, "run", "()V", "parent-v1"));
+
+		Map<String, byte[]> newAnons = new LinkedHashMap<>();
+		newAnons.put(newParent, anon(newParent, HOST, "work", "()V",
+			"java/lang/Object", new String[]{"java/lang/Runnable"}, "run", "()V", "parent-v2-edited"));
+		newAnons.put(newChild, anon(newChild, newParent, "run", "()V",
+			"java/lang/Object", new String[]{"java/lang/Runnable"}, "run", "()V", "brand-new-child"));
+
+		AnonClassAligner.Result res = align(oldAnons, newAnons);
+
+		assertEquals(oldParent, res.renameMap.get(newParent));
+		assertEquals(oldParent + "$1", res.renameMap.get(newChild),
+			"new nested child must be allocated under parent's target prefix: " + res.renameMap);
+		assertTrue(res.orphanOldClasses.isEmpty());
+		assertTrue(res.unmatchedNewClasses.contains(newChild));
+	}
+
 	private static AnonClassAligner.Result align(Map<String, byte[]> oldAnons, Map<String, byte[]> newAnons) {
 		return AnonClassAligner.align(
 			HOST, null, oldAnons, newAnons,
@@ -118,11 +180,17 @@ class AnonRenamedSiteTypeGuardTest {
 
 	private static byte[] anon(String name, String superName, String[] interfaces,
 	                           String methodName, String methodDesc, String tag) {
+		return anon(name, HOST, "work", "()V", superName, interfaces, methodName, methodDesc, tag);
+	}
+
+	private static byte[] anon(String name, String outerOwner, String outerMethod, String outerDesc,
+	                           String superName, String[] interfaces,
+	                           String methodName, String methodDesc, String tag) {
 		ClassWriter cw = new ClassWriter(0);
 		cw.visit(Opcodes.V17, Opcodes.ACC_FINAL | Opcodes.ACC_SUPER | Opcodes.ACC_SYNTHETIC,
 			name, null, superName, interfaces);
 		cw.visitNestHost(HOST);
-		cw.visitOuterClass(HOST, "work", "()V");
+		cw.visitOuterClass(outerOwner, outerMethod, outerDesc);
 		cw.visitInnerClass(name, null, null, Opcodes.ACC_FINAL | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC);
 
 		MethodVisitor ctor = cw.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);

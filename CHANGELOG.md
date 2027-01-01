@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- **Fixed（缓存清理）**：`cleanRemoldCache` 现在也会删除悬空的项目缓存符号链接，不会跟随链接删除外部目标。
-
 - **Fixed（监听归档扩展名）**：显式传入的 `.JAR` / `.ZIP` 文件现在与目录监听一致，按不区分大小写的扩展名注册。
+
+- **Fixed（缓存清理）**：`cleanRemoldCache` 现在也会删除悬空的项目缓存符号链接，不会跟随链接删除外部目标。
 
 - **Fixed（监听路径解析）**：跳过格式非法的单个路径，继续注册同一参数中的有效目录与 jar。
 

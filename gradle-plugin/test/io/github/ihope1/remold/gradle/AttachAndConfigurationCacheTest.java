@@ -254,7 +254,7 @@ class AttachAndConfigurationCacheTest {
         assertTrue(bat.contains("set \"REMOLD_TEST_ENV=loom-ok\""), "bat script must export custom env:\n" + bat);
 
         String sh = new String(Files.readAllBytes(projectDir.resolve("build/run-remold.sh")), StandardCharsets.UTF_8);
-        assertTrue(sh.contains("/run\""), "sh script must cd into Loom workingDir:\n" + sh);
+        assertTrue(sh.contains("cd -- ") && sh.contains("/run\'"), "sh script must cd into Loom workingDir:\n" + sh);
         assertTrue(sh.contains("export REMOLD_TEST_ENV='loom-ok'"), "sh script must export custom env:\n" + sh);
 
         BuildResult run2 = run(projectDir, "generateRemoldScript", "--configuration-cache", "--rerun-tasks");

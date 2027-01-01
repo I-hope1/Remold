@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（重叠目录下的 jar 类路径）**：按最具体的监听根生成 jar 类的虚拟路径，避免父目录先注册时错误推断加载器。
+
 - **Fixed（文件监听事件溢出）**：普通 class/资源/jar watcher 收到 OVERFLOW 后重新注册目录并扫描现有文件，避免丢失的文件变更和新子目录永久漏报。
 
 - **Fixed（旧入口热更摘要）**：未提供变更集时，摘要仍按类名去重并忽略空定义，避免重复计数或将空定义报告为成功。

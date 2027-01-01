@@ -84,4 +84,40 @@ class BytecodeSourcesRegistrationTest {
 			BytecodeSources.unregister(sentinel);
 		}
 	}
+
+	@Test
+	void cyclicFailureDoesNotBlockFallbackLookup() throws Exception {
+		java.lang.reflect.Field field = BytecodeSources.class.getDeclaredField("DIAGNOSED");
+		field.setAccessible(true);
+		java.util.concurrent.atomic.AtomicBoolean diagnosed = (java.util.concurrent.atomic.AtomicBoolean) field.get(null);
+		boolean previous = diagnosed.getAndSet(false);
+		CyclicFailure first = new CyclicFailure();
+		CyclicFailure second = new CyclicFailure();
+		first.next = second;
+		second.next = first;
+		byte[] bytes = { 7, 8, 9 };
+		Function<String, byte[]> broken = name -> { throw first; };
+		Function<String, byte[]> fallback = name -> NAME.equals(name) ? bytes : null;
+		BytecodeSources.register(broken);
+		BytecodeSources.register(fallback);
+		try {
+			assertSame(bytes, BytecodeSources.lookup(NAME));
+			assertTrue(first.calls + second.calls <= 2, "cause traversal must stop at a cycle");
+		} finally {
+			BytecodeSources.unregister(broken);
+			BytecodeSources.unregister(fallback);
+			diagnosed.set(previous);
+		}
+	}
+
+	private static final class CyclicFailure extends RuntimeException {
+		Throwable next;
+		int calls;
+
+		@Override
+		public synchronized Throwable getCause() {
+			if (++calls > 20) throw new IllegalStateException("cause traversal did not terminate");
+			return next;
+		}
+	}
 }

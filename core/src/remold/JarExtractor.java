@@ -153,11 +153,11 @@ final class JarExtractor {
 	 * 供 findTargetClassLoader / mountForClass 正确推断 ClassLoader。
 	 */
 	static Path resolveWatchDirPath(Path jarPath, String className) {
-		// 情况一：jar 在某个 watchDir 目录下（目录模式）
-		for (Path watchDir : activeWatchDirs) {
-			if (jarPath.startsWith(watchDir)) {
-				return watchDir.resolve(className.replace('.', File.separatorChar) + ".class");
-			}
+		if (jarPath == null) return null;
+		// 使用与挂载一致的最具体根目录，避免父目录先注册时生成错误的类路径。
+		Path watchDir = MountManager.findMatchingRoot(jarPath);
+		if (watchDir != null) {
+			return watchDir.resolve(className.replace('.', File.separatorChar) + ".class");
 		}
 		// 情况二：jar 本身就是直接传入的 activeWatchJar。
 		// 此时没有对应的 watchDir，不需要虚拟路径，返回 null 让调用方

@@ -2,6 +2,7 @@ package remold;
 
 import java.io.File;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Collections;
@@ -121,7 +122,13 @@ final class WatchPathRegistry {
 				}
 				continue;
 			}
-			Path   p  = Paths.get(trimmed).toAbsolutePath().normalize();
+			Path p;
+			try {
+				p = Paths.get(trimmed).toAbsolutePath().normalize();
+			} catch (InvalidPathException e) {
+				warn("Skipping invalid watch path: " + e.getReason());
+				continue;
+			}
 			String ps = p.toString();
 			if (Files.isDirectory(p)) {
 				outDirs.add(p);

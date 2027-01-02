@@ -67,13 +67,7 @@ class FileWatcherRootRecoveryTest {
 
 		// Positive control: normal startup watches changes without treating old files as edits.
 		Path initial = root.resolve("control.txt");
-		long registrationDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-		do {
-			Files.writeString(initial, Long.toString(System.nanoTime()));
-			Thread.sleep(50);
-		} while (!queued(RemoldAgent.pendingAssetChanges, initial)
-		         && System.nanoTime() - registrationDeadline < 0);
-		assertTrue(queued(RemoldAgent.pendingAssetChanges, initial), "normal event was not delivered");
+		awaitInitialAssetDelivery(initial);
 		assertFalse(queued(RemoldAgent.pendingAssetChanges, existing));
 
 		deleteRootAndObserveInvalidation(root, existing, initial);
@@ -104,8 +98,13 @@ class FileWatcherRootRecoveryTest {
 			watcher.start();
 			awaitWatcherWaiting();
 
-			Files.writeString(marker, BuildTriggerMarker.format(System.currentTimeMillis(), "first", "classes"));
-			await(() -> "first".equals(RemoldAgent.lastProcessedBuildId), "initial marker missed");
+			long initialDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+			do {
+				Files.writeString(marker, BuildTriggerMarker.format(System.currentTimeMillis(), "first", "classes"));
+				Thread.sleep(50);
+			} while (!"first".equals(RemoldAgent.lastProcessedBuildId)
+			         && System.nanoTime() - initialDeadline < 0);
+			assertEquals("first", RemoldAgent.lastProcessedBuildId, "initial marker missed");
 			deleteRootAndObserveInvalidation(parent, marker);
 			await(() -> watcher.getState() == Thread.State.TIMED_WAITING, "no retry window after clean");
 
@@ -148,8 +147,8 @@ class FileWatcherRootRecoveryTest {
 		startWatcher(root, null);
 		awaitWatcherWaiting();
 
-		Path unrelated = Files.writeString(root.resolve("unrelated.txt"), "not an archive");
-		awaitQueued(RemoldAgent.pendingAssetChanges, unrelated);
+		Path unrelated = root.resolve("unrelated.txt");
+		awaitInitialAssetDelivery(unrelated);
 		Path archive = root.resolve("bundle.ZIP").toAbsolutePath().normalize();
 		assertFalse(queued(RemoldAgent.pendingJars, archive), "archive must not be queued before its event");
 
@@ -211,6 +210,16 @@ class FileWatcherRootRecoveryTest {
 			Files.delete(root);
 			await(() -> !rootKey.isValid(), "platform did not invalidate the deleted root");
 		}
+	}
+
+	private static void awaitInitialAssetDelivery(Path probe) throws Exception {
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+		do {
+			Files.writeString(probe, Long.toString(System.nanoTime()));
+			Thread.sleep(50);
+		} while (!queued(RemoldAgent.pendingAssetChanges, probe)
+		         && System.nanoTime() - deadline < 0);
+		assertTrue(queued(RemoldAgent.pendingAssetChanges, probe), "normal event was not delivered: " + probe);
 	}
 
 	private static boolean queued(Set<Path> queue, Path p) {

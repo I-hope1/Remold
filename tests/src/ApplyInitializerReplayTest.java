@@ -35,7 +35,7 @@ public class ApplyInitializerReplayTest {
 			"ahr4c1.Turret", "ahr4c2.Turret", "ahr4c3.Turret",
 			"ahr5a1.Turret", "ahr5a2.Turret", "ahr5a3.Turret",
 			"ahr5b1.Turret", "ahr5b2.Turret", "ahr5b3.Turret", "ahr5b4.Turret",
-			"ahrctrl1.Turret"}) {
+			"ahrctrl1.Turret", "aharr1.Turret", "ahvar1.Turret"}) {
 			RemoldAgent.bytecodeCache.remove(cls);
 		}
 	}
@@ -870,6 +870,86 @@ public class ApplyInitializerReplayTest {
 		assertEquals(Integer.valueOf(1), field.expected());
 		assertEquals(Integer.valueOf(20), field.newRaw());
 		assertEquals("replayed", plan.decisions().get(field.key()));
+	}
+
+	@Test
+	void arrayStoreEscapeIsRefusedWithNotice() throws Exception {
+		String pkg = "aharr1";
+		System.setProperty(PROPERTY, pkg + ".Blocks");
+		Map<String, String> a = Map.of(
+			pkg + ".Turret", "package aharr1; public class Turret { public int health; public Turret(String n) { } }",
+			pkg + ".Blocks", """
+				package aharr1;
+				public class Blocks {
+				    public static final Turret[] all = new Turret[1];
+				    public static final Turret duo;
+				    static {
+				        Turret t = new Turret("duo");
+				        t.health = 90;
+				        all[0] = t;
+				        duo = t;
+				    }
+				}
+				""");
+		Map<String, String> b = Map.of(
+			pkg + ".Turret", a.get(pkg + ".Turret"),
+			pkg + ".Blocks", """
+				package aharr1;
+				public class Blocks {
+				    public static final Turret[] all = new Turret[1];
+				    public static final Turret duo;
+				    static {
+				        Turret t = new Turret("duo");
+				        t.health = 100;
+				        all[0] = t;
+				        duo = t;
+				    }
+				}
+				""");
+		Plan plan = planFor(pkg, a, b);
+		assertTrue(plan.fields().isEmpty(), "apply object stored in an array must not be planned: " + plan.fields());
+		assertTrue(plan.notices().stream().anyMatch(n -> n.contains("escapes") && n.contains("array")),
+			"expected an array-escape notice, actual=" + plan.notices());
+	}
+
+	@Test
+	void varargsEscapeIsRefusedWithNotice() throws Exception {
+		String pkg = "ahvar1";
+		System.setProperty(PROPERTY, pkg + ".Blocks");
+		Map<String, String> a = Map.of(
+			pkg + ".Turret", "package ahvar1; public class Turret { public int health; public Turret(String n) { } }",
+			pkg + ".Blocks", """
+				package ahvar1;
+				public class Blocks {
+				    static void register(Object... items) { }
+				    public static final Turret duo;
+				    static {
+				        Turret t = new Turret("duo");
+				        t.health = 90;
+				        register(t);
+				        duo = t;
+				    }
+				}
+				""");
+		Map<String, String> b = Map.of(
+			pkg + ".Turret", a.get(pkg + ".Turret"),
+			pkg + ".Blocks", """
+				package ahvar1;
+				public class Blocks {
+				    static void register(Object... items) { }
+				    public static final Turret duo;
+				    static {
+				        Turret t = new Turret("duo");
+				        t.health = 100;
+				        register(t);
+				        duo = t;
+				    }
+				}
+				""");
+		Plan plan = planFor(pkg, a, b);
+		assertTrue(plan.fields().isEmpty(), "apply object passed to varargs must not be planned: " + plan.fields());
+		assertTrue(plan.notices().stream().anyMatch(n -> n.contains("escapes") && n.contains("array")),
+			"expected an array-escape notice for varargs, actual=" + plan.notices());
 	}
 
 	// ==================== fixture helpers ====================

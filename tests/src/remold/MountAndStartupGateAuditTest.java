@@ -249,8 +249,10 @@ class MountAndStartupGateAuditTest {
 
 		ByteDefLoader parentLoader = new ByteDefLoader(ClassLoader.getSystemClassLoader(), subClass, bytes);
 		ByteDefLoader childLoader = new ByteDefLoader(parentLoader, subClass, bytes);
-		Class<?> parentCls = Class.forName(subClass, false, parentLoader);
-		Class<?> childCls = Class.forName(subClass, false, childLoader);
+		Class<?> parentCls = parentLoader.defineTarget();
+		Class<?> childCls = childLoader.defineTarget();
+		assertSame(parentLoader, parentCls.getClassLoader());
+		assertSame(childLoader, childCls.getClassLoader());
 
 		try {
 			RemoldAgent.loadedClassesMap.put(subClass, parentCls);
@@ -323,6 +325,10 @@ class MountAndStartupGateAuditTest {
 			super(parent);
 			this.targetName = targetName;
 			this.bytes = bytes;
+		}
+
+		Class<?> defineTarget() {
+			return defineClass(targetName, bytes, 0, bytes.length);
 		}
 
 		@Override

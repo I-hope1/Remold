@@ -248,11 +248,20 @@ public class MountManager {
 				}
 			}
 
-			// 遍历全量已加载类，查找同包或子包的前缀匹配
+			// 遍历全量已加载类，查找同包或子包的前缀匹配；按 ClassCopySelector 仲裁，
+			// 跳过 bootstrap (null) 与抛弃式加载器，避免裸 AppClassLoader 副本抢占宿主加载器。
+			String prefix = packageName + ".";
+			ClassLoader best = null;
 			for (Class<?> c : loadedClassesMap.values()) {
-				if (c.getName().startsWith(packageName + ".")) {
-					return c.getClassLoader();
+				if (c.getName().startsWith(prefix)) {
+					ClassLoader cl = c.getClassLoader();
+					if (isBetterLoader(cl, best)) {
+						best = cl;
+					}
 				}
+			}
+			if (best != null) {
+				return best;
 			}
 		}
 
@@ -285,7 +294,7 @@ public class MountManager {
 			// 3. 如果根目录也没绑定过，执行"深度物理勘探"
 			loader = surveyWatchDir(root);
 			if (loader != null) {
-				rootToLoader.put(root, new WeakReference<>(loader));
+				bindRootPath(root, loader);
 				return loader;
 			}
 		}
@@ -295,35 +304,66 @@ public class MountManager {
 
 	/**
 	 * 深度物理勘探：扫描该目录下是否有其他类已经被加载
-	 * 只要找到一个"邻居"被加载了，就能确定整个目录的归属
+	 * 只要找到已加载的"邻居"，就能按 ClassCopySelector 仲裁出最高优先级的宿主加载器
 	 */
 	private static ClassLoader surveyWatchDir(Path root) {
 		try (Stream<Path> stream = Files.walk(root)) {
-			// 限制扫描深度和数量，避免 IO 爆炸
-			Optional<ClassLoader> found = stream
+			// 限制扫描深度和数量，避免 IO 爆炸；跳过 bootstrap (null) 与抛弃式加载器，
+			// 避免 Stream.findFirst() 遇到 bootstrap 邻居时抛出 NullPointerException，
+			// 并防止裸 AppClassLoader 邻居抢占宿主加载器。
+			final ClassLoader[] best = { null };
+			stream
 			 .filter(p -> p.toString().endsWith(".class"))
 			 .limit(50)
-			 .map(p -> {
+			 .forEach(p -> {
 				 String cName = Utils.getClassName(p);
 				 // 看看这个邻居类是否在内存中
-				 return cName != null ? loadedClassesMap.get(cName) : null;
-			 })
-			 .filter(Objects::nonNull)
-			 .map(Class::getClassLoader)
-			 .findFirst();
+				 Class<?> loaded = cName != null ? loadedClassesMap.get(cName) : null;
+				 if (loaded != null) {
+					 ClassLoader cl = loaded.getClassLoader();
+					 if (isBetterLoader(cl, best[0])) {
+						 best[0] = cl;
+					 }
+				 }
+			 });
 
-			return found.orElse(null);
+			return best[0];
 		} catch (IOException e) {
 			return null;
 		}
 	}
 
 	static void bindRoot(Path classFilePath, ClassLoader loader) {
+		if (classFilePath == null || loader == null || LayoutPredictor.isEphemeralLoader(loader)) return;
 		Path root = findMatchingRoot(classFilePath);
-		if (root != null && loader != null) {
-			rootToLoader.compute(root, (k, existing) ->
-			 (existing != null && existing.get() != null) ? existing : new WeakReference<>(loader));
+		if (root == null) {
+			root = findTmpMountRoot(classFilePath);
 		}
+		if (root != null) {
+			bindRootPath(root, loader);
+		}
+	}
+
+	private static void bindRootPath(Path root, ClassLoader loader) {
+		if (root == null || loader == null || LayoutPredictor.isEphemeralLoader(loader)) return;
+		rootToLoader.compute(root, (k, existing) -> {
+			ClassLoader prev = existing != null ? existing.get() : null;
+			return (prev == null || isBetterLoader(loader, prev)) ? new WeakReference<>(loader) : existing;
+		});
+	}
+
+	/**
+	 * 复用 {@link ClassCopySelector} 口径比较两个非空 ClassLoader：
+	 * 抛弃式预测加载器永不入选；rank 高者优先；同 rank 时子加载器优先。
+	 */
+	static boolean isBetterLoader(ClassLoader candidate, ClassLoader existing) {
+		if (candidate == null || LayoutPredictor.isEphemeralLoader(candidate)) return false;
+		if (existing == null || LayoutPredictor.isEphemeralLoader(existing)) return true;
+		if (candidate == existing) return false;
+		int candidateRank = ClassCopySelector.loaderRank(candidate);
+		int existingRank = ClassCopySelector.loaderRank(existing);
+		return candidateRank > existingRank
+			|| (candidateRank == existingRank && isChildClassLoader(candidate, existing));
 	}
 
 	/** 判断 child 是否真的是 parent 的子加载器 */

@@ -2,6 +2,8 @@ package remold;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Opcodes;
 
 import java.lang.ref.WeakReference;
 import java.net.URL;
@@ -19,6 +21,7 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -180,6 +183,155 @@ class MountAndStartupGateAuditTest {
 
 		assertFalse(childPkg.isSealed(), "child sealed package must be unsealed");
 		assertFalse(parentPkg.isSealed(), "parent sealed package must also be unsealed");
+	}
+
+	@Test
+	void surveyWatchDirSkipsBootstrapClassesAndPrefersHigherRankedLoader(@TempDir Path tempDir) throws Exception {
+		Path bootOnlyRoot = Files.createDirectories(tempDir.resolve("boot-only")).toAbsolutePath().normalize();
+		Path mixedRoot = Files.createDirectories(tempDir.resolve("mixed")).toAbsolutePath().normalize();
+
+		String hostClassName = "surveytest.neighbor.Host" + System.nanoTime();
+		byte[] hostBytes = emptyClassBytes(hostClassName);
+		ByteDefLoader hostLoader = new ByteDefLoader(ClassLoader.getSystemClassLoader(), hostClassName, hostBytes);
+		Class<?> hostClass = Class.forName(hostClassName, false, hostLoader);
+
+		// Bootstrap-loaded class bytes (java.lang.String -> getClassLoader() == null)
+		byte[] bootBytes = emptyClassBytes("java.lang.String");
+		Files.write(bootOnlyRoot.resolve("00_String.class"), bootBytes);
+
+		Files.write(mixedRoot.resolve("00_String.class"), bootBytes);
+		Files.write(mixedRoot.resolve("01_System.class"), emptyClassBytes(MountAndStartupGateAuditTest.class.getName()));
+		Files.write(mixedRoot.resolve("02_Host.class"), hostBytes);
+
+		Set<Path> prevDirs = new HashSet<>(RemoldAgent.activeWatchDirs);
+		Class<?> prevString = RemoldAgent.loadedClassesMap.get("java.lang.String");
+		Class<?> prevTestCls = RemoldAgent.loadedClassesMap.get(MountAndStartupGateAuditTest.class.getName());
+		try {
+			RemoldAgent.activeWatchDirs.add(bootOnlyRoot);
+			RemoldAgent.activeWatchDirs.add(mixedRoot);
+			RemoldAgent.loadedClassesMap.put("java.lang.String", String.class);
+			RemoldAgent.loadedClassesMap.put(MountAndStartupGateAuditTest.class.getName(), MountAndStartupGateAuditTest.class);
+			RemoldAgent.loadedClassesMap.put(hostClassName, hostClass);
+
+			String targetBoot = "surveytest.unseen.boot" + System.nanoTime() + ".Target";
+			assertNull(
+				MountManager.findTargetClassLoader(targetBoot, bootOnlyRoot.resolve("Target.class")),
+				"bootstrap-only watch root must return null without throwing NullPointerException");
+
+			String targetMixed = "surveytest.unseen.mixed" + System.nanoTime() + ".Target";
+			ClassLoader resolved = MountManager.findTargetClassLoader(targetMixed, mixedRoot.resolve("Target.class"));
+			assertSame(hostLoader, resolved,
+				"surveyWatchDir must skip bootstrap neighbors and prefer rank-2 host loader over rank-1 system loader");
+		} finally {
+			RemoldAgent.activeWatchDirs.clear();
+			RemoldAgent.activeWatchDirs.addAll(prevDirs);
+			MountManager.rootToLoader.remove(bootOnlyRoot);
+			MountManager.rootToLoader.remove(mixedRoot);
+			RemoldAgent.loadedClassesMap.remove(hostClassName);
+			if (prevString == null) {
+				RemoldAgent.loadedClassesMap.remove("java.lang.String");
+			} else {
+				RemoldAgent.loadedClassesMap.put("java.lang.String", prevString);
+			}
+			if (prevTestCls == null) {
+				RemoldAgent.loadedClassesMap.remove(MountAndStartupGateAuditTest.class.getName());
+			} else {
+				RemoldAgent.loadedClassesMap.put(MountAndStartupGateAuditTest.class.getName(), prevTestCls);
+			}
+		}
+	}
+
+	@Test
+	void findTargetClassLoaderPrefixScanArbitratesAcrossCopies() throws Exception {
+		String pkg = "prefixscan.test" + System.nanoTime();
+		String subClass = pkg + ".sub.ChildTarget";
+		byte[] bytes = emptyClassBytes(subClass);
+
+		ByteDefLoader parentLoader = new ByteDefLoader(ClassLoader.getSystemClassLoader(), subClass, bytes);
+		ByteDefLoader childLoader = new ByteDefLoader(parentLoader, subClass, bytes);
+		Class<?> parentCls = Class.forName(subClass, false, parentLoader);
+		Class<?> childCls = Class.forName(subClass, false, childLoader);
+
+		try {
+			RemoldAgent.loadedClassesMap.put(subClass, parentCls);
+			RemoldAgent.loadedClassesMap.put(subClass, childCls);
+
+			ClassLoader resolved = MountManager.findTargetClassLoader(pkg + ".NewSibling");
+			assertSame(childLoader, resolved,
+				"prefix scan over loadedClassesMap.values() must prefer child loader over parent loader");
+		} finally {
+			RemoldAgent.loadedClassesMap.remove(subClass);
+		}
+	}
+
+	@Test
+	void bindRootUpgradesLowerRankLoaderAndSupportsTmpMountRoot(@TempDir Path tempDir) throws Exception {
+		Path watchRoot = Files.createDirectories(tempDir.resolve("watch")).toAbsolutePath().normalize();
+		Path watchClassFile = watchRoot.resolve("pkg/Foo.class");
+		Path tmpRoot = Files.createDirectories(tempDir.resolve("remold-hotswap").resolve("demo-1234"))
+			.toAbsolutePath().normalize();
+		Path tmpClassFile = tmpRoot.resolve("pkg/Bar.class");
+
+		ClassLoader systemLoader = ClassLoader.getSystemClassLoader();
+		ClassLoader hostParent = new SealedTestLoader(systemLoader);
+		ClassLoader hostChild = new SealedTestLoader(hostParent);
+
+		Set<Path> prevDirs = new HashSet<>(RemoldAgent.activeWatchDirs);
+		try {
+			RemoldAgent.activeWatchDirs.add(watchRoot);
+
+			MountManager.bindRoot(watchClassFile, systemLoader);
+			assertSame(systemLoader, MountManager.rootToLoader.get(watchRoot).get());
+
+			MountManager.bindRoot(watchClassFile, hostParent);
+			assertSame(hostParent, MountManager.rootToLoader.get(watchRoot).get(),
+				"bindRoot must upgrade rank-1 system loader to rank-2 host loader");
+
+			MountManager.bindRoot(watchClassFile, hostChild);
+			assertSame(hostChild, MountManager.rootToLoader.get(watchRoot).get(),
+				"bindRoot must upgrade parent loader to child loader of the same rank");
+
+			MountManager.bindRoot(watchClassFile, systemLoader);
+			assertSame(hostChild, MountManager.rootToLoader.get(watchRoot).get(),
+				"bindRoot must not downgrade a higher-ranked loader to a lower-ranked loader");
+
+			MountManager.bindRoot(tmpClassFile, hostChild);
+			assertNotNull(MountManager.rootToLoader.get(tmpRoot));
+			assertSame(hostChild, MountManager.rootToLoader.get(tmpRoot).get(),
+				"bindRoot must fall back to findTmpMountRoot for jar-extracted class paths");
+		} finally {
+			RemoldAgent.activeWatchDirs.clear();
+			RemoldAgent.activeWatchDirs.addAll(prevDirs);
+			MountManager.rootToLoader.remove(watchRoot);
+			MountManager.rootToLoader.remove(tmpRoot);
+		}
+	}
+
+	private static byte[] emptyClassBytes(String dotName) {
+		ClassWriter cw = new ClassWriter(0);
+		cw.visit(Opcodes.V11, Opcodes.ACC_PUBLIC, dotName.replace('.', '/'),
+			null, "java/lang/Object", null);
+		cw.visitEnd();
+		return cw.toByteArray();
+	}
+
+	private static final class ByteDefLoader extends ClassLoader {
+		private final String targetName;
+		private final byte[] bytes;
+
+		ByteDefLoader(ClassLoader parent, String targetName, byte[] bytes) {
+			super(parent);
+			this.targetName = targetName;
+			this.bytes = bytes;
+		}
+
+		@Override
+		protected Class<?> findClass(String name) throws ClassNotFoundException {
+			if (targetName.equals(name)) {
+				return defineClass(name, bytes, 0, bytes.length);
+			}
+			throw new ClassNotFoundException(name);
+		}
 	}
 
 	private static final class SealedTestLoader extends ClassLoader {

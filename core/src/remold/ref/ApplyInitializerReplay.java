@@ -552,8 +552,12 @@ public final class ApplyInitializerReplay {
 				}
 				case Opcodes.IASTORE, Opcodes.LASTORE, Opcodes.FASTORE, Opcodes.DASTORE, Opcodes.AASTORE,
 				     Opcodes.BASTORE, Opcodes.CASTORE, Opcodes.SASTORE -> {
-					if (pop(stack) == null || pop(stack) == null || pop(stack) == null) {
+					Value value = pop(stack);
+					if (value == null || pop(stack) == null || pop(stack) == null) {
 						return unsupported(insn, "stack underflow");
+					}
+					if (op == Opcodes.AASTORE && value.alloc() != null) {
+						value.alloc().escape("stored into an array");
 					}
 				}
 				case Opcodes.I2L, Opcodes.I2F, Opcodes.I2D, Opcodes.L2I, Opcodes.L2F, Opcodes.L2D,

@@ -708,8 +708,8 @@ public final class RemovedMemberReaders {
 			if (!seen.add(c)) break;
 			TypeInfo t = typeOf(world, c);
 			if (t == null) return SELECT_UNKNOWN;
-			// HotSpot 的 lookup_instance_method_in_klasses 在类链上遇到 static 方法会<b>继续向上</b>
-			// （linkResolver.cpp 的 while 循环），因为 static 方法不参与虚分派。这里保持一致：
+			// HotSpot 的 lookup_instance_method_in_klasses 在类链上遇到 static / private 方法会<b>继续向上</b>
+			// （JVMS 5.4.6 / linkResolver.cpp），因为它们都不参与虚分派。这里保持一致：
 			// 否则会把它误当成"可执行实现"，把 AbstractMethodError 报成静默转移。
 			if (t.methods().contains(key)
 			    && !t.staticMethods().contains(key)

@@ -258,7 +258,7 @@ final class FileWatcherService {
 	//endregion
 
 	/** 文件监控线程：根目录可能在构建的 clean/rebuild 期间消失。 */
-	private static class WatcherThread extends Thread {
+	static class WatcherThread extends Thread {
 		private static final long ROOT_RETRY_MS = 250L;
 
 		private final Path root;
@@ -310,7 +310,7 @@ final class FileWatcherService {
 			}
 		}
 
-		private void watchEvents(WatchService watchService, WatchKey rootKey) throws InterruptedException {
+		void watchEvents(WatchService watchService, WatchKey rootKey) throws InterruptedException {
 			while (!isInterrupted() && rootKey.isValid()) {
 				WatchKey key = watchService.take();
 				Path triggeredDir = (Path) key.watchable();

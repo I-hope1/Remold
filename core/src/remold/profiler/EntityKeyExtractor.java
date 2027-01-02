@@ -88,7 +88,7 @@ public class EntityKeyExtractor {
 				return baseName + (id != null ? "#" + id : "");
 			}
 			return baseName;
-		} catch (IllegalAccessException e) {
+		} catch (IllegalAccessException | RuntimeException e) {
 			return simpleName(cls);
 		}
 	}
@@ -102,7 +102,7 @@ public class EntityKeyExtractor {
 				Field f = c.getDeclaredField(name);
 				f.setAccessible(true);
 				return f;
-			} catch (NoSuchFieldException ignored) { }
+			} catch (NoSuchFieldException | RuntimeException ignored) { }
 		}
 		return null;
 	}

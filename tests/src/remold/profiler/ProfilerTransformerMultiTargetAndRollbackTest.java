@@ -14,9 +14,11 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -108,6 +110,96 @@ public class ProfilerTransformerMultiTargetAndRollbackTest {
 		} finally {
 			ProfilerTransformer.clearTargetMethods(SubEntity.class);
 		}
+	}
+
+	public static class ExceptionProbeTarget {
+		private void unprofiledHelperThatThrows() {
+			throw new IllegalStateException("boom from callee");
+		}
+
+		public void throwsViaCallee() {
+			unprofiledHelperThatThrows();
+		}
+
+		public int throwsAndCatchesLocally() {
+			try {
+				throw new IllegalArgumentException("caught locally");
+			} catch (IllegalArgumentException e) {
+				return 7;
+			}
+		}
+
+		public String outerCallsCatchingInner() {
+			int r = throwsAndCatchesLocally();
+			return r + ":" + ProfilerData.currentFlushKey();
+		}
+	}
+
+	@Test
+	void exceptionPathsKeepProfilerNodeStackBalanced() throws Exception {
+		ProfilerData.clear();
+		ProfilerTransformer.addTargetMethods(
+			ExceptionProbeTarget.class, "throwsViaCallee", "throwsAndCatchesLocally", "outerCallsCatchingInner");
+		try {
+			byte[] raw = readClassBytes(ExceptionProbeTarget.class);
+			String internalName = ExceptionProbeTarget.class.getName().replace('.', '/');
+			byte[] transformed = new ProfilerTransformer().transform(
+				ExceptionProbeTarget.class.getClassLoader(), internalName, ExceptionProbeTarget.class, null, raw);
+			assertNotNull(transformed, "ExceptionProbeTarget must be instrumented");
+
+			ClassLoader isolated = new ClassLoader(ExceptionProbeTarget.class.getClassLoader()) {
+				@Override
+				protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+					if (name.equals(ExceptionProbeTarget.class.getName())) {
+						Class<?> c = defineClass(name, transformed, 0, transformed.length);
+						if (resolve) resolveClass(c);
+						return c;
+					}
+					return super.loadClass(name, resolve);
+				}
+			};
+			Class<?> instrumented = isolated.loadClass(ExceptionProbeTarget.class.getName());
+			Object instance = instrumented.getDeclaredConstructor().newInstance();
+
+			// 1. Uncaught exception thrown by a callee (no ATHROW in throwsViaCallee) must cancel the frame.
+			Throwable ex = assertThrows(java.lang.reflect.InvocationTargetException.class,
+				() -> instrumented.getMethod("throwsViaCallee").invoke(instance));
+			assertTrue(ex.getCause() instanceof IllegalStateException);
+			assertEquals("", ProfilerData.currentFlushKey(),
+				"uncaught callee exception must unwind ProfilerData nodeStack cleanly");
+
+			// 2. Caught in-method throw must NOT double-pop the outer caller's frame on normal return.
+			String observed = (String) instrumented.getMethod("outerCallsCatchingInner").invoke(instance);
+			assertEquals("7:ProfilerTransformerMultiTargetAndRollbackTest$ExceptionProbeTarget.outerCallsCatchingInner",
+				observed,
+				"caught in-method throw must not pop outer caller frame from ProfilerData nodeStack");
+			assertEquals("", ProfilerData.currentFlushKey(),
+				"ProfilerData nodeStack must be empty after outer method returns");
+		} finally {
+			ProfilerTransformer.clearTargetMethods(ExceptionProbeTarget.class);
+			ProfilerData.clear();
+		}
+	}
+
+	static class ThrowingName {
+		@Override
+		public String toString() {
+			throw new IllegalStateException("broken toString");
+		}
+	}
+
+	static class BrokenBlock {
+		final Object name = new ThrowingName();
+	}
+
+	static class BrokenEntity {
+		final BrokenBlock block = new BrokenBlock();
+	}
+
+	@Test
+	void entityKeyExtractorFailsOpenOnRuntimeExceptions() {
+		assertEquals("BrokenEntity", EntityKeyExtractor.key(new BrokenEntity()),
+			"EntityKeyExtractor must fall back to simpleName when field reading/formatting throws");
 	}
 
 	private static byte[] readClassBytes(Class<?> clazz) throws Exception {

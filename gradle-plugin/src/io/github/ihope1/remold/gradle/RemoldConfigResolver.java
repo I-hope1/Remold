@@ -805,7 +805,8 @@ public final class RemoldConfigResolver {
         try {
             if (src.getCanonicalPath().equals(dest.getCanonicalPath())) {
                 return src;
-            } else if (src.lastModified() != 0L && dest.length() == src.length() && dest.lastModified() == src.lastModified()) {
+            } else if (src.lastModified() != 0L && dest.length() == src.length()
+                    && dest.lastModified() == src.lastModified() && Files.mismatch(src.toPath(), dest.toPath()) == -1L) {
                 return dest;
             } else {
                 if (dest.getParentFile() != null) dest.getParentFile().mkdirs();

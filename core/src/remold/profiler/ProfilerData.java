@@ -78,7 +78,8 @@ public class ProfilerData {
 
 	public static void recordExit(String method, long nanos) {
 		ArrayDeque<FlameNode> stack = nodeStack.get();
-		FlameNode             node  = stack.isEmpty() ? null : stack.pop();
+		FlameNode             node  = (!stack.isEmpty() && method != null && method.equals(stack.peek().name))
+		 ? stack.pop() : null;
 		if (node != null) node.totalNanos.add(nanos);
 		record(method, nanos);
 	}
@@ -95,7 +96,7 @@ public class ProfilerData {
 
 	public static void recordCancel(String method) {
 		ArrayDeque<FlameNode> stack = nodeStack.get();
-		if (!stack.isEmpty() && method.equals(stack.peek().name)) stack.pop();
+		if (!stack.isEmpty() && method != null && method.equals(stack.peek().name)) stack.pop();
 	}
 
 	// ── 清理 ──────────────────────────────────────────────────────────────────

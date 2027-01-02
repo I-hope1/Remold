@@ -124,6 +124,7 @@ public class ProfilerTransformer implements ClassFileTransformer {
 
 	public byte[] transform(ClassLoader loader, String className, Class<?> classBeingRedefined,
 	                        ProtectionDomain protectionDomain, byte[] classfileBuffer) {
+		if (classfileBuffer == null) return null;
 		Set<String> matchedMethods = null;
 		boolean copiedMatched = false;
 
@@ -175,13 +176,18 @@ public class ProfilerTransformer implements ClassFileTransformer {
 			                                 String signature, String[] exceptions) {
 				MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
 				if (name.startsWith("<") ||
-				    (access & Opcodes.ACC_SYNTHETIC) != 0 ||
-				    (access & Opcodes.ACC_BRIDGE) != 0) { return mv; }
+				    (access & (Opcodes.ACC_SYNTHETIC | Opcodes.ACC_BRIDGE | Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
+					return mv;
+				}
 
 				final String methodKey   = simpleClass + "." + name;
 
 				return new AdviceAdapter(Opcodes.ASM9, mv, access, name, descriptor) {
 					final boolean isProfiled = targetMethodNames.contains(name);
+					final Label tryStart = new Label();
+					final Label tryEnd = new Label();
+					final Label catchHandler = new Label();
+					boolean entered;
 					int startTimeVar;
 					int durationVar;
 
@@ -189,6 +195,7 @@ public class ProfilerTransformer implements ClassFileTransformer {
 					protected void onMethodEnter() {
 						if (!isProfiled) return;
 						anyProfiled[0] = true;
+						entered = true;
 						startTimeVar = newLocal(Type.LONG_TYPE);
 						durationVar = newLocal(Type.LONG_TYPE);
 
@@ -198,18 +205,15 @@ public class ProfilerTransformer implements ClassFileTransformer {
 						visitLdcInsn(methodKey);
 						visitMethodInsn(INVOKESTATIC, "remold/profiler/ProfilerData",
 						 "recordEntry", "(Ljava/lang/String;)V", false);
+						visitLabel(tryStart);
 					}
 
 					@Override
 					protected void onMethodExit(int opcode) {
-						if (!isProfiled) return;
-
-						if (opcode == ATHROW) {
-							visitLdcInsn(methodKey);
-							visitMethodInsn(INVOKESTATIC, "remold/profiler/ProfilerData",
-							 "recordCancel", "(Ljava/lang/String;)V", false);
-							return;
-						}
+						// Do not cancel on in-method ATHROW: a caught throw would double-pop on the
+						// subsequent normal return, while uncaught callee/VM exceptions have no ATHROW
+						// in this method at all. Both are handled uniformly by the outer catchHandler.
+						if (!isProfiled || opcode == ATHROW) return;
 
 						visitMethodInsn(INVOKESTATIC, "java/lang/System", "nanoTime", "()J", false);
 						visitVarInsn(LLOAD, startTimeVar);
@@ -220,6 +224,20 @@ public class ProfilerTransformer implements ClassFileTransformer {
 						visitVarInsn(LLOAD, durationVar);
 						visitMethodInsn(INVOKESTATIC, "remold/profiler/ProfilerData",
 						 "recordExit", "(Ljava/lang/String;J)V", false);
+					}
+
+					@Override
+					public void visitMaxs(int maxStack, int maxLocals) {
+						if (entered) {
+							visitLabel(tryEnd);
+							visitTryCatchBlock(tryStart, tryEnd, catchHandler, null);
+							visitLabel(catchHandler);
+							mv.visitLdcInsn(methodKey);
+							mv.visitMethodInsn(INVOKESTATIC, "remold/profiler/ProfilerData",
+							 "recordCancel", "(Ljava/lang/String;)V", false);
+							mv.visitInsn(ATHROW);
+						}
+						super.visitMaxs(maxStack, maxLocals);
 					}
 				};
 			}

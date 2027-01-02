@@ -305,8 +305,19 @@ public final class OffsetScanner {
     private List<Binding> scanBytes(byte[] b) {
         ClassNode cn = parse(b, "<bytes>");
         if (cn == null) return List.of();
+        invalidateClass(cn.name);
         nodes.put(cn.name, cn);
         return scanNode(cn);
+    }
+
+    /** 清除指定类的缓存摘要，避免类重定义后重扫命中旧的静态字段/方法结果。 */
+    public void invalidateClass(String internalName) {
+        if (internalName == null) return;
+        nodes.remove(internalName);
+        staticsDone.remove(internalName);
+        statics.remove(internalName);
+        String prefix = internalName + ".";
+        results.keySet().removeIf(k -> k.startsWith(prefix));
     }
 
     private List<Binding> scanNode(ClassNode cn) {

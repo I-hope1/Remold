@@ -422,6 +422,7 @@ final class BatchLayoutCoordinator {
 		}
 	}
 
+	private static final Object OFFSET_SCANNER_LOCK = new Object();
 	private static final OffsetScanner offsetScanner = new OffsetScanner(BatchLayoutCoordinator::fetchBytecodeForOffsetScanner);
 	private static final Map<String, OffsetScanner.Binding> scannedOffsetBindings = new ConcurrentHashMap<>();
 	private static volatile OffsetBindingIndex offsetIndex = OffsetBindingIndex.empty();
@@ -432,15 +433,20 @@ final class BatchLayoutCoordinator {
 
 	static void registerOffsetBinding(OffsetScanner.Binding binding) {
 		if (binding != null) {
-			scannedOffsetBindings.put(binding.toString(), binding);
-			offsetIndex = OffsetBindingIndex.from(scannedOffsetBindings.values());
+			synchronized (OFFSET_SCANNER_LOCK) {
+				scannedOffsetBindings.put(binding.toString(), binding);
+				offsetIndex = OffsetBindingIndex.from(scannedOffsetBindings.values());
+			}
 		}
 	}
 
 	static void clearOffsetIndex() {
-		scannedOffsetBindings.clear();
-		offsetIndex = OffsetBindingIndex.empty();
-		emptyIndexWatermark = -1L;
+		synchronized (OFFSET_SCANNER_LOCK) {
+			offsetScanner.clearCaches();
+			scannedOffsetBindings.clear();
+			offsetIndex = OffsetBindingIndex.empty();
+			emptyIndexWatermark = -1L;
+		}
 	}
 
 	/**
@@ -500,12 +506,14 @@ final class BatchLayoutCoordinator {
 	static void scanLoadedClassForOffsets(byte[] classfileBuffer) {
 		if (classfileBuffer == null) return;
 		try {
-			List<OffsetScanner.Binding> list = offsetScanner.scan(classfileBuffer);
-			if (list != null && !list.isEmpty()) {
-				for (OffsetScanner.Binding b : list) {
-					scannedOffsetBindings.put(b.toString(), b);
+			synchronized (OFFSET_SCANNER_LOCK) {
+				List<OffsetScanner.Binding> list = offsetScanner.scan(classfileBuffer);
+				if (list != null && !list.isEmpty()) {
+					for (OffsetScanner.Binding b : list) {
+						scannedOffsetBindings.put(b.toString(), b);
+					}
+					offsetIndex = OffsetBindingIndex.from(scannedOffsetBindings.values());
 				}
-				offsetIndex = OffsetBindingIndex.from(scannedOffsetBindings.values());
 			}
 		} catch (Throwable ignored) { }
 	}
@@ -521,7 +529,10 @@ final class BatchLayoutCoordinator {
 				if (b != null) return b;
 			} catch (Throwable ignored) { }
 		}
-		try (InputStream in = RemoldAgent.class.getClassLoader().getResourceAsStream(internalName + ".class")) {
+		ClassLoader cl = RemoldAgent.class.getClassLoader();
+		try (InputStream in = (cl != null
+				? cl.getResourceAsStream(internalName + ".class")
+				: ClassLoader.getSystemResourceAsStream(internalName + ".class"))) {
 			if (in != null) return in.readAllBytes();
 		} catch (Throwable ignored) { }
 		return null;

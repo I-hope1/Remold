@@ -3,10 +3,22 @@ package remold;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
 
 import remold.vcs.LoadFrontier;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -59,5 +71,96 @@ class OffsetIndexFrontierRescanTest {
 		assertEquals(0, BatchLayoutCoordinator.rescanOnEmptyIndexForTest());
 		assertEquals(2, BatchLayoutCoordinator.rescanCountForTest(),
 		 "the same watermark must not trigger another rescan");
+	}
+
+	/** 类重定义后新增 Unsafe.objectFieldOffset 绑定时，不得命中旧扫描摘要缓存而漏报。 */
+	@Test
+	void rescanRedefinedClassDetectsNewlyAddedOffsetBinding() {
+		String holder = "probe/RedefinedOffsetHolder";
+		String target = "probe/RedefinedOffsetTarget";
+		byte[] v1 = genUnsafeHolderClass(holder, target, "x", false);
+		byte[] v2 = genUnsafeHolderClass(holder, target, "x", true);
+
+		BatchLayoutCoordinator.scanLoadedClassForOffsets(v1);
+		assertTrue(BatchLayoutCoordinator.getOffsetIndex().isEmpty(),
+			"v1 has no offset binding yet");
+
+		BatchLayoutCoordinator.scanLoadedClassForOffsets(v2);
+		assertFalse(BatchLayoutCoordinator.getOffsetIndex().isEmpty(),
+			"v2 adds an offset binding and must not be masked by stale OffsetScanner caches");
+		assertFalse(BatchLayoutCoordinator.getOffsetIndex().lookup(target, "x").isEmpty(),
+			"expected binding for probe/RedefinedOffsetTarget.x after rescanning redefined holder");
+	}
+
+	/** 多线程并发触发 scanLoadedClassForOffsets 时不得因共享 OffsetScanner 竞态丢失绑定。 */
+	@Test
+	void concurrentOffsetScansDoNotLoseBindings() throws Exception {
+		int count = 32;
+		String target = "probe/ConcurrentOffsetTarget";
+		List<byte[]> classes = new ArrayList<>(count);
+		for (int i = 0; i < count; i++) {
+			classes.add(genUnsafeHolderClass("probe/ConcurrentHolder" + i, target, "f" + i, true));
+		}
+
+		ExecutorService pool = Executors.newFixedThreadPool(8);
+		CountDownLatch start = new CountDownLatch(1);
+		List<Future<?>> futures = new ArrayList<>(count);
+		try {
+			for (int i = 0; i < count; i++) {
+				byte[] bytes = classes.get(i);
+				futures.add(pool.submit(() -> {
+					try {
+						start.await(5, TimeUnit.SECONDS);
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+						return;
+					}
+					BatchLayoutCoordinator.scanLoadedClassForOffsets(bytes);
+				}));
+			}
+			start.countDown();
+			for (Future<?> f : futures) {
+				f.get(15, TimeUnit.SECONDS);
+			}
+		} finally {
+			pool.shutdownNow();
+		}
+
+		for (int i = 0; i < count; i++) {
+			assertFalse(BatchLayoutCoordinator.getOffsetIndex().lookup(target, "f" + i).isEmpty(),
+				"missing offset binding for field f" + i + " after concurrent scans");
+		}
+	}
+
+	private static byte[] genUnsafeHolderClass(String holderInternal, String targetInternal,
+			String fieldName, boolean withBinding) {
+		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+		cw.visit(Opcodes.V11, Opcodes.ACC_PUBLIC, holderInternal, null, "java/lang/Object", null);
+		cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "U", "Lsun/misc/Unsafe;", null, null).visitEnd();
+		cw.visitField(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL, "OFF", "J", null, null).visitEnd();
+
+		var clinit = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+		clinit.visitCode();
+		if (withBinding) {
+			clinit.visitFieldInsn(Opcodes.GETSTATIC, holderInternal, "U", "Lsun/misc/Unsafe;");
+			clinit.visitLdcInsn(Type.getObjectType(targetInternal));
+			clinit.visitLdcInsn(fieldName);
+			clinit.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Class", "getDeclaredField",
+				"(Ljava/lang/String;)Ljava/lang/reflect/Field;", false);
+			clinit.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "sun/misc/Unsafe", "objectFieldOffset",
+				"(Ljava/lang/reflect/Field;)J", false);
+			clinit.visitFieldInsn(Opcodes.PUTSTATIC, holderInternal, "OFF", "J");
+		} else {
+			// Ensure CONSTANT_Class("sun/misc/Unsafe") is present so OffsetScanner.shouldScan() runs and caches v1.
+			clinit.visitLdcInsn(Type.getObjectType("sun/misc/Unsafe"));
+			clinit.visitInsn(Opcodes.POP);
+			clinit.visitInsn(Opcodes.LCONST_0);
+			clinit.visitFieldInsn(Opcodes.PUTSTATIC, holderInternal, "OFF", "J");
+		}
+		clinit.visitInsn(Opcodes.RETURN);
+		clinit.visitMaxs(0, 0);
+		clinit.visitEnd();
+		cw.visitEnd();
+		return cw.toByteArray();
 	}
 }

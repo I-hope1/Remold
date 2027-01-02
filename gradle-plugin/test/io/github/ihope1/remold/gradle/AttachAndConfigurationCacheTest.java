@@ -272,6 +272,34 @@ class AttachAndConfigurationCacheTest {
                 "runRemold on Loom must fail with startRemold/runClient hint:\n" + runRemoldFailed.getOutput());
     }
 
+    @Test
+    void runRemoldLaunchesWithAgentAndReusesConfigurationCache(@TempDir Path projectDir) throws IOException {
+        createMinimalAgentJar(projectDir.resolve("libs/test-agent.jar"));
+        write(projectDir.resolve("gradle.properties"), "remold.agentJarCheck=off\n");
+        writeJavaMain(projectDir);
+        write(projectDir.resolve("settings.gradle.kts"), "rootProject.name = \"run-remold\"\n");
+        write(projectDir.resolve("build.gradle.kts"), String.join("\n",
+                "plugins {",
+                "    java",
+                "    id(\"io.github.i-hope1.remold\")",
+                "}",
+                "remold {",
+                "    mainClass = \"demo.Main\"",
+                "    agentJar = \"libs/test-agent.jar\"",
+                "}",
+                ""));
+
+        BuildResult first = run(projectDir, "runRemold", "--configuration-cache");
+        assertTrue(first.getOutput().contains("JVMARG=-javaagent:"),
+                "runRemold must launch the application with the agent:\n" + first.getOutput());
+
+        BuildResult second = run(projectDir, "runRemold", "--configuration-cache");
+        assertTrue(second.getOutput().contains("Reusing configuration cache"),
+                "Second runRemold must reuse Configuration Cache entry:\n" + second.getOutput());
+        assertTrue(second.getOutput().contains("JVMARG=-javaagent:"),
+                "Cached runRemold must still attach the agent:\n" + second.getOutput());
+    }
+
     private static BuildResult run(Path projectDir, String... args) {
         String[] all = new String[args.length + 1];
         System.arraycopy(args, 0, all, 0, args.length);

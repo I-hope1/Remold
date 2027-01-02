@@ -17,6 +17,8 @@ import org.gradle.api.tasks.testing.Test;
 import org.gradle.testfixtures.ProjectBuilder;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.io.TempDir;
+import java.util.Locale;
+import org.gradle.api.internal.project.ProjectInternal;
 
 class RemoldPluginTest {
 
@@ -624,6 +626,29 @@ class RemoldPluginTest {
         badBoolExt.setMainClass("com.example.Main");
         Assertions.assertThrows(GradleException.class,
                 () -> new RemoldConfigResolver().resolve(badBoolProject, badBoolExt));
+    }
+
+    @org.junit.jupiter.api.Test
+    void runRemoldGetsJbrExecutableAtConfigurationTime() throws Exception {
+        boolean isWin = System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("win");
+        File jbrDir = new File(tempDir, "jbr");
+        File javaBin = new File(jbrDir, isWin ? "bin/java.exe" : "bin/java");
+        Assertions.assertTrue(javaBin.getParentFile().mkdirs());
+        Assertions.assertTrue(javaBin.createNewFile());
+
+        Project project = ProjectBuilder.builder()
+                .withProjectDir(tempDir)
+                .build();
+        project.getPluginManager().apply("java");
+        project.getPluginManager().apply(RemoldPlugin.class);
+        ((RemoldExtension) project.getExtensions().getByName("remold")).setJbrPath(jbrDir.getAbsolutePath());
+        ((ProjectInternal) project).evaluate();
+
+        // Gradle derives javaLauncher from `executable` and finalizes it before taskGraph.whenReady,
+        // so a later assignment fails with a toolchain mismatch.
+        JavaExec run =
+                (JavaExec) project.getTasks().getByName("runRemold");
+        Assertions.assertEquals(javaBin.getAbsolutePath(), run.getExecutable());
     }
 
     private RemoldResolvedConfig resolvedConfig(Project project, List<String> jvmArgs) throws Exception {

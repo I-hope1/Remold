@@ -126,11 +126,15 @@ public final class RemoldPlugin implements Plugin<Project> {
             project.afterEvaluate(p -> {
                 boolean shouldAutoDeploy = RemoldConfigResolver.shouldAutoDeploy(project, ext);
 
-                // Configure toolchain unset on runRemold if custom JBR provided
+                // Set the resolved JVM on runRemold now, at configuration time: Gradle finalizes
+                // javaLauncher as soon as it reads the task inputs (before taskGraph.whenReady), and its
+                // default is derived from `executable`, so both must be in place before that read.
                 String[] execAndHome = RemoldConfigResolver.resolveExecutableAndHome(project, ext);
                 if (!"java".equals(execAndHome[0])) {
-                    project.getTasks().named("runRemold", JavaExec.class, t ->
-                            t.getJavaLauncher().set((JavaLauncher) null));
+                    project.getTasks().named("runRemold", JavaExec.class, t -> {
+                        t.setExecutable(execAndHome[0]);
+                        t.getJavaLauncher().set((JavaLauncher) null);
+                    });
                 }
 
                 // Configure deployArtifact statically without capturing Project or RemoldExtension
@@ -686,7 +690,6 @@ public final class RemoldPlugin implements Plugin<Project> {
         }
         if (!"java".equals(conf.getExecutable())) {
             task.setExecutable(conf.getExecutable());
-            task.getJavaLauncher().set((JavaLauncher) null);
         }
         appendJvmArgsDeduplicated(task, conf.getJvmArgs());
 

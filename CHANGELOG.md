@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Fixed（`runRemold` 启动失败）**：`runRemold` 不再在 `taskGraph.whenReady` 阶段改写已 final 的 `javaLauncher`（报错 `property 'javaLauncher' is final`）；解析到的 `executable` 改为在任务配置阶段设置，自定义 JBR 不会与 toolchain launcher 冲突。
+
 - **Fixed（IDEA 路径可移植化）**：Unix 上不再将仅大小写不同的兄弟目录误替换为 `$PROJECT_DIR$`。
 
 - **Fixed（字节码来源诊断）**：来源异常的 cause 链成环时停止遍历，继续查询后续来源；诊断异常也不会中断查询。

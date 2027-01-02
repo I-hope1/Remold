@@ -1,4 +1,9 @@
 import org.junit.jupiter.api.Test;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.ConstantDynamic;
+import org.objectweb.asm.Handle;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
 import remold.ref.RemovedMemberReaders;
 import remold.ref.RemovedMemberReaders.RemovedMember;
 import remold.ref.RemovedMemberReaders.Result;
@@ -568,6 +573,102 @@ class RemovedMemberReadersTest {
 			"B is unrelated to the A-side inconclusive and must be allowed to conclude");
 		assertFalse(r.globalInconclusive(),
 			"a member-attributable inconclusive is not a global scan failure");
+	}
+
+	/**
+	 * 接口里的 {@code static} 方法不参与 JVMS 5.4.6 方法选择，不能把 {@code AbstractMethodError}
+	 * 误判成分派转移到该接口。
+	 */
+	@Test
+	void interfaceStaticMethodDoesNotMaskAbstractMethodError() throws Exception {
+		Worlds w = worlds(
+			Map.of("p/I", "package p; public interface I { int f(); }",
+			       "p/Helper", "package p; public interface Helper { static int f() { return 1; } }",
+			       "p/A", "package p; public class A implements I, Helper { public int f() { return 2; } }",
+			       "p/Reader", "package p; public class Reader { static int call(I i) { return i.f(); } }"),
+			Map.of("p/A", "package p; public abstract class A implements I, Helper { }"));
+
+		Result r = find(w, removedMethod("p/A", "f", "()I"));
+		assertTrue(r.hasReaders(), "removing sole impl must report AbstractMethodError despite Helper.f static");
+		assertEquals(1, r.abstractMissing().size(), "must classify as abstractMissing: " + r);
+		assertTrue(r.dispatchShifted().isEmpty(), "static interface method must not count as default fallback: " + r);
+	}
+
+	/**
+	 * 接口里的 {@code private} 方法（Java 9+）同样不参与 JVMS 5.4.6 方法选择，
+	 * 不能被当成 {@code default} 实现吞掉 {@code AbstractMethodError}。
+	 */
+	@Test
+	void interfacePrivateMethodDoesNotMaskAbstractMethodError() throws Exception {
+		Worlds w = worlds(
+			Map.of("p/I", "package p; public interface I { int f(); }",
+			       "p/Helper", "package p; public interface Helper { private int f() { return 1; } }",
+			       "p/A", "package p; public class A implements I, Helper { public int f() { return 2; } }",
+			       "p/Reader", "package p; public class Reader { static int call(I i) { return i.f(); } }"),
+			Map.of("p/A", "package p; public abstract class A implements I, Helper { }"));
+
+		Result r = find(w, removedMethod("p/A", "f", "()I"));
+		assertTrue(r.hasReaders(), "removing sole impl must report AbstractMethodError despite Helper.f private");
+		assertEquals(1, r.abstractMissing().size(), "must classify as abstractMissing: " + r);
+		assertTrue(r.dispatchShifted().isEmpty(), "private interface method must not count as default fallback: " + r);
+	}
+
+	/**
+	 * 父类里的 {@code private} 方法不参与虚分派（JVMS 5.4.6），删掉子类实现后仍应报
+	 * {@code AbstractMethodError}，不能误判成分派落到父类 private 方法。
+	 */
+	@Test
+	void superclassPrivateMethodDoesNotMaskAbstractMethodError() throws Exception {
+		Worlds w = worlds(
+			Map.of("p/I", "package p; public interface I { int f(); }",
+			       "p/Base", "package p; public class Base { private int f() { return 1; } }",
+			       "p/A", "package p; public class A extends Base implements I { public int f() { return 2; } }",
+			       "p/Reader", "package p; public class Reader { static int call(I i) { return i.f(); } }"),
+			Map.of("p/A", "package p; public abstract class A extends Base implements I { }"));
+
+		Result r = find(w, removedMethod("p/A", "f", "()I"));
+		assertTrue(r.hasReaders(), "removing sole impl must report AbstractMethodError despite Base.f private");
+		assertEquals(1, r.abstractMissing().size(), "must classify as abstractMissing: " + r);
+		assertTrue(r.dispatchShifted().isEmpty(), "superclass private method must not count as virtual fallback: " + r);
+	}
+
+	/**
+	 * {@code ConstantDynamic} 的 bootstrap method 自身发生 static/instance 翻转时，
+	 * 精扫必须检查 {@code condy.getBootstrapMethod()} 而非只检查引导参数，避免漏报 ICCE。
+	 */
+	@Test
+	void constantDynamicBootstrapMethodStaticFlipReportsIncompatibleAccess() throws Exception {
+		String bsmDesc = "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/String;";
+		Worlds compiled = worlds(
+			Map.of("p/Bsm", "package p; import java.lang.invoke.MethodHandles; public class Bsm { "
+			                + "public static String make(MethodHandles.Lookup l, String n, Class<?> t) { return n; } }"),
+			Map.of("p/Bsm", "package p; import java.lang.invoke.MethodHandles; public class Bsm { "
+			                + "public String make(MethodHandles.Lookup l, String n, Class<?> t) { return n; } }"));
+
+		ClassWriter cw = new ClassWriter(0);
+		cw.visit(Opcodes.V11, Opcodes.ACC_PUBLIC, "p/CondyReader", null, "java/lang/Object", null);
+		MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "load", "()Ljava/lang/String;", null, null);
+		mv.visitCode();
+		Handle bsm = new Handle(Opcodes.H_INVOKESTATIC, "p/Bsm", "make", bsmDesc, false);
+		mv.visitLdcInsn(new ConstantDynamic("k", "Ljava/lang/String;", bsm));
+		mv.visitInsn(Opcodes.ARETURN);
+		mv.visitMaxs(1, 0);
+		mv.visitEnd();
+		cw.visitEnd();
+		byte[] readerBytes = cw.toByteArray();
+
+		Map<String, byte[]> pre = new LinkedHashMap<>(compiled.pre());
+		Map<String, byte[]> post = new LinkedHashMap<>(compiled.post());
+		pre.put("p/CondyReader", readerBytes);
+		post.put("p/CondyReader", readerBytes);
+
+		RemovedMember flipped = new RemovedMember("p/Bsm", "make", bsmDesc, false, false, true);
+		Result r = RemovedMemberReaders.find(RemovedMemberReaders.universe(pre),
+		                                     RemovedMemberReaders.universe(post),
+		                                     post, List.of(flipped));
+		assertTrue(r.hasReaders(), "static->instance flip on ConstantDynamic BSM must be blocked");
+		assertEquals(1, r.incompatibleAccess().size(), "must classify as incompatibleAccess: " + r);
+		assertEquals("p/CondyReader", r.incompatibleAccess().get(0).reader());
 	}
 
 	// ------------------------------------------------------------------------------------------------

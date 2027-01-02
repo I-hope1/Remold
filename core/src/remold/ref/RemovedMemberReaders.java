@@ -240,7 +240,7 @@ public final class RemovedMemberReaders {
 	 */
 	public record TypeInfo(String superName, List<String> interfaces, Set<String> fields,
 	                       Set<String> methods, Set<String> abstractMethods, Set<String> staticFields,
-	                       Set<String> staticMethods, boolean isInterface) {
+	                       Set<String> staticMethods, Set<String> privateMethods, boolean isInterface) {
 		public TypeInfo {
 			interfaces = interfaces == null ? List.of() : List.copyOf(interfaces);
 			fields = fields == null ? Set.of() : Set.copyOf(fields);
@@ -248,11 +248,20 @@ public final class RemovedMemberReaders {
 			abstractMethods = abstractMethods == null ? Set.of() : Set.copyOf(abstractMethods);
 			staticFields = staticFields == null ? Set.of() : Set.copyOf(staticFields);
 			staticMethods = staticMethods == null ? Set.of() : Set.copyOf(staticMethods);
+			privateMethods = privateMethods == null ? Set.of() : Set.copyOf(privateMethods);
+		}
+
+		/** 不关心私有方法集时的兼容构造。 */
+		public TypeInfo(String superName, List<String> interfaces, Set<String> fields,
+		                Set<String> methods, Set<String> abstractMethods, Set<String> staticFields,
+		                Set<String> staticMethods, boolean isInterface) {
+			this(superName, interfaces, fields, methods, abstractMethods, staticFields,
+			     staticMethods, Set.of(), isInterface);
 		}
 
 		/** 不关心抽象性、静态性与接口标志时的便捷构造。 */
 		public TypeInfo(String superName, List<String> interfaces, Set<String> fields, Set<String> methods) {
-			this(superName, interfaces, fields, methods, Set.of(), Set.of(), Set.of(), false);
+			this(superName, interfaces, fields, methods, Set.of(), Set.of(), Set.of(), Set.of(), false);
 		}
 	}
 
@@ -348,16 +357,18 @@ public final class RemovedMemberReaders {
 		Set<String> methods = new LinkedHashSet<>();
 		Set<String> abstractMethods = new LinkedHashSet<>();
 		Set<String> staticMethods = new LinkedHashSet<>();
+		Set<String> privateMethods = new LinkedHashSet<>();
 		if (cn.methods != null) {
 			for (MethodNode m : cn.methods) {
 				String key = m.name + ":" + m.desc;
 				methods.add(key);
 				if ((m.access & Opcodes.ACC_ABSTRACT) != 0) abstractMethods.add(key);
 				if ((m.access & Opcodes.ACC_STATIC) != 0) staticMethods.add(key);
+				if ((m.access & Opcodes.ACC_PRIVATE) != 0) privateMethods.add(key);
 			}
 		}
 		return new TypeInfo(cn.superName, cn.interfaces, fields, methods, abstractMethods, staticFields,
-		                    staticMethods, (cn.access & Opcodes.ACC_INTERFACE) != 0);
+		                    staticMethods, privateMethods, (cn.access & Opcodes.ACC_INTERFACE) != 0);
 	}
 
 	/** 由 {@code 内部类名 -> 字节码} 构建解析用的类型世界。 */
@@ -697,10 +708,12 @@ public final class RemovedMemberReaders {
 			if (!seen.add(c)) break;
 			TypeInfo t = typeOf(world, c);
 			if (t == null) return SELECT_UNKNOWN;
-			// HotSpot 的 lookup_instance_method_in_klasses 在类链上遇到 static 方法会<b>继续向上</b>
-			// （linkResolver.cpp 的 while 循环），因为 static 方法不参与虚分派。这里保持一致：
+			// HotSpot 的 lookup_instance_method_in_klasses 在类链上遇到 static / private 方法会<b>继续向上</b>
+			// （JVMS 5.4.6 / linkResolver.cpp），因为它们都不参与虚分派。这里保持一致：
 			// 否则会把它误当成"可执行实现"，把 AbstractMethodError 报成静默转移。
-			if (t.methods().contains(key) && !t.staticMethods().contains(key)) {
+			if (t.methods().contains(key)
+			    && !t.staticMethods().contains(key)
+			    && !t.privateMethods().contains(key)) {
 				return new Selection(State.FOUND, c, t.abstractMethods().contains(key));
 			}
 			roots.addAll(t.interfaces());
@@ -716,7 +729,11 @@ public final class RemovedMemberReaders {
 			if (!visited.add(itf)) continue;
 			TypeInfo t = typeOf(world, itf);
 			if (t == null) return SELECT_UNKNOWN;
-			if (t.methods().contains(key)) decls.add(itf);
+			if (t.methods().contains(key)
+			    && !t.staticMethods().contains(key)
+			    && !t.privateMethods().contains(key)) {
+				decls.add(itf);
+			}
 			stack.addAll(t.interfaces());
 		}
 		if (decls.isEmpty()) return SELECT_NOT_FOUND;
@@ -1206,6 +1223,10 @@ public final class RemovedMemberReaders {
 	}
 
 	private static boolean condyMatchesStale(ConstantDynamic condy, Ref ref, boolean isField, boolean expectStatic) {
+		if (condy.getBootstrapMethod() != null
+		    && handleMatchesStale(condy.getBootstrapMethod(), ref, isField, expectStatic)) {
+			return true;
+		}
 		int count = condy.getBootstrapMethodArgumentCount();
 		for (int i = 0; i < count; i++) {
 			Object arg = condy.getBootstrapMethodArgument(i);

@@ -529,4 +529,47 @@ public class LayoutPredictorTest {
 			"expected the subclass binding to hit, actual=" + d.hits());
 	}
 
+	@Test
+	@DisplayName("实例字段改为 static 时应按删除实例槽位记录，不得因 objectFieldOffset 抛 IllegalArgumentException 中止预测")
+	public void instanceFieldChangedToStaticRecordedAsDeleted() throws Exception {
+		String base = "remold/offset/testpkg/InstToStaticBase";
+		String child = "remold/offset/testpkg/InstToStaticChild";
+
+		byte[] baseV1 = genClass(base, "java/lang/Object", List.of(
+			new String[]{"x", "I", "instance"},
+			new String[]{"y", "I", "instance"}
+		));
+		byte[] baseV2 = genClass(base, "java/lang/Object", List.of(
+			new String[]{"x", "I", "static"},
+			new String[]{"y", "I", "instance"}
+		));
+		byte[] childV1 = genClass(child, base, Collections.singletonList(
+			new String[]{"z", "I", "instance"}
+		));
+
+		LayoutPredictor.EphemeralClassLoader loader = new LayoutPredictor.EphemeralClassLoader(
+			Map.of(base, baseV1, child, childV1), null,
+			LayoutPredictorTest.class.getClassLoader());
+		Class<?> liveBase = Class.forName(base.replace('/', '.'), false, loader);
+
+		LayoutPredictor.PredictionResult prediction = LayoutPredictor.predictLayout(
+			liveBase,
+			baseV2,
+			Map.of(base, baseV2),
+			internal -> base.equals(internal) ? baseV1 : child.equals(internal) ? childV1 : null,
+			desc -> Set.of(child));
+
+		assertTrue(prediction.isComplete(),
+			"instance-to-static field change must complete cleanly instead of throwing IllegalArgumentException: "
+			+ prediction);
+		assertTrue(prediction.deletedFields().stream().anyMatch(f ->
+				f.internalClassName().equals(base) && f.fieldName().equals("x")),
+			"target class instance field changed to static must be recorded in deletedFields: "
+			+ prediction.deletedFields());
+		assertTrue(prediction.deletedFields().stream().anyMatch(f ->
+				f.internalClassName().equals(child) && f.fieldName().equals("x")),
+			"inherited instance field changed to static must be recorded in deletedFields for descendant: "
+			+ prediction.deletedFields());
+	}
+
 }

@@ -246,6 +246,11 @@ public final class LayoutPredictor {
 					deleted.add(new DeletedField(targetInternal, fn, oldOff));
 					continue;
 				}
+				if ((predField.getModifiers() & Modifier.STATIC) != 0) {
+					// 实例字段改为 static：原实例布局槽位已移除，按删除字段处理，避免 UNSAFE.objectFieldOffset 抛出 IllegalArgumentException
+					deleted.add(new DeletedField(targetInternal, fn, oldOff));
+					continue;
+				}
 				long newOff = UNSAFE.objectFieldOffset(predField);
 				if (oldOff != newOff) {
 					drifting.add(new DriftingField(targetInternal, fn, oldOff, newOff));
@@ -275,7 +280,7 @@ public final class LayoutPredictor {
 							if (!seen.add(c.getName() + "#" + fn)) continue;
 							long oldOff = UNSAFE.objectFieldOffset(liveField);
 							Field predField = findDeclaredFieldInHierarchy(predDescClass, c.getName(), fn);
-							if (predField == null) {
+							if (predField == null || (predField.getModifiers() & Modifier.STATIC) != 0) {
 								deleted.add(new DeletedField(descInternal, fn, oldOff));
 								continue;
 							}
